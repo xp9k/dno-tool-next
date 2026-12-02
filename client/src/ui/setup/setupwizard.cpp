@@ -1040,8 +1040,8 @@ QWidget *SetupWizardDialog::buildIntroPage()
     layout->setSpacing(14);
     auto *intro = new QLabel(QStringLiteral(
         "Этот мастер поможет выполнить первоначальную настройку DNO Tool.\n"
-        "Вы можете пройти все шаги или пропустить ненужные - настройка\n"
-        "данные сохранятся после «Готово». Создание ключей и установка служб применяются сразу."));
+        "Вы можете пройти все шаги или пропустить ненужные: настройки\n"
+        "сохранятся после «Готово». Создание ключей и установка служб применяются сразу."));
     intro->setWordWrap(true);
     layout->addWidget(intro);
 
@@ -1080,7 +1080,7 @@ QWidget *SetupWizardDialog::buildIntroPage()
         (system ? m_storageSystem : m_storageUser)->setChecked(true);
         const QString systemDir = QDir::toNativeSeparators(m_storageInfo.value(QStringLiteral("system_dir")).toString());
         m_storageNote->setText((allowed ? QStringLiteral("Ключи SSH пользователя остаются в ~/.ssh. Веб-сервер и ноды "
-                                                         "работают только с системными данными.")
+                                                         "с пользовательскими данными работают, пока открыта программа.")
                                         : QStringLiteral("Системные данные - только при запуске программы от имени "
                                                          "администратора. Данные будут храниться в профиле пользователя."))
                                + QStringLiteral("\nСистемные данные: %1").arg(systemDir));

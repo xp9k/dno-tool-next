@@ -127,7 +127,8 @@ StorageTab::StorageTab(CoreConnection *connection, QWidget *parent) : QWidget(pa
     groupLayout->addLayout(row);
     layout->addWidget(group);
     QLabel *storageNote = note(QStringLiteral("Ключи SSH пользователя всегда остаются в ~/.ssh. Веб-сервер и ноды "
-                                              "работают только с системными данными. Системные данные доступны "
+                                              "работают с данными своего ядра (с пользовательскими - пока открыта "
+                                              "программа). Системные данные доступны "
                                               "только при запуске от имени администратора; при смене места "
                                               "хранения программа перезапускается."));
     layout->addWidget(storageNote);

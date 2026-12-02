@@ -2,7 +2,7 @@
 
 Программа для администрирования парка компьютеров: учебных классов, лабораторий, офисов. Хосты и их состояние в одном окне, задачи по SSH на группе машин, экраны по VNC и Veyon, обмен файлами, диагностика сети, камеры. Работает в Windows 10/11 x64 и в ОС «МОС» 12 и 13.
 
-**[Скачать](https://github.com/xp9k/dno-tool-next/releases/latest)** · **[Сборка](docs/BUILD.md)** · **[API ядра](docs/API.md)** · **[Инструменты с данными](docs/TOOLS.md)**
+**[Скачать](https://github.com/xp9k/dno-tool-next/releases/latest)** · **[Руководство пользователя](https://xp9k.github.io/dno-tool-next/)** · **[Сборка](docs/BUILD.md)** · **[API ядра](docs/API.md)** · **[Инструменты с данными](docs/TOOLS.md)**
 
 > Это новая версия программы [dno-tool](https://github.com/xp9k/dno-tool): ядро на Python и клиент на C++/Qt 6 вместо одного приложения на PySide6. Данные dno-tool переносятся встроенным инструментом «Миграция» (см. [Переход с dno-tool](#переход-с-dno-tool)).
 
@@ -118,7 +118,7 @@ client\build\dno-tool.exe                # запуск, ядро берётся
 .\scripts\build_win.ps1 -Zip             # Windows: обычная и переносная сборка
 .\scripts\build_linux.ps1                # RPM для МОС 12 и 13 (WSL-стенд)
 .\scripts\build_all.ps1                  # всё сразу; -Core nuitka - ядро на Nuitka
-.\scripts\release.ps1                    # выпуск на GitHub
+.\scripts\release.ps1                    # выпуск собранного на GitHub (сам находит сборку PyInstaller или Nuitka)
 ```
 
 Тесты ядра (`tests/`) в репозиторий не входят. Подробности сборки и поставки - [docs/BUILD.md](docs/BUILD.md).
@@ -137,6 +137,7 @@ scripts/     сборка, снимки окон, выпуск
 
 ## Документация
 
+- [Руководство пользователя](https://xp9k.github.io/dno-tool-next/) (исходники страниц - [docs/guide](docs/guide), снимки окон снимает `scripts/doc_screens.ps1`).
 - [docs/API.md](docs/API.md) - API ядра: HTTP-маршруты и поток событий.
 - [docs/BUILD.md](docs/BUILD.md) - сборка для Windows и МОС, состав дистрибутивов.
 - [docs/TOOLS.md](docs/TOOLS.md) - как новому инструменту хранить свои данные.
