@@ -1,0 +1,24 @@
+[Unit]
+Description=DNO Tool Core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/dno-tool/dno-core --service
+StateDirectory=dno-tool
+# Точка входа брокера (/run/dno-tool/broker.sock): пользователи без прав открывают в службе свои данные.
+RuntimeDirectory=dno-tool
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=40
+# Журнал: уровни задаёт раздел [log] config.conf (в journald по умолчанию только предупреждения и ошибки,
+# подробности - в logs/core.log каталога данных с ротацией). Ограничение journald - на случай всплеска.
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=300
+
+[Install]
+WantedBy=multi-user.target

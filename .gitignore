@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+build/
+dist/
+client/build*/
+.cache/
+CMakeUserPresets.json
+*.egg-info/
+
+# Тесты локальные, как в dno-tool
+tests/
+
+# Токены публикации релиза и служебные ключи не попадают в git
+.env.tokens
+master-key.*
+
+# Только локально: инструкции агентов, настройки редактора, настройки тестов (сами тесты в git не входят)
+AGENTS.md
+CLAUDE.md
+.claude/
+.vscode/
+pytest.ini

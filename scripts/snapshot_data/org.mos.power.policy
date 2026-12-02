@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <vendor>MOS</vendor>
+  <vendor_url>https://os.mos.ru</vendor_url>
+  <action id="org.mos.power.off">
+    <description>Power off</description>
+    <description xml:lang="ru">Выключение компьютера</description>
+    <message xml:lang="ru">Для выключения нужна аутентификация</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/systemctl</annotate>
+  </action>
+  <action id="org.mos.power.reboot">
+    <description xml:lang="ru">Перезагрузка</description>
+    <defaults>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

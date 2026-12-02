@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DNO Tool (администратор)
+Comment=Запуск с правами администратора: системные данные, служба, веб-сервер и ноды
+Exec=dno-tool-admin
+Icon=dno-tool
+Terminal=false
+Categories=System;Network;Settings;
+StartupNotify=true
+X-PolicyKit-Action-Id=com.dno-tool.run-admin

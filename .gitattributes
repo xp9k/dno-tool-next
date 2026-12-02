@@ -1,0 +1,5 @@
+# Файлы в рабочем каталоге с LF; без этого autocrlf при откате превратит скрипты (.sh, .spec) в CRLF
+* text=auto eol=lf
+*.zip binary
+*.qm binary
+*.rpm binary

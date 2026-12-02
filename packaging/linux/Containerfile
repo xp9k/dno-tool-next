@@ -1,0 +1,70 @@
+# Образ сборки клиента и ядра для RPM, без conda: родной компилятор и библиотеки Debian, официальный
+# Qt 6 с master.qt.io (packaging/linux/fetch_qt.py), Python 3.14 - автономная сборка CPython через uv
+# (в Debian 3.14 нет; она собрана под старую glibc), cmake и ninja - из pip.
+#
+# Базовый образ и компилятор подбираются под систему: клиент берёт libstdc++ и glibc системы, поэтому
+# собирается самым новым gcc, чьи требования (CXXABI, GLIBCXX) система выполняет, и на glibc не новее
+# системной:
+#   МОС 12 (glibc 2.33, gcc 11.4): Debian 11 (glibc 2.31) и gcc 11.4.0, собранный из исходников
+#                                  (в Debian 11 только gcc 10; gcc 12 и новее потребовал бы CXXABI_1.3.14+);
+#   МОС 13 (glibc 2.40, gcc 14.3): Ubuntu 24.04 (glibc 2.39) и её g++-14.
+# Инструменты официального Qt 6.10 и новее (moc, rcc) требуют glibc 2.34, МОС 12 пользуется Qt 6.6.
+# Qt - системная версия цели (МОС 12: 6.6.2, МОС 13: 6.11.1): приватный интерфейс Qt привязывает
+# клиента к версии (docs/BUILD.md).
+# Сборка образа: scripts/build_linux.ps1 (WSL) или podman build -f packaging/linux/Containerfile .
+ARG BASE_IMAGE=debian:11
+FROM docker.io/library/${BASE_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive
+# Debian 11 снят с основного зеркала: репозиторий безопасности - в архиве.
+RUN if [ -f /etc/apt/sources.list ]; then sed -i 's|deb http://deb.debian.org/debian-security bullseye-security|deb [check-valid-until=no] http://archive.debian.org/debian-security bullseye-security|' /etc/apt/sources.list; fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+       make binutils ca-certificates curl file rpm cpio tar gzip xz-utils bzip2 p7zip-full patchelf pkg-config \
+       python3 python3-venv python3-pip zlib1g-dev libxkbcommon-dev libglvnd-dev \
+       libzstd1 libfontconfig1 libdbus-1-3 \
+    && (apt-get install -y --no-install-recommends libglib2.0-0t64 || apt-get install -y --no-install-recommends libglib2.0-0) \
+    && rm -rf /var/lib/apt/lists/*
+
+# Компилятор. GXX_PACKAGE - пакет дистрибутива (МОС 13: g++-14). GCC_SOURCE - версия gcc, которую надо
+# собрать из исходников (МОС 12: 11.4.0): архив с ftp.gnu.org сверяется с контрольными суммами с
+# sourceware.org (другой хост).
+ARG GXX_PACKAGE=g++
+ARG GCC_SOURCE=
+RUN if [ -z "${GCC_SOURCE}" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends "${GXX_PACKAGE}" && rm -rf /var/lib/apt/lists/*; \
+    else \
+        apt-get update && apt-get install -y --no-install-recommends g++ libgmp-dev libmpfr-dev libmpc-dev && rm -rf /var/lib/apt/lists/* \
+        && mkdir -p /cache/gcc && cd /cache/gcc \
+        && if [ ! -f "gcc-${GCC_SOURCE}.tar.xz" ]; then curl --fail --location --retry 3 -O "https://ftp.gnu.org/gnu/gcc/gcc-${GCC_SOURCE}/gcc-${GCC_SOURCE}.tar.xz"; fi \
+        && curl --fail --location --retry 3 "https://sourceware.org/pub/gcc/releases/gcc-${GCC_SOURCE}/sha512.sum" | grep " gcc-${GCC_SOURCE}.tar.xz\$" | sha512sum -c - \
+        && mkdir -p /tmp/gcc-build && tar -xf "gcc-${GCC_SOURCE}.tar.xz" -C /tmp/gcc-build \
+        && mkdir /tmp/gcc-build/obj && cd /tmp/gcc-build/obj \
+        && "../gcc-${GCC_SOURCE}/configure" --prefix=/opt/gcc --enable-languages=c,c++ --disable-multilib --disable-nls --disable-bootstrap --with-pkgversion="dno-tool build" \
+        && make -j"$(nproc)" && make install-strip \
+        && rm -rf /tmp/gcc-build; \
+    fi
+# Каталог gcc из исходников ищется раньше системного. Версионный g++-14 дистрибутива становится
+# компилятором по умолчанию (cc, c++, gcc, g++ в /usr/local/bin).
+ENV PATH="/opt/gcc/bin:${PATH}"
+RUN case "${GXX_PACKAGE}" in g++-*) v="${GXX_PACKAGE#g++-}"; \
+        for pair in gcc:gcc cc:gcc g++:g++ c++:g++; do ln -sf "/usr/bin/${pair#*:}-${v}" "/usr/local/bin/${pair%%:*}"; done ;; esac; \
+    c++ --version | head -1
+
+ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_CACHE_DIR=/cache/uv PIP_CACHE_DIR=/cache/pip
+RUN python3 -m venv /opt/uv-venv && /opt/uv-venv/bin/pip install uv \
+    && /opt/uv-venv/bin/uv venv --python 3.14 /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}" VIRTUAL_ENV=/opt/venv PYTHONDONTWRITEBYTECODE=1
+
+# Зависимости ядра, PyInstaller, cmake и ninja. aqtinstall нужен только для Windows.
+COPY requirements.txt /opt/recipe/requirements.txt
+RUN grep -v -i -E '^aqtinstall' /opt/recipe/requirements.txt > /opt/recipe/requirements-linux.txt \
+    && /opt/uv-venv/bin/uv pip install --python /opt/venv/bin/python --only-binary=:all: -r /opt/recipe/requirements-linux.txt \
+    && /opt/uv-venv/bin/uv pip freeze --python /opt/venv/bin/python > /opt/python-packages.txt
+
+# Официальный Qt (отдельным слоем: смена версии не пересобирает остальное).
+COPY packaging/linux/fetch_qt.py /opt/recipe/fetch_qt.py
+ARG QT_VERSION=6.6.2
+RUN python /opt/recipe/fetch_qt.py "${QT_VERSION}" /opt/qt /cache/qt
+ENV QT_DIR=/opt/qt/${QT_VERSION}/gcc_64
+
+WORKDIR /work
+CMD ["bash", "scripts/build_rpm.sh"]

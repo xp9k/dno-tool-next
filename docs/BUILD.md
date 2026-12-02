@@ -1,0 +1,164 @@
+# Сборка и поставка
+
+Три цели: Windows, МОС 12, МОС 13. Версия берётся из `protocol/__init__.py`.
+
+| Что | Скрипт | Результат |
+| --- | --- | --- |
+| Windows | `.\scripts\build_win.ps1 [-Core pyinstaller\|nuitka] [-Zip] [-CoreOnedir] [-Variant all\|installed\|portable] [-SkipSmoke]` | `dist\dno-tool\` и `dist\dno-tool-portable\` (с `-Zip` ещё `dist\dno-tool-<версия>-windows.zip` и `-windows-portable.zip`). Варианты - условная компиляция: установленный хранит системные данные в `%ProgramData%\dno-tool` (клиент `-DDNO_PORTABLE=OFF`), переносной - в `data\` рядом с программой (клиент `-DDNO_PORTABLE=ON`, ядро с `DNO_PORTABLE=1`: признак `dno-portable` внутри сборки, проверяет `check_core_bundle.py`) |
+| МОС 12 и МОС 13 | `.\scripts\build_linux.ps1 [-Core pyinstaller\|nuitka] [-Variant all\|mos12\|mos13] [-SkipSmoke]` | `dist\rpm\dno-tool-<версия>-1.mos12.x86_64.rpm` и `...mos13...` |
+| Весь дистрибутив | `.\scripts\build_all.ps1 [-Core pyinstaller\|nuitka] [-SkipWindows] [-SkipLinux] [-Variant ...]` | запускает два предыдущих (Windows с `-Zip`) |
+| Выпуск на GitHub | `.\scripts\release.ps1 [-Core pyinstaller\|nuitka] [-SkipBuild] [-DryRun] [-Replace] [-NotesFile файл]` | релиз `vX.Y.Z` с двумя zip и двумя RPM |
+
+Сборок два вида, они отличаются только тем, чем собрано ядро (`-Core`, по умолчанию `pyinstaller`):
+
+| | PyInstaller (`-Core pyinstaller`) | Nuitka (`-Core nuitka`) |
+| --- | --- | --- |
+| Ядро | `packaging/dno-core.spec` | `packaging/build_core_nuitka.py` (тот же состав, точка входа `packaging/dno_core_nuitka_entry.py`) |
+| Проверка состава | `packaging/check_core_bundle.py` по самому файлу | `packaging/check_core_bundle.py --nuitka-report` по `dno-core.dist` и отчёту компиляции |
+| Windows | `dist\dno-tool\`, `dist\dno-tool-portable\`, zip в `dist\` | то же в `dist\nuitka\` |
+| МОС 12 и МОС 13 | `dist\rpm\*.rpm` | `dist\rpm-nuitka\*.rpm` |
+| Что нужно | PyInstaller из `requirements.txt` | Nuitka и zstandard (`packaging/nuitka-requirements.txt`, ставятся сами), в Windows компилятор MSVC (Build Tools) |
+
+Имена файлов у обоих видов одинаковые, поэтому они лежат в разных каталогах. Клиент один и тот же (каталог
+сборки клиента общий). Оба вида после сборки запускают ядро на временном каталоге данных и проверяют ответы
+API (`packaging/smoke_core.py`, отключается `-SkipSmoke`). На стенде Linux образ один на оба вида.
+
+`release.ps1` собирает всё через `build_all.ps1` (с `-SkipBuild` берёт готовое из `dist`), проверяет, что есть все три файла, и
+публикует релиз `xp9k/dno-tool-next` через `gh`. Нужен файл `.env.tokens` в корне с `GITHUB_TOKEN_WRITE=...` (в git не входит).
+Описание - раздел `## [X.Y.Z]` файла `CHANGELOG.md` или файл из `-NotesFile`; без описания релиз не публикуется. Существующий
+релиз той же версии заменяется только с `-Replace`. `-DryRun` проверяет файлы и описание, ничего не публикуя. Имена файлов
+выбраны под обновление программы (`core/services/updater.py`): в Windows оно качает `-windows.zip`, на МОС - пакет
+того выпуска, который стоит на машине (`ROSA_OS_VERSION` из `/etc/os-release`: `.mos12.` или `.mos13.`); нет пакета этого
+выпуска - ближайший старее, затем новее.
+
+Linux собирается из Windows на WSL-стенде (дистрибутив `dno-build`: Ubuntu 24.04 и podman).
+Стенд общий с прежним dno-tool, но использует только свой каталог `/srv/dno-build/next`.
+
+## Windows
+
+```
+dist\dno-tool\
+  dno-tool.exe        загрузчик клиента со значком (600 КБ, без зависимостей)
+  dno-core.exe        ядро: один файл со всеми библиотеками внутри (57 МБ)
+  qt.conf             Plugins = bin
+  assets\             темы, значки, музыка
+  bin\                dno-tool-app.dll (клиент), DLL Qt и рантайм MinGW, плагины Qt
+```
+
+- Загрузчик нужен потому, что DLL Qt подключены к клиенту неявно, а загрузчик Windows ищет их
+  рядом с exe, не в подкаталоге. `client/launcher/launcher.cpp` собран статически, добавляет `bin`
+  к поиску DLL (`SetDllDirectoryW`) и вызывает `dnoRunApp` из `bin\dno-tool-app.dll`
+  (`client/src/main.cpp`). Процесс остаётся `dno-tool.exe`: имя exe пишется в блокировку
+  `QLockFile`, по нему ядро узнаёт клиента, а Qt ищет `qt.conf`, ассеты и `dno-core.exe` рядом
+  с ним.
+- Раскладка включается опцией CMake `DNO_SPLIT_LAYOUT` (только `build_win.ps1`). Обычная сборка
+  для разработки, тестов и снимков остаётся одним `dno-tool.exe`.
+- Значок и сведения о версии exe - `client/launcher/dno-tool.rc.in` (значок
+  `client/assets/icons/favicon.ico`, 16..256 пикселей); тот же значок у `dno-core.exe`. Значок окна
+  клиент ставит сам.
+- `windeployqt` запускается на `bin\dno-tool-app.dll`: DLL и плагины ложатся в `bin`.
+
+## Ядро
+
+Ядро - **один файл** `dno-core.exe` / `dno-core`: PyInstaller onefile по `packaging/dno-core.spec`, один spec
+для Windows и Linux, лишнее исключено (tkinter, unittest, setuptools, `PIL._avif`, `watchfiles` и др.).
+Размер файла 57 МБ на Windows и около 79 МБ на Linux. Основной вес - FFmpeg 9 из PyAV (`av.libs`, 64 МБ),
+убрать его без собственной сборки FFmpeg нельзя: он нужен записи камер.
+
+Цена одного файла (измерено на Windows, Python 3.14):
+
+| | один файл (по умолчанию) | папкой (`-CoreOnedir`, `DNO_CORE_ONEDIR=1`) |
+| --- | --- | --- |
+| Размер | 57 МБ | 126 МБ, 237 файлов |
+| Запуск ядра | распаковывает ~140 МБ во временный каталог: 2,7-3,5 с на Linux, 1-4 с на Windows | 0,4-0,8 с |
+| Временные файлы | `_MEI*` в TEMP или /tmp на время работы, убираются сами | нет |
+
+- **Служба Windows с onefile не проверена.** PyInstaller запускает второй процесс-распаковщик, а
+  диспетчер служб ждёт тот процесс, который запустил сам: служба может не стартовать (ошибка 1053 или
+  1063). Проверить нужно из окна «Настройки > Ядро», вкладка «Состояние» с правами администратора. Если не запустится,
+  для службы остаётся сборка с `-CoreOnedir`.
+- **Linux:** systemd запускает `dno-core --service`; загрузчик onefile пробрасывает сигналы дочернему
+  процессу. `/tmp` должен допускать запуск (не `noexec`) и вмещать ~140 МБ: на МОС это tmpfs.
+
+## Версия
+
+Одна константа: `__version__` в `protocol/__init__.py`. От неё берутся версия ядра (`/health`), версия
+клиента и exe (CMake читает файл при настройке), имя и версия RPM, имя zip. Для нового выпуска
+достаточно поменять её и собрать (`build_win.ps1`, `build_linux.ps1`).
+
+## Linux
+
+Из Windows на WSL-стенде: `.\scripts\build_linux.ps1` собирает два пакета, для МОС 12 и для МОС 13
+(`-Variant mos12` или `mos13` - один из них). Пакеты **не содержат Qt и другие библиотеки**: Qt 6 есть в
+репозиториях обеих систем, поэтому rpm по самому файлу требует `libQt6*.so.6`, а `dnf` доставляет
+зависимости. Единственное, что пакет везёт с собой, - ядро одним файлом `dno-core` со своими библиотеками (Python,
+FFmpeg 9 из PyAV и др.).
+
+| | МОС 12 | МОС 13 |
+| --- | --- | --- |
+| Репозитории | ROSA 2021.1 + MOS | ROSA 13 + MOS |
+| Qt 6 в системе | 6.6.2 | 6.11.1 |
+| glibc / libstdc++ | 2.33 / gcc 11.4 | 2.40 / gcc 14 |
+| Образ сборки | Debian 11 (glibc 2.31), gcc 11.4.0 из исходников | Ubuntu 24.04 (glibc 2.39), g++ 14.2 |
+| Файл | `dno-tool-<версия>-1.mos12.x86_64.rpm` | `dno-tool-<версия>-1.mos13.x86_64.rpm` |
+| Размер RPM / установлено | 79 МБ / 83 МБ | 80 МБ |
+
+Образ сборки (`packaging/linux/Containerfile`) без conda: родной компилятор и библиотеки Debian,
+официальный Qt 6 с master.qt.io (`packaging/linux/fetch_qt.py`: SHA1 каждого архива сверяется с
+файлом `.sha1`), Python 3.14 - автономная сборка CPython через `uv` (в Debian 3.14 нет), cmake и
+ninja из pip. Сборка в образе - `scripts/build_rpm.sh`: клиент (Release) против Qt образа, ядро по
+`packaging/dno-core.spec` (или Nuitka при `DNO_CORE_BUILDER=nuitka`), проверка ELF (`packaging/linux/audit_elf.py`), `rpmbuild` по
+`packaging/rpm/dno-tool.spec`.
+
+Что учтено:
+
+- **Версия Qt - версия системы.** Клиент использует приватный интерфейс Qt (`QZipReader`/`QZipWriter`
+  для архивов значков и ключей, `QtCore/private`). Символ приватного интерфейса называется
+  `Qt_6_PRIVATE_API` без минорной версии, поэтому rpm отказывается ставить пакет на Qt **старее**
+  сборочной (`Qt_6.6`, `Qt_6.11`), но не на более новую: на новой минорной версии клиент может
+  упасть. Версии задаются параметрами `-Mos12QtVersion` и `-Mos13QtVersion` (`rpm -qa | grep Qt6Core`
+  на системе). Если в системе обновят Qt, пересоберите пакет.
+- **Компилятор - самый новый из тех, чьи требования система выполняет.** Клиент использует libstdc++
+  системы, а собранный новым gcc он требует символов вроде `CXXABI_1.3.15`: в МОС 12 (gcc 11.4) их нет, и
+  dnf отказывается ставить пакет. Поэтому для МОС 12 образ собирает gcc 11.4.0 из исходников на
+  Debian 11 (в нём только gcc 10; сборка один раз, образ кэшируется, архив сверяется с суммами
+  sourceware.org), а для МОС 13 берёт g++-14 Ubuntu 24.04 (в системе gcc 14.3). `audit_elf.py` на
+  сборке проверяет glibc, `GLIBCXX` и `CXXABI` клиента против пределов системы: у МОС 12 клиент
+  получает `GLIBCXX 3.4.29` (предел) и `CXXABI 1.3.9`, у МОС 13 `CXXABI 1.3.15` (предел). Сборка на glibc
+  новее системной не годится (Debian 12 давал `GLIBC_2.34`).
+- **Клиенту нужна Qt 6.6+.** Код, которому нужна более новая, защищён проверкой `QT_VERSION`
+  (смена фильтра прокси-модели - `dno::FilterProxyModel` в `ui/common/filterproxy.h`; остальные различия описаны в `qtcompat.h`; `checkStateChanged` (6.7) заменён на `toggled`).
+- Инструменты (`moc`, `rcc`) официального Qt 6.10 и новее требуют glibc 2.34: образ для МОС 13 - Ubuntu
+  24.04 (glibc 2.39 не выше 2.40 системы).
+
+### Что проверено
+
+Пакеты не ставились, а проверялись на настоящих машинах (`/tmp`, `dnf install --assumeno`,
+`rpm -U --test`, `ldd`, запуск клиента offscreen, `dno-core --help`, затем файлы удалялись):
+
+| Машина | Результат |
+| --- | --- |
+| МОС 12, 192.168.1.224 (glibc 2.33, Qt 6.6.2) | `dnf` разрешает зависимости, `ldd` чист, клиент на системном Qt и ядро запускаются |
+| МОС 13, 172.16.137.39 (glibc 2.40, Qt 6.11.1) | то же, обновление поверх `dno-tool-0.15.17` |
+
+Первая установка пакета включает `dno-core.service` в автозапуск и запускает его (`%post`, только при `$1 -eq 1`);
+обновление состояние службы не меняет: отключённая остаётся отключённой, работающая перезапускается.
+
+Не проверено: настоящий графический сеанс (xcb) и службу `dno-core.service` из пакета, просмотр камер
+(плагин FFmpeg из пакета Qt Multimedia системы) на Linux.
+
+## kmsvnc
+
+VNC-сервер экрана через DRM/KMS, который мастер настройки ставит на хосты. Он пакетом RPM (один для МОС 12
+и 13) лежит внутри ядра: `core/setup/assets` входит в `datas` `packaging/dno-core.spec`.
+
+- Исходники и рецепт - отдельный проект `..\kmsvnc` рядом с этим (`src/`, `kmsvnc.spec`, `build.sh`, свой git). Путь - параметр `-Source`.
+- `.\scripts\build_kmsvnc.ps1 -Update`: сборка в контейнере ROSA 2021.1 (WSL-стенд, образ и пакеты МОС
+  скачиваются из сети), затем `scripts/update_kmsvnc_asset.py` кладёт RPM в `core/setup/assets` и
+  переписывает имя, SHA-256 и версию в установщике и в настройках. Выпуск пакета (`Release` в spec)
+  поднимайте при каждой правке исходников.
+- Состав готового ядра проверяет `packaging/check_core_bundle.py` (`build_win.ps1`, `build_rpm.sh`): внутри
+  должны быть RPM kmsvnc с тем же именем и SHA-256, что в установщике, модули всех установщиков мастера
+  (kmsvnc, x11vnc, KRFB, Veyon, SSH...), скрипты записи GStreamer/FFmpeg и блокировки сеанса, файлы веба.
+  x11vnc и GStreamer на хосты ставятся из репозиториев хоста (`dnf`): в программе лежат их установщики
+  и скрипты, но не пакеты.

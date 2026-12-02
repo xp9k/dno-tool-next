@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DNO Tool
+Comment=Инструмент управления компьютерами по SSH
+Exec=dno-tool
+Icon=dno-tool
+Terminal=false
+Categories=System;Network;Settings;
+StartupNotify=true

@@ -1,0 +1,216 @@
+#pragma once
+
+// «Настройки камер ЕЦХД»: вкладки «Камеры» (адрес - кабинет - камера, учётные данные
+// камеры), «Подключение», «Просмотр», «Запись», «Кодирование». Проверка и запись настроек -
+// в ядре (`PUT /cameras/settings`), учётные данные камер сохраняются сразу
+// (`PUT /credentials?scope=cameras`), выбор по умолчанию - по «Сохранить».
+
+#include "ui/cameras/camerapreview.h"
+#include "ui/common/credentialselector.h"
+
+#include <QDialog>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QTreeWidget>
+
+class QComboBox;
+class QDialogButtonBox;
+class QDoubleSpinBox;
+class QFormLayout;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QSlider;
+class QSpinBox;
+class QTabWidget;
+
+namespace dno {
+
+class CoreConnection;
+
+// Учётные данные камер из ядра (`/credentials?scope=cameras`).
+class CameraCredentialSource : public CredentialSource
+{
+    Q_OBJECT
+
+public:
+    explicit CameraCredentialSource(CoreConnection *connection, QObject *parent = nullptr);
+
+    QJsonArray items() const override { return m_items; }
+    QString defaultIid() const { return m_defaultIid; }
+    // Набор {scope, default_iid, items}.
+    void setCredentials(const QJsonObject &set);
+    void reload(QObject *context, std::function<void(bool, const QString &)> done);
+    void save(const QJsonArray &items, QObject *context, std::function<void(bool, const QString &)> done) override;
+    void saveDefault(const QString &iid, QObject *context, std::function<void(bool, const QString &)> done);
+    QString title() const override;
+    QString hint() const override;
+    QString savedMessage() const override;
+
+private:
+    CoreConnection *m_connection;
+    QJsonArray m_items;
+    QString m_defaultIid;
+};
+
+// Ползунок с подписью значения; special - текст для нуля.
+class LabeledSlider : public QWidget
+{
+    Q_OBJECT
+
+public:
+    LabeledSlider(int low, int high, int value, const QString &suffix = QString(), const QString &special = QString(),
+                  int step = 1, QWidget *parent = nullptr);
+    int value() const;
+    void setValue(int value);
+    void setHint(const QString &text);
+    QSlider *slider() const { return m_slider; }
+
+private:
+    void refresh(int value);
+
+    QString m_suffix;
+    QString m_special;
+    QSlider *m_slider;
+    QLabel *m_label;
+};
+
+// Дерево камер: перетаскивание адресов между адресами, кабинетов в адреса, камер в кабинеты.
+class CamerasTree : public QTreeWidget
+{
+    Q_OBJECT
+
+public:
+    explicit CamerasTree(QWidget *parent = nullptr);
+    // Уровень узла: 0 - адрес, 1 - кабинет, 2 - камера.
+    static int kind(const QTreeWidgetItem *item);
+    // Переместить узел по правилам дерева (открыто для тестов); false - перенос запрещён.
+    bool moveItem(QTreeWidgetItem *source, QTreeWidgetItem *target);
+
+protected:
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
+};
+
+class CameraSettingsDialog : public QDialog
+{
+    Q_OBJECT
+
+public:
+    explicit CameraSettingsDialog(CoreConnection *connection, QWidget *parent = nullptr);
+
+    void handleEvent(const QString &type, const QJsonObject &data);
+    bool isLoaded() const { return m_loaded; }
+    CamerasTree *camerasTree() const { return m_camTree; }
+    QTabWidget *tabs() const { return m_tabs; }
+    QLabel *noticeLabel() const { return m_noticeLabel; }
+    QLabel *previewLabel() const { return m_previewLabel; }
+    QLabel *testResult() const { return m_testResult; }
+    QPushButton *testButton() const { return m_testButton; }
+    CredentialSelector *credentialSelector() const { return m_credentialSelector; }
+    CameraCredentialSource *credentialSource() const { return m_credentialSource; }
+    QLineEdit *outputEdit() const { return m_outputEdit; }
+    QComboBox *previewDecodingCombo() const { return m_previewDecodingCombo; }
+    QComboBox *previewOutputCombo() const { return m_previewOutputCombo; }
+    QComboBox *recordEncoderCombo() const { return m_recordEncoderCombo; }
+    QComboBox *recordVideoCombo() const { return m_recordVideoCombo; }
+    QWidget *extraField(const QString &key) const { return m_extraFields.value(key); }
+    void addAddress();
+    void addCabinet();
+    void addCamera();
+    void removeSelected();
+    void importDevices(const QStringList &hosts);
+    void testConnection();
+    // Собрать настройки окна; ошибка проверки дерева - в error.
+    QJsonObject collectSettings(QString *error);
+    // Плеер и параметры просмотра: хранятся у пользователя (ClientSettings), в collectSettings их нет.
+    QJsonObject viewValues() const;
+    void applyDecoderProbe(const QList<PreviewDecoder> &decoders);
+    void updatePreviewHint();
+    void save();
+
+signals:
+    void loaded();
+    void saved();
+    void hardwareLoaded();
+
+public slots:
+    void done(int result) override;
+
+private:
+    void setupUi();
+    QWidget *buildCamerasTab();
+    QWidget *buildConnectionTab();
+    QWidget *buildViewTab();
+    QWidget *buildRecordTab();
+    QWidget *buildEncodingTab();
+    QWidget *scroll(QWidget *widget);
+    void addSliderField(QFormLayout *form, const QString &key, const QString &label, int low, int high,
+                        const QString &suffix = QString(), const QString &special = QString(), int step = 1);
+    void addIntegerField(QFormLayout *form, const QString &key, const QString &label, int low, int high,
+                         const QString &suffix = QString());
+    void load();
+    void loadSettings();
+    void loadData();
+    void buildCamerasTree();
+    QList<QTreeWidgetItem *> cameraItems() const;
+    void refreshCredentialLabels();
+    QString defaultCredentialIid() const;
+    void updatePreview();
+    void syncRecordVideo();
+    void syncRecordAudio();
+    QTreeWidgetItem *selectedAddressItem() const;
+    QTreeWidgetItem *selectedCabinetItem() const;
+    QTreeWidgetItem *newAddress(const QString &name);
+    QTreeWidgetItem *newCabinet(QTreeWidgetItem *address, const QString &name);
+    QTreeWidgetItem *newCamera(QTreeWidgetItem *cabinet, const QString &name, const QString &ip);
+    int nextAddressIndex() const;
+    int nextCabinetIndex(QTreeWidgetItem *address) const;
+    int nextCameraIndex(QTreeWidgetItem *cabinet) const;
+    void openScanner();
+
+    CoreConnection *m_connection;
+    CameraCredentialSource *m_credentialSource;
+    QJsonObject m_cfg;
+    QString m_loadError;
+    bool m_loaded = false;
+    QString m_probeId;
+    int m_previewGeneration = 0;
+    QHash<QString, QWidget *> m_extraFields;
+
+    QLabel *m_errorLabel;
+    QLabel *m_noticeLabel;
+    QTabWidget *m_tabs;
+    QDialogButtonBox *m_buttonBox;
+    CredentialSelector *m_credentialSelector;
+    QSpinBox *m_timeoutSpin;
+    QSpinBox *m_pingIntervalSpin;
+    QPushButton *m_testButton;
+    QLabel *m_testResult;
+    QComboBox *m_previewDecodingCombo;
+    QComboBox *m_previewOutputCombo;
+    QLabel *m_previewRestartHint = nullptr;
+    QList<PreviewDecoder> m_decoderProbe;
+    QComboBox *m_previewFpsCombo;
+    QComboBox *m_previewResolutionCombo;
+    QComboBox *m_previewTransportCombo;
+    QComboBox *m_playerCombo;
+    QComboBox *m_recordVideoCombo;
+    QComboBox *m_recordEncoderCombo;
+    QComboBox *m_recordPresetCombo;
+    QComboBox *m_recordResolutionCombo;
+    QComboBox *m_recordAudioCombo;
+    QComboBox *m_recordAudioRateCombo;
+    QComboBox *m_recordAudioChannelsCombo;
+    QLineEdit *m_outputEdit;
+    QLineEdit *m_pathMaskEdit;
+    QLineEdit *m_fileMaskEdit;
+    QDoubleSpinBox *m_maxHoursSpin;
+    QDoubleSpinBox *m_minFreeSpin;
+    QDoubleSpinBox *m_emergencyFreeSpin;
+    QLabel *m_previewLabel;
+    CamerasTree *m_camTree;
+};
+
+} // namespace dno

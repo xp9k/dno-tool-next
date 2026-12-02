@@ -1,0 +1,4 @@
+# Сборка ядра Nuitka (packaging/build_core_nuitka.py): только для сборок с -Core nuitka (build_win.ps1, build_linux.ps1, build_all.ps1).
+nuitka==4.4.1
+# Сжатие onefile.
+zstandard==0.25.0

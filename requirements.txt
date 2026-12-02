@@ -1,0 +1,31 @@
+# Ядро
+fastapi==0.141.1
+uvicorn[standard]==0.53.0
+pydantic==2.13.5
+websockets==17.1
+cryptography==50.0.1
+paramiko==5.0.0
+psutil==7.2.2
+certifi==2026.10.23
+# Импорт Ansible (как в dno-tool) и подсветка редакторов кода
+PyYAML==6.0.3
+Pygments==2.21.0
+# Масштабирование и JPEG миниатюр экранов
+Pillow==13.0.0
+# Veyon WebAPI
+requests==2.34.2
+# ICMP-проба сканера без системного ping
+icmplib==3.0.4
+# Запись камер и проверка медиафайлов (FFmpeg внутри пакета)
+av==19.0.2
+
+# Тесты
+pytest==9.1.1
+httpx==0.28.1
+
+# Сборка клиента C++ и общей папки dist (Qt ставится в D:\Qt, см. docs/BUILD.md)
+cmake
+ninja
+aqtinstall
+pyinstaller
+ldap3==2.9.1
