@@ -249,7 +249,7 @@ class TenantManager:
         if runtime is None:
             return True
         return bool(runtime.hub.client_count() or tenant.owners.alive() or runtime.cameras.has_active()
-                    or runtime.jobs.current() is not None)
+                    or runtime.local_recording.has_active() or runtime.jobs.current() is not None)
 
     def _reap_loop(self) -> None:
         while not self._closing.wait(1.0):

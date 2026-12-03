@@ -3,6 +3,7 @@
 #include "core/coreconnection.h"
 #include "ui/main/toolbars.h"
 
+#include <QFileInfo>
 #include <QJsonArray>
 
 namespace dno {
@@ -77,19 +78,20 @@ QString captionText(const QJsonObject &host, const QStringList &fields, bool onl
         if (!value.isEmpty())
             parts.append(value);
     }
-    return recordingMark(online, info) + parts.join(QStringLiteral(" - "));
+    return parts.join(QStringLiteral(" - "));
 }
 
-QString recordingMark(bool online, const QJsonObject &info)
+Recording remoteRecording(bool online, const QJsonObject &info)
 {
-    // На хосте идёт удалённая запись или трансляция: отметка перед подписью при любом наборе полей.
-    return online && !info.value(QStringLiteral("recording")).toString().trimmed().isEmpty()
-               ? QString::fromUtf8(RecordingMark)
-               : QString();
+    // Ядро пишет «идёт запись», «идёт трансляция» или «идут запись и трансляция».
+    const QString text = info.value(QStringLiteral("recording")).toString().trimmed();
+    if (!online || text.isEmpty())
+        return Recording::None;
+    return text.contains(QStringLiteral("запись")) ? Recording::Record : Recording::Stream;
 }
 
 QString tooltipText(const QJsonObject &host, const QStringList &enabled, int sshPort, bool showLive, bool online,
-                    const QJsonObject &info, bool fetching)
+                    const QJsonObject &info, bool fetching, const QJsonObject &local)
 {
     QStringList lines;
     QStringList live;
@@ -128,6 +130,11 @@ QString tooltipText(const QJsonObject &host, const QStringList &enabled, int ssh
     const QString recording = info.value(QStringLiteral("recording")).toString().trimmed();
     if (online && !recording.isEmpty())
         live.prepend(QStringLiteral("Удалённая запись: %1").arg(recording));
+    if (local.value(QStringLiteral("active")).toBool()) {
+        const QString path = local.value(QStringLiteral("path")).toString();
+        live.append(QStringLiteral("Запись трансляции на этот компьютер%1")
+                        .arg(path.isEmpty() ? QString() : QStringLiteral(": ") + QFileInfo(path).fileName()));
+    }
     return (lines + live).join(QLatin1Char('\n'));
 }
 
@@ -135,8 +142,37 @@ QString tooltipText(const QJsonObject &host, const QStringList &enabled, int ssh
 
 HostInfoStore::HostInfoStore(CoreConnection *connection, QObject *parent) : QObject(parent), m_connection(connection) {}
 
+void HostInfoStore::setLocalRecordings(const QJsonArray &items)
+{
+    // Список перерисовывает только хосты, у которых запись началась, кончилась или сменила файл:
+    // событие во время записи приходит раз в секунду.
+    QHash<QString, QJsonObject> next;
+    for (const QJsonValue &value : items) {
+        const QJsonObject item = value.toObject();
+        if (item.value(QStringLiteral("active")).toBool())
+            next.insert(item.value(QStringLiteral("iid")).toString(), item);
+    }
+    QSet<QString> changed;
+    const auto same = [](const QJsonObject &a, const QJsonObject &b) {
+        return a.value(QStringLiteral("path")) == b.value(QStringLiteral("path"));
+    };
+    for (auto it = m_local.cbegin(); it != m_local.cend(); ++it)
+        if (!next.contains(it.key()) || !same(it.value(), next.value(it.key())))
+            changed.insert(it.key());
+    for (auto it = next.cbegin(); it != next.cend(); ++it)
+        if (!m_local.contains(it.key()))
+            changed.insert(it.key());
+    m_local = next;
+    for (const QString &iid : std::as_const(changed))
+        emit updated(iid);
+}
+
 void HostInfoStore::reload()
 {
+    m_connection->get(QStringLiteral("/recording/local"), this, [this](const ApiResult &result) {
+        if (result.ok)
+            setLocalRecordings(result.object().value(QStringLiteral("items")).toArray());
+    });
     m_connection->get(QStringLiteral("/hosts-info"), this, [this](const ApiResult &result) {
         if (!result.ok)
             return;

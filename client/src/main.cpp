@@ -16,6 +16,7 @@
 #include "ui/common/coredata.h"
 #include "ui/hosts/sshkeysdialog.h"
 #include "ui/main/devicetree.h"
+#include "ui/main/hostinfo.h"
 #include "ui/common/icons.h"
 #include "ui/main/mainwindow.h"
 #include "ui/main/trayhelper.h"
@@ -615,6 +616,34 @@ static int runApp(int argc, char *argv[])
                 view->thumbnails->setChecked(true);
             });
             QTimer::singleShot(16000, &window, [&window, path] {
+                window.grab().save(path);
+                QApplication::quit();
+            });
+        } else if (dialog.startsWith(QLatin1String("recordingmark:"))) {
+            // Главное окно, у хоста «recordingmark:<имя>» красный значок записи: показана запись
+            // трансляции на этот компьютер (элемент события recording.local).
+            const QString hostName = dialog.section(QLatin1Char(':'), 1);
+            const auto mark = [&window, hostName] {
+                std::function<QString(QStandardItem *)> find = [&](QStandardItem *parent) -> QString {
+                    for (int row = 0; row < parent->rowCount(); ++row) {
+                        QStandardItem *child = parent->child(row);
+                        if (child->text() == hostName && !child->data(dno::DeviceTreeView::IidRole).toString().isEmpty())
+                            return child->data(dno::DeviceTreeView::IidRole).toString();
+                        if (const QString found = find(child); !found.isEmpty())
+                            return found;
+                    }
+                    return {};
+                };
+                const QString iid = find(window.tree()->treeModel()->invisibleRootItem());
+                if (auto *store = window.findChild<dno::HostInfoStore *>(); store && !iid.isEmpty())
+                    store->setLocalRecordings(QJsonArray{QJsonObject{
+                        {QStringLiteral("iid"), iid}, {QStringLiteral("active"), true},
+                        {QStringLiteral("status"), QStringLiteral("recording")},
+                        {QStringLiteral("path"), QStringLiteral("C:/Records/%1.mkv").arg(hostName)}}});
+            };
+            QTimer::singleShot(4000, &window, mark);
+            QTimer::singleShot(8000, &window, mark);
+            QTimer::singleShot(10000, &window, [&window, path] {
                 window.grab().save(path);
                 QApplication::quit();
             });

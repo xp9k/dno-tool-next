@@ -31,6 +31,7 @@
 #include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -208,6 +209,7 @@ RemoteRecordingDialog::RemoteRecordingDialog(CoreConnection *connection, const Q
     loadSettings();
     updateConnectionUrl();
     updateButtons();
+    updateLocalStatus();
 }
 
 // --- Интерфейс ---------------------------------------------------------------------------
@@ -432,6 +434,51 @@ void RemoteRecordingDialog::buildUi()
     streamButtons->addWidget(m_ffplayButton);
     streamButtons->addWidget(m_vlcButton);
     streamLayout->addLayout(streamButtons);
+
+    // Запись идущей трансляции на этот компьютер: поток принимает ядро (та же библиотека, что у записи камер).
+    auto *localGroup = new QGroupBox(QStringLiteral("Запись трансляции на этот компьютер"));
+    localGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    auto *localLayout = new QVBoxLayout(localGroup);
+    localLayout->setSpacing(4);
+    auto *localDirRow = new QHBoxLayout();
+    localDirRow->setSpacing(4);
+    auto *localDirLabel = new QLabel(QStringLiteral("Папка:"));
+    m_localDirEdit = new QLineEdit();
+    m_localDirEdit->setPlaceholderText(QStringLiteral("Папка для файлов записи"));
+    localDirLabel->setBuddy(m_localDirEdit);
+    auto *localBrowse = toolButton(QStringLiteral("menu_folder"), QStringLiteral("Обзор…"),
+                                   QStringLiteral("Выбрать папку для записи"), true);
+    connect(localBrowse, &QToolButton::clicked, this, [this] {
+        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Папка для записи трансляции"),
+                                                              m_localDirEdit->text());
+        if (!dir.isEmpty())
+            m_localDirEdit->setText(QDir::toNativeSeparators(dir));
+    });
+    localDirRow->addWidget(localDirLabel);
+    localDirRow->addWidget(m_localDirEdit, 1);
+    localDirRow->addWidget(localBrowse);
+    localLayout->addLayout(localDirRow);
+    auto *localButtons = new QHBoxLayout();
+    localButtons->setSpacing(4);
+    // Подпись и иконку задаёт updateButtons по состоянию записи.
+    m_localRecButton = toolButton(QStringLiteral("menu_camera_record"), QString());
+    connect(m_localRecButton, &QToolButton::clicked, this, &RemoteRecordingDialog::toggleLocalRecording);
+    m_localFolderButton = toolButton(QStringLiteral("menu_folder"), QStringLiteral("Открыть папку"),
+                                     QStringLiteral("Открыть папку с записями"));
+    connect(m_localFolderButton, &QToolButton::clicked, this, [this] {
+        const QString dir = m_localDirEdit->text().trimmed();
+        if (!dir.isEmpty() && QFileInfo(dir).isDir())
+            sessionuser::openUrl(QUrl::fromLocalFile(dir));
+    });
+    localButtons->addWidget(m_localRecButton);
+    localButtons->addStretch();
+    localButtons->addWidget(m_localFolderButton);
+    localLayout->addLayout(localButtons);
+    m_localStatus = new QLabel(QString());
+    m_localStatus->setWordWrap(true);
+    m_localStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    localLayout->addWidget(m_localStatus);
+    streamLayout->addWidget(localGroup);
     streamLayout->addStretch();
 
     // URL потока: известен только после запуска, поэтому внизу вкладки.
@@ -587,6 +634,7 @@ void RemoteRecordingDialog::openSession()
                             }
                             self->m_sessionId = id;
                             self->applyState(result.object().value(QStringLiteral("state")).toObject());
+                            self->loadLocalRecording();
                             self->updateButtons();
                             // Сессия могла остаться работать после закрытия окна: найти её.
                             self->sendAction(QStringLiteral("discover"));
@@ -637,6 +685,15 @@ void RemoteRecordingDialog::forgetSession()
 
 void RemoteRecordingDialog::handleEvent(const QString &type, const QJsonObject &data)
 {
+    // Записи трансляций - общее событие ядра для всех программ: окно берёт элемент своего хоста.
+    if (type == QLatin1String("recording.local")) {
+        QJsonObject own;
+        for (const QJsonValue &value : data.value(QStringLiteral("items")).toArray())
+            if (str(value.toObject(), "iid") == m_iid)
+                own = value.toObject();
+        setLocalRecording(own);
+        return;
+    }
     if (m_sessionId.isEmpty() || str(data, "client_id") != m_connection->clientId() || str(data, "session_id") != m_sessionId)
         return;
     if (type == QLatin1String("recording.state")) {
@@ -731,6 +788,11 @@ void RemoteRecordingDialog::loadSettings()
             value = findPlayer(fallback);
         edit->setText(value.isEmpty() ? fallback : value);
     }
+    const QString localDir = players.value(QStringLiteral("local_dir")).toString();
+    m_localDirEdit->setText(!localDir.isEmpty() ? localDir
+                                                : QDir::toNativeSeparators(
+                                                      QStandardPaths::writableLocation(QStandardPaths::MoviesLocation)
+                                                      + QStringLiteral("/dno-tool")));
     const QVariantMap saved = viewState.map(m_deviceStateId);
     m_scanResults = QJsonArray::fromVariantList(saved.value(QStringLiteral("video")).toList());
     m_scanAudioResults = QJsonArray::fromVariantList(saved.value(QStringLiteral("audio")).toList());
@@ -773,6 +835,7 @@ void RemoteRecordingDialog::saveSettings()
     QVariantMap players;
     players.insert(QStringLiteral("ffplay_path"), m_ffplayPathEdit->text());
     players.insert(QStringLiteral("vlc_path"), m_vlcPathEdit->text());
+    players.insert(QStringLiteral("local_dir"), m_localDirEdit->text());
     QVariantMap settings;
     settings.insert(QStringLiteral("generated_filename"), m_generatedFilename);
     settings.insert(QStringLiteral("video"), m_scanResults.toVariantList());
@@ -1525,6 +1588,120 @@ void RemoteRecordingDialog::updateButtons()
         widget->setEnabled(!isBusy);
     m_gstInstallButton->setEnabled(!isBusy && !m_installing);
     m_scanButton->setEnabled(!isBusy && !m_scanning);
+
+    // Запись трансляции на этот компьютер: начать можно, пока трансляция идёт, остановить - всегда.
+    const bool localActive = m_local.value(QStringLiteral("active")).toBool();
+    const bool localStopping = str(m_local, "status") == QLatin1String("stopping");
+    const bool streamLive = running && (code() == QLatin1String("running") || code() == QLatin1String("restarting"));
+    QString localText;
+    if (localStopping) {
+        localText = QStringLiteral("Остановка записи…");
+        setButtonIcon(m_localRecButton, QStringLiteral("menu_camera_stop"));
+        m_localRecButton->setEnabled(false);
+    } else if (localActive) {
+        localText = QStringLiteral("Остановить запись");
+        const double elapsed = m_local.value(QStringLiteral("elapsed")).toDouble();
+        if (str(m_local, "status") == QLatin1String("recording") && elapsed > 0) {
+            const qint64 seconds = qint64(elapsed);
+            localText += QStringLiteral(" · ") + (seconds >= 3600 ? QStringLiteral("%1:%2:%3")
+                                                                        .arg(seconds / 3600)
+                                                                        .arg(seconds / 60 % 60, 2, 10, QLatin1Char('0'))
+                                                                        .arg(seconds % 60, 2, 10, QLatin1Char('0'))
+                                                                  : QStringLiteral("%1:%2")
+                                                                        .arg(seconds / 60)
+                                                                        .arg(seconds % 60, 2, 10, QLatin1Char('0')));
+        }
+        setButtonIcon(m_localRecButton, QStringLiteral("menu_camera_stop"));
+        m_localRecButton->setEnabled(!m_localPending);
+    } else {
+        localText = QStringLiteral("Записать трансляцию");
+        setButtonIcon(m_localRecButton, QStringLiteral("menu_camera_record"));
+        m_localRecButton->setEnabled(streamLive && !closing() && !m_localPending);
+    }
+    m_localRecButton->setText(localText);
+    m_localRecButton->setAccessibleName(localText);
+    m_localRecButton->setToolTip(localActive || streamLive
+                                     ? QStringLiteral("Поток FFmpeg (TCP, HTTP) принимает одного зрителя: пока идёт "
+                                                      "запись, плеер к нему не подключится. RTSP GStreamer - без ограничения.")
+                                     : QStringLiteral("Сначала запустите трансляцию"));
+    m_localDirEdit->setEnabled(!localActive);
+}
+
+// --- Запись трансляции на этот компьютер ---------------------------------------------------
+
+void RemoteRecordingDialog::loadLocalRecording()
+{
+    m_connection->get(QStringLiteral("/recording/local"), this, [this](const ApiResult &result) {
+        if (result.ok)
+            handleEvent(QStringLiteral("recording.local"), result.object());
+    });
+}
+
+void RemoteRecordingDialog::setLocalRecording(const QJsonObject &item)
+{
+    // Запись кончилась (элемент пропал): строка показывает последний записанный файл.
+    const QJsonArray files = (item.isEmpty() ? m_local : item).value(QStringLiteral("files")).toArray();
+    if (!files.isEmpty())
+        m_localLastFile = files.last().toString();
+    m_local = item;
+    if (!item.isEmpty())
+        m_localError.clear();
+    updateLocalStatus();
+    updateButtons();
+    emit changed();
+}
+
+void RemoteRecordingDialog::updateLocalStatus()
+{
+    const QString status = str(m_local, "status");
+    const QString file = QFileInfo(str(m_local, "path")).fileName();
+    const QString error = str(m_local, "error");
+    QString text;
+    if (!m_localError.isEmpty())
+        text = m_localError;
+    else if (status == QLatin1String("starting"))
+        text = QStringLiteral("Подключение к трансляции…");
+    else if (status == QLatin1String("recording"))
+        text = QStringLiteral("Идёт запись: %1, %2 МиБ")
+                   .arg(file, QString::number(m_local.value(QStringLiteral("size")).toDouble() / 1048576.0, 'f', 1));
+    else if (status == QLatin1String("reconnecting"))
+        text = QStringLiteral("Переподключение к трансляции…") + (error.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(error));
+    else if (status == QLatin1String("stopping"))
+        text = QStringLiteral("Остановка записи…");
+    else if (status == QLatin1String("error"))
+        text = QStringLiteral("Запись остановлена: %1").arg(error);
+    else if (!m_localLastFile.isEmpty())
+        text = QStringLiteral("Записано: %1").arg(QDir::toNativeSeparators(m_localLastFile));
+    m_localStatus->setText(text);
+    m_localStatus->setVisible(!text.isEmpty());
+}
+
+void RemoteRecordingDialog::toggleLocalRecording()
+{
+    if (m_localPending)
+        return;
+    const auto finished = [this](const ApiResult &result) {
+        m_localPending = false;
+        m_localError = result.ok ? QString() : result.message;
+        updateLocalStatus();
+        updateButtons();
+    };
+    if (m_local.value(QStringLiteral("active")).toBool()) {
+        m_localPending = true;
+        m_connection->request("DELETE", QStringLiteral("/hosts/%1/recording/local").arg(m_iid), QJsonValue(), {}, this,
+                              finished);
+    } else {
+        const QString dir = m_localDirEdit->text().trimmed();
+        if (dir.isEmpty() || QFileInfo(dir).isRelative()) {
+            m_localError = QStringLiteral("Укажите полный путь к папке записи");
+            updateLocalStatus();
+            return;
+        }
+        m_localPending = true;
+        sendAction(QStringLiteral("local_start"), QJsonObject{{QStringLiteral("directory"), QDir::toNativeSeparators(dir)}},
+                   finished);
+    }
+    updateButtons();
 }
 
 void RemoteRecordingDialog::sessionChanged()
@@ -1654,8 +1831,11 @@ QString RemoteRecordingDialog::askCloseAction()
     QMessageBox box(QMessageBox::Question, QStringLiteral("Закрытие окна"),
                     QStringLiteral("%1 работает на хосте %2.").arg(what, m_name.isEmpty() ? m_host : m_name),
                     QMessageBox::NoButton, this);
-    box.setInformativeText(QStringLiteral("Её можно оставить работать без этого окна. Чтобы снова управлять ею, "
-                                          "откройте удалённую запись для этого хоста: окно подключится само."));
+    QString informative = QStringLiteral("Её можно оставить работать без этого окна. Чтобы снова управлять ею, "
+                                         "откройте удалённую запись для этого хоста: окно подключится само.");
+    if (m_local.value(QStringLiteral("active")).toBool())
+        informative += QStringLiteral("\n\nТрансляция записывается на этот компьютер: «Остановить» остановит и запись.");
+    box.setInformativeText(informative);
     QPushButton *leave = box.addButton(QStringLiteral("Оставить работать"), QMessageBox::AcceptRole);
     QPushButton *stop = box.addButton(QStringLiteral("Остановить"), QMessageBox::DestructiveRole);
     box.addButton(QMessageBox::Cancel);

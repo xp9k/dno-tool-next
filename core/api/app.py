@@ -1258,6 +1258,14 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
         client_id = (request.headers.get(CLIENT_ID_HEADER) or "").strip() or None
         return runtime.recording.action(session_id, client_id, action, body or {})
 
+    @app.get(f"{API_PREFIX}/recording/local", dependencies=auth)
+    def recording_local() -> dict:
+        return {"items": runtime.local_recording.state()}
+
+    @app.delete(f"{API_PREFIX}/hosts/{{iid}}/recording/local", dependencies=auth)
+    def recording_local_stop(iid: str) -> dict:
+        return {"stopped": runtime.local_recording.stop(iid)}
+
     # --- Редактор политик Polkit (этап D) -------------------------------------------------
 
     @app.get(f"{API_PREFIX}/polkit/permissions", dependencies=auth)

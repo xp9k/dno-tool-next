@@ -1,9 +1,9 @@
-"""RTSP TCP через avformat с тайм-аутами и владением контейнером в потоке."""
+"""RTSP TCP (и потоки TCP/HTTP трансляции хоста) через avformat с тайм-аутами и владением контейнером в потоке."""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from fractions import Fraction
 from typing import Any, BinaryIO
 
@@ -43,6 +43,20 @@ def open_camera(url: str, timeout: float, *, hwaccel: Any = None) -> Any:
         },
     )
 
+
+
+STREAM_SCHEMES = ("rtsp://", "rtsps://", "tcp://", "http://", "https://")
+
+
+def open_stream(url: str, timeout: float, *, hwaccel: Any = None) -> Any:
+    """Поток трансляции: RTSP (GStreamer) или MPEG-TS по TCP и HTTP (FFmpeg на хосте)."""
+    lower = url.lower()
+    if lower.startswith(("rtsp://", "rtsps://")):
+        return open_camera(url, timeout, hwaccel=hwaccel)
+    if not lower.startswith(STREAM_SCHEMES):
+        raise ValueError("Поддерживаются потоки RTSP, TCP и HTTP.")
+    av = load_pyav()
+    return av.open(url, hwaccel=hwaccel, timeout=(timeout, timeout), options={"threads": "1"})
 
 def camera_frames(
     url: str,
@@ -208,8 +222,9 @@ def _reconnect(
     signature: list[tuple[int, str, str]],
     audio: bool,
     deadline: float,
+    opener: Callable[..., Any] | None = None,
 ) -> Any | None:
-    """Переоткрыть RTSP до ``deadline``; None, если не вышло или кодеки изменились."""
+    """Переоткрыть поток до ``deadline``; None, если не вышло или кодеки изменились."""
     try:
         old.close()
     except Exception:
@@ -222,7 +237,7 @@ def _reconnect(
         context.check()
         delay = min(delay * 2, 5.0)
         try:
-            container = open_camera(url, timeout)
+            container = (opener or open_camera)(url, timeout)
         except Exception:
             continue
         try:
@@ -245,8 +260,9 @@ def record_camera(
     context: OperationContext,
     timeout: float,
     options: RecordOptions | None = None,
+    opener: Callable[..., Any] | None = None,
 ) -> None:
-    """Записать RTSP в MKV.
+    """Записать RTSP в MKV (``opener`` открывает источник, по умолчанию камеру RTSP).
 
     Видео: ``copy`` берёт кодек из потока без перекодирования, ``h264``/``h265``
     перекодируют (программно или аппаратно). Звук: ``auto`` копирует то, что
@@ -260,7 +276,8 @@ def record_camera(
     av = load_pyav()
     context.check()
     use_audio = options.audio != "none"
-    container = open_camera(url, timeout)
+    opener = opener or open_camera
+    container = opener(url, timeout)
     try:
         selected = _select_streams(container, use_audio)
         signature = _signature(selected)
@@ -459,6 +476,7 @@ def record_camera(
                         signature,
                         use_audio,
                         last_packet_at + options.reconnect_grace,
+                        opener,
                     )
                     if reopened is None:
                         container = None
@@ -484,3 +502,14 @@ def record_camera(
                 container.close()
         except Exception:
             pass
+
+
+def record_stream(
+    url: str,
+    output_file: BinaryIO,
+    context: OperationContext,
+    timeout: float,
+    options: RecordOptions | None = None,
+) -> None:
+    """Записать поток трансляции хоста (RTSP, TCP, HTTP) в MKV."""
+    record_camera(url, output_file, context, timeout, options, opener=open_stream)

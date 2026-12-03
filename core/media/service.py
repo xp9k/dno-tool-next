@@ -197,6 +197,18 @@ class MediaService:
         except Exception as error:  # noqa: BLE001 - граница нативной операции
             raise MediaOperationError(self.error(error, "record")) from None
 
+    def record_stream(self, url: str, output: BinaryIO, context: OperationContext, timeout: float = 10,
+                      options: RecordOptions | None = None) -> None:
+        from core.media.camera import record_stream
+
+        self.capabilities()
+        try:
+            record_stream(url, output, context, timeout, options)
+        except InterruptedError:
+            raise
+        except Exception as error:  # noqa: BLE001 - граница нативной операции
+            raise MediaOperationError(self.error(error, "record")) from None
+
 
 def get_media_service() -> MediaService:
     global _service

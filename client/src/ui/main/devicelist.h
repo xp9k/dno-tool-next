@@ -66,7 +66,8 @@ class DeviceListView : public QScrollArea
     Q_OBJECT
 
 public:
-    enum Role { IidRole = Qt::UserRole + 1, OnlineRole };
+    // RecordingRole - отметка записи перед подписью (hostinfo::Recording).
+    enum Role { IidRole = Qt::UserRole + 1, OnlineRole, RecordingRole };
 
     explicit DeviceListView(QWidget *parent = nullptr);
 
@@ -114,6 +115,9 @@ public:
     QString thumbnailError(const QString &iid) const;
     QIcon itemIcon(const QString &iid) const;
     QString itemToolTip(const QString &iid) const;
+    // Отметка перед подписью: трансляция на хосте (цвет текста) или запись (красная): удалённая
+    // запись на хосте или запись трансляции на этот компьютер.
+    hostinfo::Recording recordingMark(const QString &iid) const;
 
 signals:
     void hostDoubleClicked(const QString &iid);

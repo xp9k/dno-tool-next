@@ -46,6 +46,7 @@ from core.hosts.info import HostInfoService
 from core.hosts.device_info.service import DeviceInfoService
 from core.hosts.polkit import PolkitService
 from core.hosts.kde.sessions import KdeSessionService
+from core.hosts.recording.local import LocalStreamRecorder
 from core.hosts.recording.service import RecordingService
 from core.net.pinger import PingerService
 from core.hosts.diagnostics.service import DiagnosticsService
@@ -196,7 +197,9 @@ class CoreRuntime:
         self.setup_install = SetupInstallService(self)
         self.polkit = PolkitService(self.hub.publish, self.store.get)
         self.kde = KdeSessionService(self.hub.publish, self.store.get)
-        self.recording = RecordingService(self.hub.publish, self.store.get)
+        # Запись трансляций хостов на этот компьютер: как запись камер, принадлежит ядру.
+        self.local_recording = LocalStreamRecorder(self.hub.publish)
+        self.recording = RecordingService(self.hub.publish, self.store.get, self.local_recording)
         self.pinger = PingerService(self.hub.publish)
         self.camera_store = CameraStore(self.settings_store, self.credentials)
         # Записью камер владеет ядро: она идёт независимо от окон клиента.
@@ -485,8 +488,9 @@ class CoreRuntime:
         limit = float(self.exit_when_idle or 0)
         while not self._shutdown_requested.wait(1.0):
             idle = self.hub.idle_seconds()
-            # Пока идёт запись камер, ядро не завершается по простою.
-            if idle is not None and idle >= limit and not self.cameras.has_active():
+            # Пока идёт запись камер или трансляции, ядро не завершается по простою.
+            if (idle is not None and idle >= limit and not self.cameras.has_active()
+                    and not self.local_recording.has_active()):
                 log.info("Нет клиентов %.0f с, ядро завершается", idle)
                 self.request_shutdown()
                 return
@@ -553,6 +557,7 @@ class CoreRuntime:
         self.polkit.stop()
         self.kde.stop()
         self.recording.stop()
+        self.local_recording.shutdown()
         self.pinger.stop_all()
         self.diagnostics.stop()
         self.cameras.shutdown()

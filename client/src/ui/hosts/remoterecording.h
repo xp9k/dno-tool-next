@@ -3,7 +3,8 @@
 // «Удалённая запись»: трансляция и запись экрана или камеры хоста. Процессом на хосте
 // управляет сеанс ядра (`/hosts/{iid}/recording/sessions`): запуск, опрос, остановка,
 // сканирование устройств, установка GStreamer и скачивание записи. Окно собирает
-// параметры, показывает состояние (события `recording.*`) и запускает плееры.
+// параметры, показывает состояние (события `recording.*`) и запускает плееры. Идущую
+// трансляцию ядро может записывать на этот компьютер (`local_start`, событие `recording.local`).
 
 #include <QDialog>
 #include <QJsonArray>
@@ -64,6 +65,11 @@ public:
     QLabel *downloadStatus() const { return m_downloadStatus; }
     QTabWidget *modeTabs() const { return m_modeTabs; }
     QCheckBox *passwordCheck() const { return m_passwordCheck; }
+    // Запись трансляции на этот компьютер: папка, кнопка запуска и остановки, строка хода.
+    QLineEdit *localDirEdit() const { return m_localDirEdit; }
+    QToolButton *localRecordButton() const { return m_localRecButton; }
+    QLabel *localStatusLabel() const { return m_localStatus; }
+    QJsonObject localRecording() const { return m_local; }
     QStringList logLines(bool recording) const;
 
     // Ответ на вопрос при закрытии работающей сессии: "detach", "stop" или "cancel".
@@ -133,6 +139,10 @@ private:
     void playerError(const QString &player, int error);
     void appendLog(const QString &line, const QString &kind = QString());
     void appendRecLog(const QString &line);
+    void setLocalRecording(const QJsonObject &item);
+    void loadLocalRecording();
+    void toggleLocalRecording();
+    void updateLocalStatus();
     void updateButtons();
     void sessionChanged();
     void sessionSnapshot(qint64 size);
@@ -234,6 +244,15 @@ private:
     std::function<QString()> m_closeAsker;
     // Отметка записи на хосте в списке уже запрошена для работающей сессии.
     bool m_hostMarked = false;
+    QLineEdit *m_localDirEdit;
+    QToolButton *m_localRecButton;
+    QToolButton *m_localFolderButton;
+    QLabel *m_localStatus;
+    // Элемент `/recording/local` этого хоста (пусто - записи нет), запрос в пути, последний файл.
+    QJsonObject m_local;
+    bool m_localPending = false;
+    QString m_localLastFile;
+    QString m_localError;
 };
 
 } // namespace dno

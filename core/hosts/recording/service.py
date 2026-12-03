@@ -27,6 +27,7 @@ from core.commands.device import Device
 from core.errors import Busy, Invalid, NotFound
 from core.hosts.recording.coordinator import RecordingCoordinator, RecordingState
 from core.hosts.recording.download import RecordingDownload
+from core.hosts.recording.local import LocalStreamRecorder
 from core.hosts.recording.session import (InstallGStreamer, ListSessions, RecordingSession, Scan, SSHCheck,
                                           prepare_settings)
 
@@ -50,9 +51,12 @@ class _Window:
 
 
 class RecordingService:
-    def __init__(self, publish: Callable[[str, dict], Any], hosts: Callable[[str], dict]) -> None:
+    def __init__(self, publish: Callable[[str, dict], Any], hosts: Callable[[str], dict],
+                 local: LocalStreamRecorder | None = None) -> None:
         self._publish = publish
         self._hosts = hosts
+        # Запись трансляции на этот компьютер: живёт в ядре дольше окна.
+        self.local = local or LocalStreamRecorder(publish)
         self._lock = threading.Lock()
         self._windows: dict[str, _Window] = {}
 
@@ -183,14 +187,16 @@ class RecordingService:
             "scan": self._scan,
             "install_gstreamer": self._install,
             "start": self._start,
-            "stop": lambda w, b: w.coordinator.stop(),
+            "stop": lambda w, b: self._stop(w, w.coordinator.stop),
             "poll": lambda w, b: w.coordinator.poll(),
-            "shutdown": lambda w, b: w.coordinator.shutdown(),
+            "shutdown": lambda w, b: self._stop(w, w.coordinator.shutdown),
             "detach": lambda w, b: w.coordinator.detach(),
             "discover": self._discover,
             "abandon": lambda w, b: w.coordinator.abandon(),
             "download": self._download,
             "cancel_download": self._cancel_download,
+            "local_start": self._local_start,
+            "local_stop": lambda w, b: {"stopped": self.local.stop(w.device.iid)},
         }
         handler = handlers.get(action)
         if handler is None:
@@ -345,6 +351,22 @@ class RecordingService:
 
         coordinator.own(worker, apply, "recording-download")
         return {"started": True}
+
+    def _stop(self, window: _Window, stop: Callable[[], None]) -> None:
+        """Остановка трансляции окном останавливает и её запись на этом компьютере."""
+        session = window.coordinator.session
+        if session is not None and session.mode == "stream":
+            self.local.stop(window.device.iid)
+        stop()
+
+    def _local_start(self, window: _Window, body: dict) -> dict:
+        coordinator = window.coordinator
+        session = coordinator.session
+        if (session is None or session.mode != "stream" or coordinator.closing
+                or coordinator.state not in (RecordingState.RUNNING, RecordingState.RESTARTING)):
+            raise Busy("Трансляция не запущена")
+        return {"local": self.local.start(window.device.iid, window.device.name or window.device.host,
+                                          session.player_url, str(body.get("directory") or ""), window.owner)}
 
     def _cancel_download(self, window: _Window, body: dict) -> dict:
         if window.download is not None:

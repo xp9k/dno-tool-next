@@ -1586,6 +1586,8 @@ void MainWindow::onEvent(const QJsonObject &event)
         if (m_pinger)
             m_pinger->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("recording."))) {
+        if (type == QLatin1String("recording.local"))
+            m_hostInfo->setLocalRecordings(data.value(QStringLiteral("items")).toArray());
         for (const QPointer<RemoteRecordingDialog> &dialog : m_recordings) {
             if (dialog)
                 dialog->handleEvent(type, data);

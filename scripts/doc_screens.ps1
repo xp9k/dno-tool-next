@@ -137,7 +137,7 @@ $shots = [ordered]@{
     "veyondiag" = "veyonsettings:3"; "veyonthumbs" = "veyonsettings:thumbs"
     "sftp" = "sftp"; "sftpterm" = "sftp:term"; "sftpinfo" = "sftpinfo"; "sftpview" = "sftpview"
     "deviceinfo" = "deviceinfo:Ученик 02"; "kde" = "kde:Локальный"; "polkit" = "polkit:Локальный"
-    "recording" = "recording:Локальный"
+    "recording" = "recording:Локальный"; "recordingmark" = "recordingmark:Учитель"
     "scanner" = "scanner"; "scanneradv" = "scanner:adv"; "scannerres" = "scanner:results"
     "scannerports" = "scannerports"; "scannerdups" = "scannerdups"
     "pinger" = "pinger"; "pinger-run" = "pinger:run"; "topology" = "topology"
@@ -223,7 +223,7 @@ try {
         if ($dialog -like "sftp*") { $env:USERPROFILE = $profileDir; $env:HOME = $profileDir }
         $clientArgs = @("--snapshot", "`"$(Join-Path $Out "$name.png")`"")
         if ($dialog) { $clientArgs += @("--snapshot-dialog", "`"$dialog`"") }
-        if (-not $dialog -or $dialog -like "thumbnails*") { $clientArgs += @("--snapshot-check", "`"Класс 101`"") }
+        if (-not $dialog -or $dialog -like "thumbnails*" -or $dialog -like "recordingmark*") { $clientArgs += @("--snapshot-check", "`"Класс 101`"") }
         $proc = Start-Process -FilePath $client -PassThru -ArgumentList $clientArgs
         # Окно, которое спрашивает при закрытии (например, «Удалённая запись»), может не дать клиенту выйти:
         # снимок к этому времени уже сохранён, клиент завершается принудительно.

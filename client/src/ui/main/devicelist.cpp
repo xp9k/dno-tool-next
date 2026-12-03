@@ -11,6 +11,9 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QApplication>
+#include <QPainter>
+#include <QTextLayout>
 #include <QStandardItemModel>
 #include <QStyledItemDelegate>
 #include <QToolTip>
@@ -24,6 +27,9 @@ namespace dno {
 
 namespace {
 
+// Отметка записи перед подписью: запись (на хосте или трансляции на этот компьютер).
+const QColor RecordingColor(220, 32, 32);
+
 // Плитка фиксированного размера: размер элемента - ячейка сетки, иначе длинная подпись
 // растягивала бы плитку, а текст сдвигался бы относительно значка.
 class GridTileDelegate : public QStyledItemDelegate
@@ -36,6 +42,102 @@ public:
         if (view && view->gridSize().isValid())
             return view->gridSize();
         return QStyledItemDelegate::sizeHint(option, index);
+    }
+
+    // Подпись хоста, который транслирует или записывается, начинается с отметки: точка рисуется
+    // кругом по середине заглавных букв (знак «●» шрифт ставит у базовой линии), у записи красная;
+    // остальной текст - как у стиля (перенос по словам, многоточие в последней строке, выравнивание).
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        const QString mark = QString::fromUtf8(hostinfo::RecordingMark);
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+        const int kind = index.data(DeviceListView::RecordingRole).toInt();
+        if (kind == int(hostinfo::Recording::None) || !opt.text.startsWith(mark)) {
+            QStyledItemDelegate::paint(painter, option, index);
+            return;
+        }
+        const QWidget *widget = opt.widget;
+        QStyle *style = widget ? widget->style() : QApplication::style();
+        const QString text = opt.text;
+        const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, widget);
+        // Значок, выделение и рамка фокуса - стилем, без текста.
+        opt.text.clear();
+        style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, widget);
+
+        const int margin = style->pixelMetric(QStyle::PM_FocusFrameHMargin, nullptr, widget) + 1;
+        const QRectF area = QRectF(textRect).adjusted(margin, 0, -margin, 0);
+        const QFontMetricsF metrics(opt.font);
+        QTextLayout layout(text, opt.font);
+        QTextOption textOption;
+        textOption.setWrapMode((opt.features & QStyleOptionViewItem::WrapText) ? QTextOption::WordWrap
+                                                                               : QTextOption::ManualWrap);
+        layout.setTextOption(textOption);
+        struct Line {
+            int start;
+            int length;
+            qreal height;
+            qreal width;
+        };
+        QList<Line> laid;
+        layout.beginLayout();
+        for (QTextLine line = layout.createLine(); line.isValid(); line = layout.createLine()) {
+            line.setLineWidth(area.width());
+            laid.append({line.textStart(), line.textLength(), line.height(), line.naturalTextWidth()});
+        }
+        layout.endLayout();
+        // Строки, которые помещаются по высоте; последняя видимая получает остаток текста с многоточием.
+        QStringList lines;
+        qreal height = 0;
+        for (int i = 0; i < laid.size(); ++i) {
+            const bool fits = i + 1 >= laid.size() || height + laid[i].height + laid[i + 1].height <= area.height();
+            QString part = text.mid(laid[i].start, fits ? laid[i].length : -1);
+            if (!fits || laid[i].width > area.width())
+                part = metrics.elidedText(part.trimmed(), opt.textElideMode, area.width());
+            lines << part;
+            height += laid[i].height;
+            if (!fits)
+                break;
+        }
+        qreal y = area.top();
+        if (opt.displayAlignment & Qt::AlignVCenter)
+            y += (area.height() - height) / 2;
+        else if (opt.displayAlignment & Qt::AlignBottom)
+            y += area.height() - height;
+        const QPalette::ColorGroup group = !(opt.state & QStyle::State_Enabled) ? QPalette::Disabled
+                                           : !(opt.state & QStyle::State_Active) ? QPalette::Inactive
+                                                                                : QPalette::Normal;
+        const QColor color = opt.palette.color(group, (opt.state & QStyle::State_Selected) ? QPalette::HighlightedText
+                                                                                         : QPalette::Text);
+        const QString dot = mark.left(1);
+        painter->save();
+        painter->setFont(opt.font);
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString &part = lines[i];
+            const qreal width = metrics.horizontalAdvance(part);
+            qreal x = area.left();
+            if (opt.displayAlignment & Qt::AlignHCenter)
+                x += (area.width() - width) / 2;
+            else if (opt.displayAlignment & Qt::AlignRight)
+                x += area.width() - width;
+            const QPointF base(x, y + metrics.ascent());
+            if (i == 0 && part.startsWith(dot)) {
+                const qreal advance = metrics.horizontalAdvance(dot);
+                const qreal side = std::max(4.0, metrics.capHeight() * 0.62);
+                const QPointF center(x + advance / 2, base.y() - metrics.capHeight() / 2);
+                painter->setRenderHint(QPainter::Antialiasing);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(kind == int(hostinfo::Recording::Record) ? RecordingColor : color);
+                painter->drawEllipse(center, side / 2, side / 2);
+                painter->setPen(color);
+                painter->drawText(base + QPointF(advance, 0), part.mid(dot.size()));
+            } else {
+                painter->setPen(color);
+                painter->drawText(base, part);
+            }
+            y += laid[i].height;
+        }
+        painter->restore();
     }
 };
 
@@ -284,14 +386,18 @@ QString DeviceListView::captionFor(const QString &iid) const
     const QString text = hostinfo::captionText(host, m_captionFields, m_statuses.value(iid, false),
                                                m_info ? m_info->info(iid) : QJsonObject(),
                                                m_info && m_info->fetching(iid), m_userMode);
+    // Хост записывается или транслирует: отметка перед подписью при любом наборе полей
+    // (запись - красная, её рисует делегат плитки).
+    const QString mark = recordingMark(iid) != hostinfo::Recording::None ? QString::fromUtf8(hostinfo::RecordingMark)
+                                                                         : QString();
     if (!text.isEmpty())
-        return text;
+        return mark + text;
     // Пустые имя и адрес: адрес; пустые сведения (хост не в сети) - пустая подпись.
     for (const QString &field : m_captionFields) {
         if (hostinfo::isCollectedCaptionField(field))
-            return text;
+            return mark + text;
     }
-    return host.value(QStringLiteral("host")).toString();
+    return mark + host.value(QStringLiteral("host")).toString();
 }
 
 void DeviceListView::setHostInfo(HostInfoStore *store)
@@ -334,6 +440,16 @@ void DeviceListView::onHostInfoUpdated(const QString &iid)
         if (!hovered.isEmpty() && iids.contains(hovered))
             QToolTip::showText(QCursor::pos(), toolTipFor(hovered), s.view);
     }
+}
+
+hostinfo::Recording DeviceListView::recordingMark(const QString &iid) const
+{
+    if (!m_info)
+        return hostinfo::Recording::None;
+    // Запись трансляции на этот компьютер - тоже запись (красная отметка).
+    if (m_info->localRecording(iid).value(QStringLiteral("active")).toBool())
+        return hostinfo::Recording::Record;
+    return hostinfo::remoteRecording(m_statuses.value(iid, false), m_info->info(iid));
 }
 
 QIcon DeviceListView::iconFor(const QString &iid) const
@@ -398,6 +514,7 @@ void DeviceListView::setHosts(const QList<CheckedHost> &hosts)
         for (const CheckedHost &host : std::as_const(hostsInSection)) {
             m_hostData.insert(host.iid, host.host);
             auto *item = new QStandardItem(iconFor(host.iid), captionFor(host.iid));
+            item->setData(int(recordingMark(host.iid)), RecordingRole);
             item->setData(host.iid, IidRole);
             item->setData(m_statuses.value(host.iid, false), OnlineRole);
             item->setToolTip(toolTipFor(host.iid));
@@ -440,6 +557,7 @@ void DeviceListView::setStatuses(const QHash<QString, bool> &statuses)
                 item->setData(online, OnlineRole);
                 // Сведения в подписи и подсказке есть только у хоста в сети.
                 item->setText(captionFor(iid));
+                item->setData(int(recordingMark(iid)), RecordingRole);
                 item->setToolTip(toolTipFor(iid));
                 item->setData(state, Qt::UserRole + 50);
             }
@@ -551,7 +669,8 @@ QString DeviceListView::toolTipFor(const QString &iid) const
 {
     const QString base = hostinfo::tooltipText(m_hostData.value(iid), m_tooltipFields, m_sshPort, m_liveTooltip,
                                                m_statuses.value(iid, false), m_info ? m_info->info(iid) : QJsonObject(),
-                                               m_info && m_info->fetching(iid));
+                                               m_info && m_info->fetching(iid),
+                                               m_info ? m_info->localRecording(iid) : QJsonObject());
     // Ошибка источника дописывается к обычной подсказке хоста.
     const auto thumb = m_thumbnails.constFind(iid);
     if (!m_thumbnailMode || thumb == m_thumbnails.cend() || thumb->error.isEmpty())
@@ -566,6 +685,9 @@ void DeviceListView::updateItem(const QString &iid)
         const QString caption = captionFor(iid);
         if (item->text() != caption)
             item->setText(caption);
+        const int mark = int(recordingMark(iid));
+        if (item->data(RecordingRole).toInt() != mark)
+            item->setData(mark, RecordingRole);
         item->setToolTip(toolTipFor(iid));
     }
 }

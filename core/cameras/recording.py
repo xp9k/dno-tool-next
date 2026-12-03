@@ -127,10 +127,14 @@ class Recording:
 class RecordWorker:
     """Сеанс PyAV в своём потоке; извне разрешены только отмена и смена файла."""
 
+    # Подпись записи в журнале ядра.
+    log_label = "Запись камеры"
+
     def __init__(self, camera_id: str, source: str, output: str, policy: CameraConfig | None,
                  secrets: tuple[str, ...], on_started: Callable[["RecordWorker"], None],
                  on_progress: Callable[["RecordWorker", int], None],
-                 on_finished: Callable[["RecordWorker"], None], owner: SessionUser | None = None) -> None:
+                 on_finished: Callable[["RecordWorker"], None], owner: SessionUser | None = None,
+                 thread_name: str = "camera-record") -> None:
         self.camera_id, self._source, self._output = camera_id, source, output
         self.owner = owner
         self.policy = policy
@@ -147,7 +151,7 @@ class RecordWorker:
         self._last_media_at = 0.0
         self._last_report = 0.0
         self._started_at = 0.0
-        self.thread = CtxThread(target=self._run, name=f"camera-record-{camera_id[:8]}", daemon=True)
+        self.thread = CtxThread(target=self._run, name=f"{thread_name}-{camera_id[:8]}", daemon=True)
 
     @property
     def is_running(self) -> bool:
@@ -233,7 +237,7 @@ class RecordWorker:
         finally:
             # Журнал ядра принадлежит ядру: пишется уже не от имени пользователя.
             if self.reason:
-                log.error("Запись камеры %s: %s", self.camera_id, self.reason)
+                log.error("%s %s: %s", self.log_label, self.camera_id, self.reason)
             self._on_finished(self)
 
     def _make_directories(self, directory: Path) -> None:
@@ -266,7 +270,7 @@ class RecordWorker:
 
     def _record(self) -> None:
         from core.media.service import get_media_service
-        from core.media.types import OperationContext, RecordOptions
+        from core.media.types import OperationContext
 
         output_lock = None
         empty_identity = None
@@ -294,9 +298,7 @@ class RecordWorker:
             with self._create_file(target) as output:
                 empty_identity = recording_file_identity(target)
                 self._on_started(self)
-                service.record_camera(self._source, output, context,
-                                      self.policy.network_timeout if self.policy else 10,
-                                      RecordOptions.from_policy(self.policy))
+                self._capture(service, output, context)
             if not self._manual_stop and not self.rotate and not self.reason:
                 self._fail("Поток завершён", False)
         except InterruptedError:
@@ -313,9 +315,16 @@ class RecordWorker:
                     if recording_file_identity(self.output_file) == empty_identity:
                         Path(self.output_file).unlink()
                 except OSError:
-                    log.warning("Не удалось убрать пустую запись камеры %s", self.camera_id)
+                    log.warning("Не удалось убрать пустую запись %s", self.camera_id)
             if output_lock is not None:
                 output_lock.unlock()
+
+    def _capture(self, service: Any, output: Any, context: Any) -> None:
+        """Приём источника в открытый файл до отмены или конца потока."""
+        from core.media.types import RecordOptions
+
+        service.record_camera(self._source, output, context, self.policy.network_timeout if self.policy else 10,
+                              RecordOptions.from_policy(self.policy))
 
 
 class CameraRecordingService:
