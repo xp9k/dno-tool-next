@@ -57,12 +57,14 @@ struct WizardStep {
     QString requiresService;  // пусто - шаг есть всегда
 };
 QList<WizardStep> wizardSteps();
-// Шаги, которые есть при выбранных сервисах.
-QStringList activeWizardSteps(const QHash<QString, bool> &services);
+// Шаги, которые есть при выбранных сервисах; шаг «Миграция» - только при найденных данных прежней версии.
+QStringList activeWizardSteps(const QHash<QString, bool> &services, bool legacyData = false);
 
 // Общее состояние шагов: страницы пишут сюда при уходе со страницы.
 struct WizardContext {
     QString mode = QStringLiteral("fresh");  // fresh или existing
+    bool legacyData = false;                 // найдены данные прежней версии: первый шаг - «Миграция»
+    bool migrated = false;                   // перенос на шаге «Миграция» выполнен
     QHash<QString, bool> services;
     QString vncServer = QStringLiteral("kmsvnc");
     QJsonObject baseline;  // снимок ядра при открытии (/setup/snapshot)
@@ -238,6 +240,33 @@ private:
     VncConfigWidget *m_widget = nullptr;
 };
 
+class MigrationWidget;
+
+// Первый шаг при найденных данных прежней версии (dno-tool): перенос отмеченного в базу и удаление
+// отмеченных файлов. Перенос выполняет переход дальше («Далее» или шаг в навигации), сразу и без отмены.
+class WizardMigrationPage : public WizardPage
+{
+    Q_OBJECT
+
+public:
+    WizardMigrationPage(CoreConnection *connection, QWidget *parent = nullptr);
+    QString summaryHtml(const WizardContext &ctx) const override;
+    MigrationWidget *migration() const { return m_widget; }
+    // Отмечено, что переносить или удалять, и это ещё не выполнено.
+    bool pending() const;
+    void markDone() { m_dirty = false; }
+    QPushButton *runButton() const { return m_run; }
+
+signals:
+    // «Перенести»: перенос без перехода на следующий шаг.
+    void runRequested();
+
+private:
+    MigrationWidget *m_widget;
+    QPushButton *m_run;
+    bool m_dirty = true;
+};
+
 class SetupWizardDialog : public QDialog
 {
     Q_OBJECT
@@ -255,6 +284,7 @@ public:
     void goBack();
     void finish();
     WizardPage *page(const QString &sid) const;
+    WizardMigrationPage *migrationPage() const { return m_migration; }
     WizardHostsPage *hostsPage() const { return m_hosts; }
     WizardCommandsPage *commandsPage() const { return m_commands; }
     WizardSshPage *sshPage() const { return m_ssh; }
@@ -301,7 +331,10 @@ private:
     QWidget *buildIntroPage();
     QWidget *buildServicesPage();
     QWidget *buildSummaryPage();
+    void loadSnapshot();
     void applySnapshot(const QJsonObject &snapshot);
+    // Перенос шага «Миграция», затем снимок заново и переход на шаг target (-1 - остаться на шаге).
+    void runMigration(int target);
     void rebuildNav();
     void selectNav(const QString &sid);
     void showIndex(int index);
@@ -339,6 +372,7 @@ private:
     QPushButton *m_next = nullptr;
     QPushButton *m_finish = nullptr;
 
+    WizardMigrationPage *m_migration = nullptr;
     WizardHostsPage *m_hosts = nullptr;
     WizardCommandsPage *m_commands = nullptr;
     WizardSshPage *m_ssh = nullptr;

@@ -2,10 +2,12 @@
 
 #include "core/coreconnection.h"
 #include "core/sessionuser.h"
+#include "ui/common/centeredcheck.h"
 
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -32,20 +34,14 @@ const QList<QPair<QString, QString>> &items()
     return list;
 }
 
+constexpr Qt::ItemFlags CheckableFlags = Qt::ItemIsEnabled | Qt::ItemIsUserCheckable;
+
 } // namespace
 
-MigrationDialog::MigrationDialog(CoreConnection *connection, QWidget *parent) : QDialog(parent), m_connection(connection)
+MigrationWidget::MigrationWidget(CoreConnection *connection, QWidget *parent) : QWidget(parent), m_connection(connection)
 {
-    setWindowTitle(QStringLiteral("Миграция данных"));
-    setSizeGripEnabled(true);
-    resize(640, 480);
     auto *layout = new QVBoxLayout(this);
-    auto *intro = new QLabel(QStringLiteral(
-        "Перенос данных в текущее хранилище из каталога dno-tool (settings.json, hosts.json, commands.json) "
-        "или из базы другой копии программы (data.db). Источник не изменяется."));
-    intro->setWordWrap(true);
-    layout->addWidget(intro);
-
+    layout->setContentsMargins(0, 0, 0, 0);
     auto *sourceRow = new QHBoxLayout;
     m_source = new QLineEdit;
     m_source->setPlaceholderText(QStringLiteral("Каталог или файл data.db"));
@@ -59,22 +55,31 @@ MigrationDialog::MigrationDialog(CoreConnection *connection, QWidget *parent) : 
     sourceRow->addWidget(find);
     layout->addLayout(sourceRow);
 
-    m_table = new QTableWidget(items().size(), 3);
-    m_table->setHorizontalHeaderLabels({QStringLiteral("Данные"), QStringLiteral("Найдено"), QStringLiteral("Ошибка")});
-    m_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_table = new QTableWidget(int(items().size()), 4);
+    m_table->setHorizontalHeaderLabels(
+        {QStringLiteral("Данные"), QStringLiteral("Найдено"), QStringLiteral("Удалить файл"), QStringLiteral("Ошибка")});
+    m_table->horizontalHeaderItem(RemoveColumn)
+        ->setToolTip(QStringLiteral("Удалить файл прежней версии после переноса (только файлы dno-tool, база другой копии не меняется)"));
+    m_table->horizontalHeader()->setSectionResizeMode(ItemColumn, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(FoundColumn, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(RemoveColumn, QHeaderView::ResizeToContents);
     m_table->horizontalHeader()->setStretchLastSection(true);
     m_table->verticalHeader()->setVisible(false);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_table->setSelectionMode(QAbstractItemView::NoSelection);
+    m_table->setItemDelegateForColumn(RemoveColumn, new CenteredCheckDelegate(m_table));
     for (int row = 0; row < items().size(); ++row) {
         auto *item = new QTableWidgetItem(items().at(row).second);
         item->setData(Qt::UserRole, items().at(row).first);
-        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+        item->setFlags(CheckableFlags);
         item->setCheckState(Qt::Unchecked);
-        m_table->setItem(row, 0, item);
-        m_table->setItem(row, 1, new QTableWidgetItem);
-        m_table->setItem(row, 2, new QTableWidgetItem);
+        m_table->setItem(row, ItemColumn, item);
+        m_table->setItem(row, FoundColumn, new QTableWidgetItem);
+        auto *remove = new QTableWidgetItem;
+        remove->setFlags(Qt::NoItemFlags);
+        remove->setCheckState(Qt::Unchecked);
+        m_table->setItem(row, RemoveColumn, remove);
+        m_table->setItem(row, ErrorColumn, new QTableWidgetItem);
     }
     layout->addWidget(m_table);
 
@@ -96,16 +101,8 @@ MigrationDialog::MigrationDialog(CoreConnection *connection, QWidget *parent) : 
     m_report->setPlaceholderText(QStringLiteral("Отчёт о переносе"));
     layout->addWidget(m_report, 1);
 
-    auto *buttons = new QDialogButtonBox;
-    m_run = buttons->addButton(QStringLiteral("Перенести"), QDialogButtonBox::AcceptRole);
-    buttons->addButton(QStringLiteral("Закрыть"), QDialogButtonBox::RejectRole);
-    m_run->setEnabled(false);
-    layout->addWidget(buttons);
-
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    connect(m_run, &QPushButton::clicked, this, &MigrationDialog::run);
-    connect(find, &QPushButton::clicked, this, &MigrationDialog::scan);
-    connect(m_source, &QLineEdit::returnPressed, this, &MigrationDialog::scan);
+    connect(find, &QPushButton::clicked, this, &MigrationWidget::scan);
+    connect(m_source, &QLineEdit::returnPressed, this, &MigrationWidget::scan);
     connect(browse, &QPushButton::clicked, this, [this] {
         const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Каталог с данными"), m_source->text());
         if (!dir.isEmpty())
@@ -118,21 +115,14 @@ MigrationDialog::MigrationDialog(CoreConnection *connection, QWidget *parent) : 
             setSource(path);
     });
     connect(m_table, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
-        if (item->column() != 0)
-            return;
-        bool any = false;
-        for (int row = 0; row < m_table->rowCount(); ++row)
-            any = any || m_table->item(row, 0)->checkState() == Qt::Checked;
-        m_run->setEnabled(m_scanned && any);
-    });
-
-    requestDefaults(m_connection, this, [this](const ApiResult &result) {
-        if (result.ok && m_source->text().isEmpty())
-            setSource(result.object().value(QStringLiteral("source")).toString());
+        if (item->column() == ItemColumn || item->column() == RemoveColumn) {
+            emit selectionChanged();
+            emit stateChanged();
+        }
     });
 }
 
-void MigrationDialog::requestDefaults(CoreConnection *connection, QObject *context, CoreConnection::Callback callback)
+void MigrationWidget::requestDefaults(CoreConnection *connection, QObject *context, CoreConnection::Callback callback)
 {
     // Клиент от root поверх сеанса (pkexec, sudo): профиль - у пользователя сеанса, а не у root.
     const auto user = sessionuser::elevated();
@@ -141,16 +131,16 @@ void MigrationDialog::requestDefaults(CoreConnection *connection, QObject *conte
                         {{QStringLiteral("home"), QDir::fromNativeSeparators(home)}}, context, std::move(callback));
 }
 
-void MigrationDialog::setSource(const QString &source)
+void MigrationWidget::setSource(const QString &source)
 {
     m_source->setText(QDir::toNativeSeparators(source));
     scan();
 }
 
-void MigrationDialog::scan()
+void MigrationWidget::scan()
 {
     m_scanned = false;
-    m_run->setEnabled(false);
+    emit stateChanged();
     m_status->setText(QStringLiteral("Поиск данных…"));
     m_connection->request(QByteArrayLiteral("POST"), QStringLiteral("/migration/scan"),
                           QJsonObject{{QStringLiteral("source"), QDir::fromNativeSeparators(m_source->text().trimmed())}}, {},
@@ -163,70 +153,187 @@ void MigrationDialog::scan()
                           });
 }
 
-void MigrationDialog::applyScan(const QJsonObject &data)
+void MigrationWidget::applyScan(const QJsonObject &data)
 {
     // Поиск с пустым полем идёт по источнику по умолчанию: показать его, чтобы перенос брал тот же.
     if (m_source->text().trimmed().isEmpty())
         m_source->setText(QDir::toNativeSeparators(data.value(QStringLiteral("source")).toString()));
     const QJsonObject found = data.value(QStringLiteral("items")).toObject();
-    QSignalBlocker block(m_table);
-    bool any = false;
-    for (int row = 0; row < m_table->rowCount(); ++row) {
-        const QString key = m_table->item(row, 0)->data(Qt::UserRole).toString();
-        const QJsonObject item = found.value(key).toObject();
-        const bool present = item.value(QStringLiteral("found")).toBool();
-        m_table->item(row, 0)->setCheckState(present ? Qt::Checked : Qt::Unchecked);
-        m_table->item(row, 0)->setFlags(present ? (Qt::ItemIsEnabled | Qt::ItemIsUserCheckable) : Qt::NoItemFlags);
-        m_table->item(row, 1)->setText(present ? item.value(QStringLiteral("summary")).toString() : QStringLiteral("нет"));
-        m_table->item(row, 2)->setText(item.value(QStringLiteral("error")).toString());
-        any = any || present;
+    {
+        QSignalBlocker block(m_table);
+        bool any = false;
+        for (int row = 0; row < m_table->rowCount(); ++row) {
+            const QString key = m_table->item(row, ItemColumn)->data(Qt::UserRole).toString();
+            const QJsonObject item = found.value(key).toObject();
+            const bool present = item.value(QStringLiteral("found")).toBool();
+            m_table->item(row, ItemColumn)->setCheckState(present && m_checkFound ? Qt::Checked : Qt::Unchecked);
+            m_table->item(row, ItemColumn)->setFlags(present ? CheckableFlags : Qt::NoItemFlags);
+            m_table->item(row, FoundColumn)->setText(present ? item.value(QStringLiteral("summary")).toString() : QStringLiteral("нет"));
+            m_table->item(row, ErrorColumn)->setText(item.value(QStringLiteral("error")).toString());
+            // Удалить можно и нечитаемый файл: переносить из него нечего, а мешать он будет.
+            const QString file = item.value(QStringLiteral("file")).toString();
+            QTableWidgetItem *remove = m_table->item(row, RemoveColumn);
+            remove->setData(Qt::UserRole, file);
+            remove->setCheckState(Qt::Unchecked);
+            remove->setFlags(file.isEmpty() ? Qt::NoItemFlags : CheckableFlags);
+            remove->setToolTip(file.isEmpty() ? QString() : QStringLiteral("Удалить %1 после переноса").arg(QDir::toNativeSeparators(file)));
+            any = any || present;
+        }
+        QStringList lines;
+        const QString error = data.value(QStringLiteral("error")).toString();
+        if (!error.isEmpty())
+            lines << error;
+        for (const QJsonValue &warning : data.value(QStringLiteral("warnings")).toArray())
+            lines << warning.toString();
+        const QString kind = data.value(QStringLiteral("kind")).toString() == QLatin1String("database")
+                                 ? QStringLiteral("база программы") : QStringLiteral("файлы dno-tool");
+        m_status->setText(any ? QStringLiteral("Найдено (%1). %2").arg(kind, lines.join(QLatin1Char(' ')))
+                              : QStringLiteral("Данных для переноса не найдено. %1").arg(lines.join(QLatin1Char(' '))));
     }
     m_scanned = true;
-    m_run->setEnabled(any);
-    QStringList lines;
-    const QString error = data.value(QStringLiteral("error")).toString();
-    if (!error.isEmpty())
-        lines << error;
-    for (const QJsonValue &warning : data.value(QStringLiteral("warnings")).toArray())
-        lines << warning.toString();
-    const QString kind = data.value(QStringLiteral("kind")).toString() == QLatin1String("database")
-                             ? QStringLiteral("база программы") : QStringLiteral("файлы dno-tool");
-    m_status->setText(any ? QStringLiteral("Найдено (%1). %2").arg(kind, lines.join(QLatin1Char(' ')))
-                          : QStringLiteral("Данных для переноса не найдено. %1").arg(lines.join(QLatin1Char(' '))));
+    emit selectionChanged();
+    emit stateChanged();
 }
 
-void MigrationDialog::run()
+bool MigrationWidget::hasSelection() const
 {
+    for (int row = 0; row < m_table->rowCount(); ++row) {
+        if (m_table->item(row, ItemColumn)->checkState() == Qt::Checked
+            || m_table->item(row, RemoveColumn)->checkState() == Qt::Checked)
+            return true;
+    }
+    return false;
+}
+
+void MigrationWidget::setBusy(bool busy)
+{
+    m_busy = busy;
+    emit stateChanged();
+}
+
+void MigrationWidget::run(std::function<void(bool)> done)
+{
+    const auto fail = [&done] {
+        if (done)
+            done(false);
+    };
+    if (m_busy)
+        return fail();
     const QString mode = m_mode->currentData().toString();
     QJsonObject modes;
+    QStringList files;
     for (int row = 0; row < m_table->rowCount(); ++row) {
-        if (m_table->item(row, 0)->checkState() == Qt::Checked)
-            modes.insert(m_table->item(row, 0)->data(Qt::UserRole).toString(), mode);
+        if (m_table->item(row, ItemColumn)->checkState() == Qt::Checked)
+            modes.insert(m_table->item(row, ItemColumn)->data(Qt::UserRole).toString(), mode);
+        if (m_table->item(row, RemoveColumn)->checkState() == Qt::Checked)
+            files << QDir::toNativeSeparators(m_table->item(row, RemoveColumn)->data(Qt::UserRole).toString());
     }
-    if (modes.isEmpty())
-        return;
-    if (mode == QLatin1String("replace")
-        && QMessageBox::question(this, windowTitle(), QStringLiteral("Выбранные данные будут заменены. Продолжить?"))
+    if (modes.isEmpty() && files.isEmpty())
+        return fail();
+    QStringList questions;
+    if (!modes.isEmpty() && mode == QLatin1String("replace"))
+        questions << QStringLiteral("Выбранные данные будут заменены.");
+    if (!files.isEmpty())
+        questions << (modes.isEmpty() ? QStringLiteral("Файлы прежней версии будут удалены:\n%1")
+                                      : QStringLiteral("После переноса файлы прежней версии будут удалены:\n%1"))
+                         .arg(files.join(QLatin1Char('\n')));
+    if (!questions.isEmpty()
+        && QMessageBox::question(this, QStringLiteral("Миграция данных"),
+                                 questions.join(QStringLiteral("\n\n")) + QStringLiteral("\n\nПродолжить?"))
                != QMessageBox::Yes)
+        return fail();
+    if (modes.isEmpty()) {
+        finish({}, done);
         return;
-    m_run->setEnabled(false);
+    }
+    setBusy(true);
     m_status->setText(QStringLiteral("Перенос…"));
     m_connection->request(QByteArrayLiteral("POST"), QStringLiteral("/migration/run"),
                           QJsonObject{{QStringLiteral("source"), QDir::fromNativeSeparators(m_source->text().trimmed())},
                                       {QStringLiteral("modes"), modes}},
-                          {}, this, [this](const ApiResult &result) {
-                              m_run->setEnabled(true);
+                          {}, this, [this, done](const ApiResult &result) {
+                              setBusy(false);
                               if (!result.ok) {
                                   m_status->setText(result.message);
+                                  if (done)
+                                      done(false);
                                   return;
                               }
                               QStringList report;
                               for (const QJsonValue &line : result.object().value(QStringLiteral("report")).toArray())
                                   report << line.toString();
-                              m_report->setPlainText(report.join(QLatin1Char('\n')));
-                              m_status->setText(QStringLiteral("Перенос выполнен."));
-                              emit migrated(report);
+                              finish(report, done);
                           });
+}
+
+void MigrationWidget::finish(const QStringList &moved, const std::function<void(bool)> &done)
+{
+    // Файлы удаляются только после успешного переноса: при отказе ядра они остаются источником.
+    QStringList report = moved;
+    report << removeFiles();
+    m_report->setPlainText(report.join(QLatin1Char('\n')));
+    m_status->setText(moved.isEmpty() ? QStringLiteral("Готово.") : QStringLiteral("Перенос выполнен."));
+    emit migrated(report);
+    emit stateChanged();
+    if (done)
+        done(true);
+}
+
+QStringList MigrationWidget::removeFiles()
+{
+    QStringList report;
+    QSignalBlocker block(m_table);
+    for (int row = 0; row < m_table->rowCount(); ++row) {
+        QTableWidgetItem *remove = m_table->item(row, RemoveColumn);
+        if (remove->checkState() != Qt::Checked)
+            continue;
+        const QString path = remove->data(Qt::UserRole).toString();
+        QFile file(path);
+        if (!file.exists() || file.remove()) {
+            report << QStringLiteral("Удалён файл %1").arg(QDir::toNativeSeparators(path));
+            // Источника этого вида больше нет: строка не предлагает ни переноса, ни удаления.
+            remove->setCheckState(Qt::Unchecked);
+            remove->setFlags(Qt::NoItemFlags);
+            remove->setData(Qt::UserRole, QString());
+            m_table->item(row, ItemColumn)->setCheckState(Qt::Unchecked);
+            m_table->item(row, ItemColumn)->setFlags(Qt::NoItemFlags);
+            m_table->item(row, FoundColumn)->setText(QStringLiteral("файл удалён"));
+        } else {
+            report << QStringLiteral("Файл %1 не удалён: %2").arg(QDir::toNativeSeparators(path), file.errorString());
+        }
+    }
+    return report;
+}
+
+MigrationDialog::MigrationDialog(CoreConnection *connection, QWidget *parent) : QDialog(parent)
+{
+    setWindowTitle(QStringLiteral("Миграция данных"));
+    setSizeGripEnabled(true);
+    resize(680, 480);
+    auto *layout = new QVBoxLayout(this);
+    auto *intro = new QLabel(QStringLiteral(
+        "Перенос данных в текущее хранилище из каталога dno-tool (settings.json, hosts.json, commands.json) "
+        "или из базы другой копии программы (data.db). Источник не изменяется, если не отмечено «Удалить файл»."));
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+    m_widget = new MigrationWidget(connection, this);
+    layout->addWidget(m_widget, 1);
+
+    auto *buttons = new QDialogButtonBox;
+    m_run = buttons->addButton(QStringLiteral("Перенести"), QDialogButtonBox::AcceptRole);
+    buttons->addButton(QStringLiteral("Закрыть"), QDialogButtonBox::RejectRole);
+    m_run->setEnabled(false);
+    layout->addWidget(buttons);
+
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_run, &QPushButton::clicked, this, &MigrationDialog::run);
+    connect(m_widget, &MigrationWidget::stateChanged, this, [this] { m_run->setEnabled(m_widget->canRun()); });
+    connect(m_widget, &MigrationWidget::migrated, this, &MigrationDialog::migrated);
+
+    requestDefaults(connection, this, [this](const ApiResult &result) {
+        if (result.ok && sourceEdit()->text().isEmpty())
+            setSource(result.object().value(QStringLiteral("source")).toString());
+    });
 }
 
 } // namespace dno

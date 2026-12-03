@@ -76,6 +76,8 @@ class SourceData:
     ssh_keys: list[Any] | None = None
     errors: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # Файлы dno-tool по видам данных (только источник-каталог): клиент может удалить их после переноса.
+    files: dict[str, str] = field(default_factory=dict)
 
     def item(self, name: str) -> Any:
         return getattr(self, name)
@@ -215,6 +217,7 @@ def read_files(source: Path) -> SourceData:
     for name, path in files.items():
         if not path.is_file():
             continue
+        data.files[name] = str(path)
         try:
             value = _read_json(path)
         except (OSError, ValueError) as exc:
@@ -356,7 +359,9 @@ def read_source(source: Path, box: secrets.SecretBox | None = None) -> SourceDat
         return read_database(source)
     if not source.is_dir():
         raise Invalid(f"Источник не найден: {source}")
-    if paths.database_file(source).is_file() and not paths.legacy_settings_file(source).is_file():
+    legacy = (paths.legacy_settings_file(source), paths.legacy_hosts_file(source), paths.legacy_commands_file(source))
+    # Каталог данных программы (~/.dno-tool) - он же каталог dno-tool: любой файл dno-tool в нём важнее базы.
+    if paths.database_file(source).is_file() and not any(path.is_file() for path in legacy):
         return read_database(source)
     return read_files(source)
 
@@ -394,9 +399,11 @@ def summary(data: SourceData) -> dict[str, Any]:
                 text = ""
             if data.toolbar:
                 text = ", ".join(filter(None, [text, f"панелей: {len(data.toolbar)}"]))
-            items[name] = {"found": True, "summary": text, "error": data.errors.get(name, "")}
+            items[name] = {"found": True, "summary": text, "error": data.errors.get(name, ""),
+                           "file": data.files.get(name, "")}
             continue
-        items[name] = {"found": value is not None, "summary": text, "error": data.errors.get(name, "")}
+        items[name] = {"found": value is not None, "summary": text, "error": data.errors.get(name, ""),
+                       "file": data.files.get(name, "")}
     return {"kind": data.kind, "source": data.source, "items": items, "warnings": list(data.warnings),
             "error": data.errors.get("database", "")}
 

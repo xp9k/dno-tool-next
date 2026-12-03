@@ -1660,22 +1660,8 @@ void MainWindow::updateIdleText()
 
 void MainWindow::showFirstRunWizard()
 {
-    // Данных ещё нет, а файлы dno-tool найдены: сначала окно переноса, мастер - только если после
-    // него данных по-прежнему нет (окно закрыто без переноса).
-    MigrationDialog::requestDefaults(m_connection, this, [this](const ApiResult &defaults) {
-        const QJsonObject info = defaults.object();
-        if (defaults.ok && info.value(QStringLiteral("legacy_found")).toBool()
-            && !info.value(QStringLiteral("has_data")).toBool()) {
-            QTimer::singleShot(100, this, [this] {
-                auto *dialog = new MigrationDialog(m_connection, this);
-                dialog->setAttribute(Qt::WA_DeleteOnClose);
-                connect(dialog, &QDialog::finished, this, &MainWindow::showWizardIfNoData);
-                dialog->open();
-            });
-            return;
-        }
-        showWizardIfNoData();
-    });
+    // Данные прежней версии мастер находит сам: тогда его первый шаг - «Миграция».
+    showWizardIfNoData();
 }
 
 void MainWindow::showWizardIfNoData()

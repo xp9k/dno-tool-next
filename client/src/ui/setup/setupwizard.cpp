@@ -14,6 +14,7 @@
 #include "ui/scanner/ipscanner.h"
 #include "ui/setup/setupwizardremote.h"
 #include "ui/hosts/sshkeysdialog.h"
+#include "ui/settings/migrationdialog.h"
 #include "ui/settings/veyonsettings.h"
 #include "ui/settings/vncsettings.h"
 
@@ -175,6 +176,8 @@ QList<WizardService> wizardServices()
 QList<WizardStep> wizardSteps()
 {
     return {
+        {QStringLiteral("migration"), QStringLiteral("Миграция"), QStringLiteral("Перенос данных прежней версии"),
+         QStringLiteral("menu_import"), {}, {}},
         {QStringLiteral("intro"), QStringLiteral("Начало"), QStringLiteral("Мастер настройки DNO Tool"), QStringLiteral("menu_info"), {}, {}},
         {QStringLiteral("services"), QStringLiteral("Сервисы"), QStringLiteral("Устанавливаемые сервисы"), QStringLiteral("menu_settings"), {}, {}},
         {QStringLiteral("hosts"), QStringLiteral("Хосты"), QStringLiteral("Настройка списка хостов"), QStringLiteral("menu_hosts"), {}, {}},
@@ -195,10 +198,12 @@ QList<WizardStep> wizardSteps()
     };
 }
 
-QStringList activeWizardSteps(const QHash<QString, bool> &services)
+QStringList activeWizardSteps(const QHash<QString, bool> &services, bool legacyData)
 {
     QStringList result;
     for (const WizardStep &step : wizardSteps()) {
+        if (step.sid == QLatin1String("migration") && !legacyData)
+            continue;
         if (!step.requiresService.isEmpty() && !services.value(step.requiresService, false))
             continue;
         result.append(step.sid);
@@ -221,6 +226,44 @@ QLabel *wizardHint(const QString &text)
     label->setWordWrap(true);
     label->setStyleSheet(QStringLiteral("color: gray;"));
     return label;
+}
+
+// --- Миграция -------------------------------------------------------------------------------
+
+WizardMigrationPage::WizardMigrationPage(CoreConnection *connection, QWidget *parent) : WizardPage(parent)
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(24, 20, 24, 20);
+    layout->setSpacing(10);
+    layout->addWidget(new QLabel(QStringLiteral("Найдены данные прежней версии программы (dno-tool).")));
+    layout->addWidget(wizardHint(QStringLiteral(
+        "Отмеченное переносится в текущее хранилище кнопкой «Перенести» или при нажатии «Далее», следующие шаги покажут перенесённые "
+        "хосты и задачи. Перенос выполняется сразу: «Отмена» мастера его не отменяет. Чтобы пропустить перенос, "
+        "снимите все отметки. В столбце «Удалить файл» отметьте файлы прежней версии, которые больше не нужны: "
+        "они удаляются после успешного переноса. Позже перенос доступен в меню «Помощь > Инструменты > Миграция».")));
+    m_widget = new MigrationWidget(connection, this);
+    layout->addWidget(m_widget, 1);
+    auto *buttons = new QHBoxLayout;
+    buttons->addStretch();
+    m_run = new QPushButton(icons::icon(QStringLiteral("menu_import")), QStringLiteral("Перенести"));
+    m_run->setEnabled(false);
+    buttons->addWidget(m_run);
+    layout->addLayout(buttons);
+    connect(m_run, &QPushButton::clicked, this, &WizardMigrationPage::runRequested);
+    connect(m_widget, &MigrationWidget::stateChanged, this, [this] { m_run->setEnabled(m_widget->canRun()); });
+    // Любая правка отметок или новый поиск - перенос снова нужен.
+    connect(m_widget, &MigrationWidget::selectionChanged, this, [this] { m_dirty = true; });
+    connect(m_widget, &MigrationWidget::migrated, this, [this] { m_dirty = false; });
+}
+
+bool WizardMigrationPage::pending() const
+{
+    return m_dirty && m_widget->hasSelection();
+}
+
+QString WizardMigrationPage::summaryHtml(const WizardContext &ctx) const
+{
+    return ctx.migrated ? QStringLiteral("выполнена") : QStringLiteral("не выполнялась");
 }
 
 // --- Хосты ----------------------------------------------------------------------------------
@@ -874,12 +917,56 @@ SetupWizardDialog::SetupWizardDialog(CoreConnection *connection, CoreData *data,
         else if (type.startsWith(QLatin1String("setup.install.")))
             m_install->handleEvent(type, event.value(QStringLiteral("data")).toObject());
     });
+    // Данные прежней версии найдены - первый шаг «Миграция». Найденное отмечается для переноса, только
+    // если своих данных ещё нет: при повторном запуске мастера перенос не должен идти сам собой.
+    MigrationWidget::requestDefaults(m_connection, this, [this](const ApiResult &defaults) {
+        const QJsonObject info = defaults.object();
+        if (defaults.ok && info.value(QStringLiteral("legacy_found")).toBool()) {
+            m_ctx.legacyData = true;
+            m_migration->migration()->setCheckFound(!info.value(QStringLiteral("has_data")).toBool());
+            m_migration->migration()->setSource(info.value(QStringLiteral("source")).toString());
+        }
+        loadSnapshot();
+    });
+}
+
+void SetupWizardDialog::loadSnapshot()
+{
     m_connection->get(QStringLiteral("/setup/snapshot"), this, [this](const ApiResult &result) {
         if (!result.ok) {
             QMessageBox::critical(this, QStringLiteral("Мастер настройки"), result.message);
             return;
         }
         applySnapshot(result.object());
+    });
+}
+
+void SetupWizardDialog::runMigration(int target)
+{
+    m_saving = true;
+    updateButtons();
+    m_migration->migration()->run([this, target](bool ok) {
+        if (!ok) {
+            m_saving = false;
+            updateButtons();
+            return;
+        }
+        m_ctx.migrated = true;
+        m_migration->markDone();
+        // Перенесённое уже в базе: снимок заново, чтобы шаги показали его, а «Готово» сверял ревизии
+        // с базой после переноса.
+        m_connection->get(QStringLiteral("/setup/snapshot"), this, [this, target](const ApiResult &result) {
+            m_saving = false;
+            if (!result.ok) {
+                updateButtons();
+                QMessageBox::critical(this, QStringLiteral("Мастер настройки"), result.message);
+                return;
+            }
+            m_modeCache.clear();
+            applySnapshot(result.object());
+            if (target >= 0)
+                transition(target);
+        });
     });
 }
 
@@ -934,6 +1021,13 @@ void SetupWizardDialog::buildUi()
     m_ssh = new WizardSshPage(m_connection);
     m_veyon = new WizardVeyonPage(m_connection);
     m_vnc = new WizardVncPage;
+    m_migration = new WizardMigrationPage(m_connection);
+    connect(m_migration->migration(), &MigrationWidget::stateChanged, this, &SetupWizardDialog::updateButtons);
+    connect(m_migration, &WizardMigrationPage::runRequested, this, [this] {
+        if (!m_saving && m_loaded && !m_closing)
+            runMigration(-1);
+    });
+    m_pages.insert(QStringLiteral("migration"), m_migration);
     m_pages.insert(QStringLiteral("intro"), buildIntroPage());
     m_pages.insert(QStringLiteral("services"), buildServicesPage());
     m_pages.insert(QStringLiteral("hosts"), m_hosts);
@@ -1185,7 +1279,7 @@ void SetupWizardDialog::rebuildNav()
 {
     m_navSuppress = true;
     m_nav->clear();
-    m_active = activeWizardSteps(m_ctx.services);
+    m_active = activeWizardSteps(m_ctx.services, m_ctx.legacyData);
     static const QHash<QString, QString> groupTitles{{QStringLiteral("local"), QStringLiteral("Локальная машина")},
                                                      {QStringLiteral("remote"), QStringLiteral("Удалённые")}};
     QHash<QString, QTreeWidgetItem *> groups;
@@ -1318,6 +1412,11 @@ bool SetupWizardDialog::transition(int target)
         return false;
     // Назад - без проверки: иначе не вернуться на шаг, где исправляется причина отказа.
     const bool backward = target < m_current;
+    if (!backward && currentSid() == QLatin1String("migration") && m_migration->pending()) {
+        // Переход состоится после переноса; навигация пока остаётся на этом шаге.
+        runMigration(target);
+        return false;
+    }
     if (!collectPage(currentSid(), !backward))
         return false;
     if (m_active.value(target) == QLatin1String("remote") && !collectAll(true))
@@ -1355,8 +1454,11 @@ void SetupWizardDialog::updateSummary()
     if (!collectAll(false))
         return;
     const QString mode = m_ctx.mode == QLatin1String("fresh") ? QStringLiteral("Чистая установка") : QStringLiteral("Подхват текущих настроек");
-    QString html = QStringLiteral("<p><b>Режим:</b> %1</p><p>%2</p><p>%3</p>")
-                       .arg(mode, m_hosts->summaryHtml(m_ctx), m_commands->summaryHtml(m_ctx));
+    QString html;
+    if (m_ctx.legacyData)
+        html += QStringLiteral("<p><b>Миграция:</b> %1</p>").arg(m_migration->summaryHtml(m_ctx));
+    html += QStringLiteral("<p><b>Режим:</b> %1</p><p>%2</p><p>%3</p>")
+                .arg(mode, m_hosts->summaryHtml(m_ctx), m_commands->summaryHtml(m_ctx));
     html += m_ctx.services.value(QStringLiteral("ssh")) ? QStringLiteral("<p><b>SSH-ключи:</b> %1</p>").arg(m_ssh->summaryHtml(m_ctx))
                                                         : QStringLiteral("<p><b>SSH-ключи:</b> не выбран</p>");
     html += m_ctx.services.value(QStringLiteral("veyon")) ? QStringLiteral("<p><b>Veyon:</b> %1</p>").arg(m_veyon->summaryHtml(m_ctx))
