@@ -36,6 +36,11 @@
 .PARAMETER Yes
 Не спрашивать подтверждения (обязателен, когда скрипт запущен без консоли).
 
+.PARAMETER Auto
+Без участия человека: если готового описания нет (или есть только черновик), описанием становятся заголовки
+коммитов после прошлого тега; подтверждение не спрашивается. Проверки (коммит отправлен, вход в GitHub,
+релиз ещё не опубликован, полный набор файлов) остаются.
+
 .PARAMETER NotesFile
 Файл описания релиза (Markdown).
 
@@ -55,6 +60,10 @@
 Собрать всё с ядром Nuitka и опубликовать.
 
 .EXAMPLE
+.\scripts\release.ps1 -Build -Core nuitka -Auto
+Полностью сам: сборка, описание из коммитов, публикация без вопросов.
+
+.EXAMPLE
 .\scripts\release.ps1 -Replace -Yes -NotesFile notes.md
 Заменить опубликованный релиз без вопросов.
 #>
@@ -65,6 +74,7 @@ param(
     [switch]$DryRun,
     [switch]$Replace,
     [switch]$Yes,
+    [switch]$Auto,
     [string]$NotesFile = '',
     [string]$Repo = 'xp9k/dno-tool-next'
 )
@@ -74,11 +84,14 @@ $ErrorActionPreference = 'Stop'
 $root = $DnoRoot
 Set-Location $root
 
-# Вывод git и gh без исключений: код возврата проверяет вызывающий.
+# Вывод git и gh без исключений: код возврата проверяет вызывающий. Их вывод - UTF-8, а PowerShell
+# читает вывод программ в кодировке консоли (cp866): без смены русские заголовки коммитов искажаются.
 function Invoke-Quiet([scriptblock]$action) {
     $previous = $ErrorActionPreference
+    $encoding = [Console]::OutputEncoding
     $ErrorActionPreference = 'Continue'
-    try { & $action 2>$null } finally { $ErrorActionPreference = $previous }
+    [Console]::OutputEncoding = $DnoUtf8
+    try { & $action 2>$null } finally { $ErrorActionPreference = $previous; [Console]::OutputEncoding = $encoding }
 }
 
 # Описание: -NotesFile, раздел CHANGELOG.md или черновик build\release-notes-<версия>.md.
@@ -110,14 +123,19 @@ function Read-Notes([string]$version) {
     $null
 }
 
-# Черновик описания: заголовки коммитов после прошлого тега, кроме коммитов смены версии.
-function Write-NotesDraft([string]$version, [string]$tag) {
+# Описание из заголовков коммитов после прошлого тега, кроме коммитов смены версии.
+function Get-CommitNotes([string]$tag) {
     $previousTag = (Invoke-Quiet { git describe --tags --abbrev=0 --exclude $tag HEAD }) | Select-Object -First 1
     $range = if ($previousTag) { "$previousTag..HEAD" } else { 'HEAD' }
     $subjects = @(Invoke-Quiet { git log --no-merges --format=%s $range } | Where-Object { $_ -and $_ -notmatch '^Версия \d' })
-    $since = if ($previousTag) { " после $previousTag" } else { '' }
-    $body = @("$DraftMarker $tag из коммитов$since. Перепишите для пользователей, разделите на Новое и Исправления, затем удалите эту строку. -->",
-              '', '### Новое', '') + @($subjects | ForEach-Object { "- $_" }) + @('', '### Исправления', '')
+    [pscustomobject]@{ Since = $previousTag; Lines = @('### Изменения', '') + @($subjects | ForEach-Object { "- $_" }) }
+}
+
+# Черновик описания для правки человеком: первая строка - метка черновика.
+function Write-NotesDraft([string]$version, [string]$tag) {
+    $commits = Get-CommitNotes $tag
+    $since = if ($commits.Since) { " после $($commits.Since)" } else { '' }
+    $body = @("$DraftMarker $tag из коммитов$since. Перепишите для пользователей, разделите на Новое и Исправления, затем удалите эту строку. -->", '') + $commits.Lines
     $path = Join-Path $root "build\release-notes-$version.md"
     New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
     [IO.File]::WriteAllText($path, ($body -join "`r`n") + "`r`n", $DnoUtf8)
@@ -144,6 +162,12 @@ Invoke-DnoMain 'release' {
     # 1. Всё, что не требует сборки.
     $notes = Read-Notes $version
     $created = $false
+    if ($Auto -and (-not $notes -or $notes.Draft -or -not $notes.Text)) {
+        # Готового описания нет: -Auto берёт заголовки коммитов как есть, без черновика.
+        $commits = Get-CommitNotes $tag
+        $notes = [pscustomobject]@{ Text = ($commits.Lines -join "`n").Trim(); Source = 'заголовки коммитов (-Auto)'; Path = ''; Draft = $false }
+        if ($commits.Lines.Count -le 2) { $notes.Text = '' }
+    }
     if (-not $notes) {
         Write-NotesDraft $version $tag | Out-Null
         $notes = Read-Notes $version
@@ -240,7 +264,7 @@ Invoke-DnoMain 'release' {
 
     if ($DryRun) { Write-Done 'DryRun: релиз не публикуется'; return }
     $question = if ($exists) { "Удалить опубликованный $tag и опубликовать заново?" } else { "Опубликовать $tag?" }
-    if (-not (Confirm-Step $question ([bool]$Yes))) { Write-Warn 'отменено, ничего не опубликовано'; return }
+    if (-not (Confirm-Step $question ([bool]($Yes -or $Auto)))) { Write-Warn 'отменено, ничего не опубликовано'; return }
 
     # 5. Публикация.
     if ($exists) {

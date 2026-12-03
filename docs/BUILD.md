@@ -7,7 +7,7 @@
 | Windows | `.\scripts\build_win.ps1 [-Variant all\|installed\|portable] [-Core pyinstaller\|nuitka] [-Zip] [-CoreOnedir] [-SkipSmoke]` | `dist\dno-tool\` и `dist\dno-tool-portable\` (с `-Zip` ещё `dist\dno-tool-<версия>-windows.zip` и `-windows-portable.zip`). Варианты - условная компиляция: установленный хранит системные данные в `%ProgramData%\dno-tool` (клиент `-DDNO_PORTABLE=OFF`), переносной - в `data\` рядом с программой (клиент `-DDNO_PORTABLE=ON`, ядро с `DNO_PORTABLE=1`: признак `dno-portable` внутри сборки, проверяет `check_core_bundle.py`) |
 | МОС 12 и МОС 13 | `.\scripts\build_linux.ps1 [-Variant all\|mos12\|mos13] [-Core pyinstaller\|nuitka] [-SkipSmoke] [-RebuildImage]` | `dist\rpm\dno-tool-<версия>-1.mos12.x86_64.rpm` и `...mos13...` |
 | Весь дистрибутив | `.\scripts\build_all.ps1 [-Only windows,installed,portable,linux,mos12,mos13] [-Core pyinstaller\|nuitka]` | запускает два предыдущих (Windows с `-Zip`); без `-Only` - всё |
-| Выпуск на GitHub | `.\scripts\release.ps1 [-Build -Core pyinstaller\|nuitka] [-DryRun] [-Replace] [-Yes] [-NotesFile файл]` | релиз `vX.Y.Z` с двумя zip и двумя RPM |
+| Выпуск на GitHub | `.\scripts\release.ps1 [-Build -Core pyinstaller\|nuitka] [-Auto] [-DryRun] [-Replace] [-Yes] [-NotesFile файл]` | релиз `vX.Y.Z` с двумя zip и двумя RPM |
 | Клиент для разработки | `.\scripts\build_client.ps1 [-Config Debug\|Release] [-Target цель] [-Test выражение] [-NoTests]` | `client\build\dno-tool.exe`, ctest |
 
 Общее у всех скриптов (`scripts/build_common.ps1`):
@@ -48,6 +48,8 @@ API (`packaging/smoke_core.py`, отключается `-SkipSmoke`). На ст�
 описания нет, скрипт пишет туда черновик из заголовков коммитов после прошлого тега и останавливается; черновик
 считается готовым, когда из него удалена первая строка-комментарий. Таблица `### Файлы` (система и имя файла) и
 строка установки добавляются сами, если их нет. Итоговое описание - `build\release-notes-<версия>-final.md`.
+`-Auto` - выпуск без участия человека: без готового описания (или с черновиком) описанием становятся заголовки коммитов
+после прошлого тега, подтверждение не спрашивается; проверки остаются (`.\scripts\release.ps1 -Build -Core nuitka -Auto`).
 `-DryRun` показывает сводку и ничего не публикует. Перед публикацией скрипт спрашивает подтверждение; без консоли
 (ввод перенаправлен, например из агента) нужен `-Yes`. Имена файлов выбраны под обновление программы
 (`core/services/updater.py`): в Windows оно качает `-windows.zip`, на МОС - пакет того выпуска, который стоит на
