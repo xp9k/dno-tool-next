@@ -4,6 +4,7 @@
 #include <QLinearGradient>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QQuickWidget>
 #include <QSet>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -365,6 +366,14 @@ CameraWall::CameraWall(QWidget *parent) : QWidget(parent)
     m_grid = new QGridLayout();
     m_grid->setSpacing(4);
     layout->addLayout(m_grid, 1);
+    if (cameraGpuOutputAvailable()) {
+        // Окно с дочерним виджетом Qt Quick рисуется через QRhi. Плитки появляются после показа окна
+        // (список камер приходит от ядра), и первая из них заставила бы Qt пересоздать окно другого
+        // типа: на экране оно мигало. Скрытый виджет Qt Quick с самого начала задаёт окну тип QRhi.
+        auto *anchor = new QQuickWidget(this);
+        anchor->setAttribute(Qt::WA_TransparentForMouseEvents);
+        anchor->hide();
+    }
 }
 
 void CameraWall::restorePresets(const QVariant &presetsValue, const QVariant &pagesValue)

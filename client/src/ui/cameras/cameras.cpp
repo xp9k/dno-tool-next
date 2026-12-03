@@ -279,6 +279,9 @@ CamerasDialog::CamerasDialog(CoreConnection *connection, QWidget *parent) : QWid
 {
     setWindowTitle(QStringLiteral("Камеры ЕЦХД"));
     setWindowFlag(Qt::Window, true);
+    // Своё системное окно до виджетов Qt Quick стены: без него Qt, встретив виджет Qt Quick, переводит
+    // на QRhi ближайшее созданное окно, то есть главное, и пересоздаёт его (главное окно мигало).
+    winId();
     resize(700, 520);
     const QVariant savedMode = m_viewState.get(QStringLiteral("cameras_view"), QStringLiteral("mode"), 0);
     const QVariant previous = m_viewState.get(QStringLiteral("cameras_view"), QStringLiteral("previous_grid"), 4);
