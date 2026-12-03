@@ -531,6 +531,13 @@ static int runApp(int argc, char *argv[])
 
     // Запуск от root (pkexec, sudo): файлы программы создаются от имени пользователя сеанса.
     dno::sessionuser::adoptForThread();
+    // Диалоги файлов от root - собственные Qt, а не платформенные: диалог KDE работает через KIO,
+    // а его вспомогательным процессам нужен каталог XDG_RUNTIME_DIR и сессионная шина, которые
+    // принадлежат пользователю и процессу root недоступны («Не удалось создать сокет для запуска
+    // вспомогательного процесса ввода-вывода для протокола tags»). Диалог Qt читает файлы
+    // в GUI-потоке, то есть правами пользователя сеанса.
+    if (dno::sessionuser::elevated())
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
 
     const QString base = dno::paths::dataDir();
     QDir().mkpath(base);
