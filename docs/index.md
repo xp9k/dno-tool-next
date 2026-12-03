@@ -10,6 +10,9 @@ DNO Tool помогает управлять компьютерами учебн
 
 ![Главное окно DNO Tool](guide/images/main.png)
 
+![Главное окно в режиме миниатюр экранов](guide/images/thumbnails.png)
+*Режим миниатюр: вместо значков хостов видны их экраны.*
+
 [Скачать последнюю версию](https://github.com/xp9k/dno-tool-next/releases/latest){: .btn .btn-primary .mr-2 }
 [Установка](guide/install.md){: .btn .mr-2 }
 [Первый запуск](guide/first-run.md){: .btn }

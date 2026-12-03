@@ -4,7 +4,8 @@
 #
 # Клиент получает временный профиль с демонстрационными хостами, задачами и настройками; рабочие
 # данные, ключи и реестр пользователя не трогаются. Хосты «в сети» - адреса 127.0.0.1..127.0.0.5,
-# порт SSH слушается всё время съёмки; поддельный VNC-сервер и тестовый SSH/SFTP-сервер - из tests/.
+# порт SSH слушается всё время съёмки. Экраны этих хостов по VNC отдаёт scripts/doc_desktops.py (картинки
+# рабочих столов на поддельном kmsvnc из tests/), тестовый SSH/SFTP-сервер - из tests/.
 param(
     [string]$Out = "",
     [string]$QtDir = "D:\Qt\6.12.0\mingw_64",
@@ -19,7 +20,7 @@ if (-not $Out) { $Out = Join-Path $root "docs\guide\images" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $python = Join-Path $root ".venv\Scripts\python.exe"
 $client = Join-Path $root "client\build\dno-tool.exe"
-foreach ($path in @($python, $client, (Join-Path $root "tests\rfb_server.py"), (Join-Path $root "tests\ssh_server.py"))) {
+foreach ($path in @($python, $client, (Join-Path $root "tests\rfb_server.py"), (Join-Path $root "tests\ssh_server.py"), (Join-Path $root "scripts\doc_desktops.py"))) {
     if (-not (Test-Path $path)) { throw "Не найдено: $path" }
 }
 
@@ -119,7 +120,7 @@ Pop-Location
 
 # Имя файла снимка -> окно (--snapshot-dialog клиента); "" - главное окно.
 $shots = [ordered]@{
-    "main" = ""; "thumbnails" = "thumbnails"
+    "main" = ""; "thumbnails" = "thumbnails:120"
     "wizard-intro" = "wizard:intro"; "wizard-hosts" = "wizard:hosts"; "wizard-commands" = "wizard:commands"
     "wizard-ssh" = "wizard:local_ssh"; "wizard-veyon" = "wizard:local_veyon"; "wizard-vnc" = "wizard:local_vnc"
     "wizard-prepare" = "wizard:remote_prepare"; "wizard-packages" = "wizard:remote_packages"
@@ -190,7 +191,9 @@ New-Item -ItemType Directory -Force $polkitDir | Out-Null
 Copy-Item (Join-Path $root "scripts\snapshot_data\org.mos.power.policy") $polkitDir
 
 $listener = Start-Process -FilePath $python -PassThru -WindowStyle Hidden -ArgumentList @("`"$helper`"", "listen")
-$vncServer = Start-Process -FilePath $python -PassThru -WindowStyle Hidden -ArgumentList @((Join-Path $root "tests\rfb_server.py"), "54150", "snap1234")
+# Учитель - свой порт VNC (vnc_port), ученики - общий порт раздела vnc (5901).
+$vncServer = Start-Process -FilePath $python -PassThru -WindowStyle Hidden -ArgumentList @((Join-Path $root "scripts\doc_desktops.py"), "snap1234",
+    "127.0.0.1:54150:desktop", "127.0.0.2:5901:browser", "127.0.0.3:5901:document", "127.0.0.4:5901:terminal", "127.0.0.5:5901:login")
 $sshServer = Start-Process -FilePath $python -PassThru -WindowStyle Hidden -WorkingDirectory $root -ArgumentList @((Join-Path $root "tests\ssh_server.py"), "--port", "54151", "--root", "`"$sftpRemote`"", "--user", "root", "--password", "secret", "--forever")
 try {
     $env:QT_QPA_PLATFORM = "offscreen"
@@ -220,7 +223,7 @@ try {
         if ($dialog -like "sftp*") { $env:USERPROFILE = $profileDir; $env:HOME = $profileDir }
         $clientArgs = @("--snapshot", "`"$(Join-Path $Out "$name.png")`"")
         if ($dialog) { $clientArgs += @("--snapshot-dialog", "`"$dialog`"") }
-        if (-not $dialog -or $dialog -eq "thumbnails") { $clientArgs += @("--snapshot-check", "`"Класс 101`"") }
+        if (-not $dialog -or $dialog -like "thumbnails*") { $clientArgs += @("--snapshot-check", "`"Класс 101`"") }
         $proc = Start-Process -FilePath $client -PassThru -ArgumentList $clientArgs
         # Окно, которое спрашивает при закрытии (например, «Удалённая запись»), может не дать клиенту выйти:
         # снимок к этому времени уже сохранён, клиент завершается принудительно.

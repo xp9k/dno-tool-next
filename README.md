@@ -4,6 +4,8 @@
 
 **[Скачать](https://github.com/xp9k/dno-tool-next/releases/latest)** · **[Руководство пользователя](https://xp9k.github.io/dno-tool-next/)** · **[Сборка](docs/BUILD.md)** · **[API ядра](docs/API.md)** · **[Инструменты с данными](docs/TOOLS.md)**
 
+![Главное окно DNO Tool с миниатюрами экранов](docs/guide/images/thumbnails.png)
+
 > Это новая версия программы [dno-tool](https://github.com/xp9k/dno-tool): ядро на Python и клиент на C++/Qt 6 вместо одного приложения на PySide6. Данные dno-tool переносятся встроенным инструментом «Миграция» (см. [Переход с dno-tool](#переход-с-dno-tool)).
 
 ## Возможности

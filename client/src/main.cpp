@@ -595,9 +595,18 @@ static int runApp(int argc, char *argv[])
             poll->start(200);
         }
         const QString dialog = parser.value(snapshotDialog);
-        if (dialog == QLatin1String("thumbnails")) {
-            // Главное окно с миниатюрами: режим включается кнопкой «Вида», снимок позже.
-            QTimer::singleShot(3500, &window, [&window] { window.viewToolbar()->thumbnails->setChecked(true); });
+        if (dialog == QLatin1String("thumbnails") || dialog.startsWith(QLatin1String("thumbnails:"))) {
+            // Главное окно с миниатюрами: режим включается кнопкой «Вида», снимок позже;
+            // «thumbnails:N» задаёт размер плиток (ползунок «Размер»).
+            const int size = dialog.section(QLatin1Char(':'), 1).toInt();
+            QTimer::singleShot(3500, &window, [&window, size] {
+                auto *view = window.viewToolbar();
+                if (size > 0) {
+                    view->setIconSizeValue(size);
+                    emit view->iconSizeChanged(view->iconSize());
+                }
+                view->thumbnails->setChecked(true);
+            });
             QTimer::singleShot(16000, &window, [&window, path] {
                 window.grab().save(path);
                 QApplication::quit();
