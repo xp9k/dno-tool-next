@@ -4,6 +4,11 @@
 (`protocol.paths.program_dir`, служба, обновление) - по `sys.executable`. Nuitka их не задаёт:
 файлы данных лежат рядом с этим файлом (каталог распаковки onefile), а `sys.executable` у onefile
 указывает в каталог распаковки, а не на сам dno-core(.exe). Здесь они задаются до импорта ядра.
+
+Nuitka при первом импорте `multiprocessing` и `anyio` (anyio грузится лениво, с первым запросом к API)
+сам записывает в `sys.executable` `__compiled__.process_exe`: в Linux это dno-core.bin в каталоге
+распаковки, и системный каталог данных (`<папка программы>/data`) после первого запроса указывал в /tmp.
+Поэтому они импортируются здесь, раньше, чем задаётся `sys.executable`.
 """
 
 import os
@@ -11,7 +16,17 @@ import sys
 from pathlib import Path
 
 
+def _load_executable_patches() -> None:
+    """Импорт модулей, при загрузке которых Nuitka переписывает `sys.executable`."""
+    for name in ("multiprocessing", "anyio"):
+        try:
+            __import__(name)
+        except ImportError:
+            pass
+
+
 def _adopt_nuitka_layout(compiled) -> None:
+    _load_executable_patches()
     sys.frozen = True
     sys._MEIPASS = str(Path(__file__).resolve().parent)
     executable = None
@@ -28,6 +43,7 @@ def _adopt_nuitka_layout(compiled) -> None:
             executable = os.path.join(compiled.containing_dir, os.path.basename(argv0))
     if executable:
         sys.executable = str(Path(executable).resolve())
+        sys._base_executable = sys.executable
     # Признаки загрузчика onefile не передаются процессам, которые запускает ядро: иначе другой
     # запуск dno-core принял бы себя за дочерний процесс этого загрузчика.
     for name in ("NUITKA_ONEFILE_PARENT", "NUITKA_ONEFILE_DIRECTORY", "NUITKA_ORIGINAL_ARGV0"):
