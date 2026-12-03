@@ -4,10 +4,24 @@
 
 | Что | Скрипт | Результат |
 | --- | --- | --- |
-| Windows | `.\scripts\build_win.ps1 [-Core pyinstaller\|nuitka] [-Zip] [-CoreOnedir] [-Variant all\|installed\|portable] [-SkipSmoke]` | `dist\dno-tool\` и `dist\dno-tool-portable\` (с `-Zip` ещё `dist\dno-tool-<версия>-windows.zip` и `-windows-portable.zip`). Варианты - условная компиляция: установленный хранит системные данные в `%ProgramData%\dno-tool` (клиент `-DDNO_PORTABLE=OFF`), переносной - в `data\` рядом с программой (клиент `-DDNO_PORTABLE=ON`, ядро с `DNO_PORTABLE=1`: признак `dno-portable` внутри сборки, проверяет `check_core_bundle.py`) |
-| МОС 12 и МОС 13 | `.\scripts\build_linux.ps1 [-Core pyinstaller\|nuitka] [-Variant all\|mos12\|mos13] [-SkipSmoke]` | `dist\rpm\dno-tool-<версия>-1.mos12.x86_64.rpm` и `...mos13...` |
-| Весь дистрибутив | `.\scripts\build_all.ps1 [-Core pyinstaller\|nuitka] [-SkipWindows] [-SkipLinux] [-Variant ...]` | запускает два предыдущих (Windows с `-Zip`) |
-| Выпуск на GitHub | `.\scripts\release.ps1 [-Core pyinstaller\|nuitka] [-SkipBuild] [-DryRun] [-Replace] [-NotesFile файл]` | релиз `vX.Y.Z` с двумя zip и двумя RPM |
+| Windows | `.\scripts\build_win.ps1 [-Variant all\|installed\|portable] [-Core pyinstaller\|nuitka] [-Zip] [-CoreOnedir] [-SkipSmoke]` | `dist\dno-tool\` и `dist\dno-tool-portable\` (с `-Zip` ещё `dist\dno-tool-<версия>-windows.zip` и `-windows-portable.zip`). Варианты - условная компиляция: установленный хранит системные данные в `%ProgramData%\dno-tool` (клиент `-DDNO_PORTABLE=OFF`), переносной - в `data\` рядом с программой (клиент `-DDNO_PORTABLE=ON`, ядро с `DNO_PORTABLE=1`: признак `dno-portable` внутри сборки, проверяет `check_core_bundle.py`) |
+| МОС 12 и МОС 13 | `.\scripts\build_linux.ps1 [-Variant all\|mos12\|mos13] [-Core pyinstaller\|nuitka] [-SkipSmoke] [-RebuildImage]` | `dist\rpm\dno-tool-<версия>-1.mos12.x86_64.rpm` и `...mos13...` |
+| Весь дистрибутив | `.\scripts\build_all.ps1 [-Only windows,installed,portable,linux,mos12,mos13] [-Core pyinstaller\|nuitka]` | запускает два предыдущих (Windows с `-Zip`); без `-Only` - всё |
+| Выпуск на GitHub | `.\scripts\release.ps1 [-Build -Core pyinstaller\|nuitka] [-DryRun] [-Replace] [-Yes] [-NotesFile файл]` | релиз `vX.Y.Z` с двумя zip и двумя RPM |
+| Клиент для разработки | `.\scripts\build_client.ps1 [-Config Debug\|Release] [-Target цель] [-Test выражение] [-NoTests]` | `client\build\dno-tool.exe`, ctest |
+
+Общее у всех скриптов (`scripts/build_common.ps1`):
+
+- Справка: `Get-Help .\scripts\build_all.ps1 -Detailed` (параметры и примеры), `-Examples` - только примеры.
+- Перед сборкой - проверка окружения со списком `[ok]`/`[нет]` и подсказкой, что сделать: Qt, MinGW, `.venv`,
+  PyInstaller или Nuitka и MSVC; для Linux - WSL, дистрибутив `dno-build`, podman и то, что на стенде не идёт
+  другая сборка. `-Check` (у `build_win`, `build_linux`, `build_all`) - только проверка и план, без сборки.
+  `build_all` проверяет обе стороны до начала: занятый стенд Linux обнаружится сразу, а не после сборки Windows.
+- Шаги с отметкой времени от начала (`[12:34] ==> Сборка клиента (обычная)`), в конце - список собранных
+  файлов с размерами и общее время.
+- Полный вывод - журнал `build\logs\<скрипт>-<время>.log` (хранятся 20 последних на скрипт); при ошибке скрипт
+  пишет одну строку причины и путь к журналу. Скрипт, вызванный другим (`build_win` из `build_all`), своего
+  журнала не ведёт.
 
 Сборок два вида, они отличаются только тем, чем собрано ядро (`-Core`, по умолчанию `pyinstaller`):
 
@@ -23,13 +37,22 @@
 сборки клиента общий). Оба вида после сборки запускают ядро на временном каталоге данных и проверяют ответы
 API (`packaging/smoke_core.py`, отключается `-SkipSmoke`). На стенде Linux образ один на оба вида.
 
-`release.ps1` собирает всё через `build_all.ps1` (с `-SkipBuild` берёт готовое из `dist`), проверяет, что есть все три файла, и
-публикует релиз `xp9k/dno-tool-next` через `gh`. Нужен файл `.env.tokens` в корне с `GITHUB_TOKEN_WRITE=...` (в git не входит).
-Описание - раздел `## [X.Y.Z]` файла `CHANGELOG.md` или файл из `-NotesFile`; без описания релиз не публикуется. Существующий
-релиз той же версии заменяется только с `-Replace`. `-DryRun` проверяет файлы и описание, ничего не публикуя. Имена файлов
-выбраны под обновление программы (`core/services/updater.py`): в Windows оно качает `-windows.zip`, на МОС - пакет
-того выпуска, который стоит на машине (`ROSA_OS_VERSION` из `/etc/os-release`: `.mos12.` или `.mos13.`); нет пакета этого
-выпуска - ближайший старее, затем новее.
+`release.ps1` публикует релиз `xp9k/dno-tool-next` через `gh`. Порядок: проверки -> сборка (только с `-Build -Core ...`,
+через `build_all.ps1`) -> поиск файлов -> сводка -> подтверждение -> публикация. До сборки проверяется всё, что может
+помешать: описание, коммит отправлен на GitHub, вход в GitHub (`GITHUB_TOKEN_WRITE` в файле `.env.tokens` в корне,
+в git не входит, иначе `gh auth login`), релиза этой версии ещё нет (заменить - `-Replace`). Без `-Build` скрипт сам
+находит полный набор из четырёх файлов текущей версии (`dist` или `dist\nuitka` + `dist\rpm-nuitka`, при двух
+наборах - более свежий, `-Core` выбирает явно) и предупреждает, если файлы собраны раньше последнего коммита.
+
+Описание релиза - `-NotesFile`, раздел `## [X.Y.Z]` файла `CHANGELOG.md` или `build\release-notes-<версия>.md`. Если
+описания нет, скрипт пишет туда черновик из заголовков коммитов после прошлого тега и останавливается; черновик
+считается готовым, когда из него удалена первая строка-комментарий. Таблица `### Файлы` (система и имя файла) и
+строка установки добавляются сами, если их нет. Итоговое описание - `build\release-notes-<версия>-final.md`.
+`-DryRun` показывает сводку и ничего не публикует. Перед публикацией скрипт спрашивает подтверждение; без консоли
+(ввод перенаправлен, например из агента) нужен `-Yes`. Имена файлов выбраны под обновление программы
+(`core/services/updater.py`): в Windows оно качает `-windows.zip`, на МОС - пакет того выпуска, который стоит на
+машине (`ROSA_OS_VERSION` из `/etc/os-release`: `.mos12.` или `.mos13.`); нет пакета этого выпуска - ближайший
+старее, затем новее.
 
 Linux собирается из Windows на WSL-стенде (дистрибутив `dno-build`: Ubuntu 24.04 и podman).
 Стенд общий с прежним dno-tool, но использует только свой каталог `/srv/dno-build/next`.

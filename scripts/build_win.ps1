@@ -1,70 +1,90 @@
-﻿# Общая сборка Windows: клиент (C++/Qt) + ядро (PyInstaller или Nuitka), два варианта.
-#   .\scripts\build_win.ps1                       # обе папки: dist\dno-tool и dist\dno-tool-portable
-#   .\scripts\build_win.ps1 -Zip                  # и архивы dist\dno-tool-<версия>-windows.zip и -windows-portable.zip
-#   .\scripts\build_win.ps1 -Variant portable     # только один вариант (installed | portable | all)
-#   .\scripts\build_win.ps1 -CoreOnedir           # ядро PyInstaller папкой dno-core-lib вместо одного файла
-#   .\scripts\build_win.ps1 -Core nuitka -Zip     # ядро Nuitka: всё то же в dist\nuitka\
-#   -SkipSmoke   не запускать собранное ядро (packaging\smoke_core.py)
-#   -Jobs N      число параллельных компиляций C у Nuitka (по умолчанию - все ядра процессора)
-#
-# Ядро:
-#   pyinstaller  packaging\dno-core.spec, каталог сборки build\pyinstaller*, результат dist\;
-#   nuitka       packaging\build_core_nuitka.py (тот же состав, что у spec), каталог сборки build\nuitka*,
-#                результат dist\nuitka\ (имена папок и архивов те же). Нужен компилятор C - MSVC (Build Tools;
-#                без него Nuitka предложит скачать MinGW или Zig); Nuitka и zstandard ставятся в .venv сами
-#                (packaging\nuitka-requirements.txt).
-# Клиент от выбора ядра не зависит: каталог сборки клиента у обоих общий.
-#
-# Варианты различаются местом системных данных (условная компиляция, а не файл рядом с exe):
-#   installed  %ProgramData%\dno-tool (клиент с -DDNO_PORTABLE=OFF, ядро без признака);
-#   portable   <папка программы>\data (клиент с -DDNO_PORTABLE=ON, ядро с признаком dno-portable
-#              внутри сборки). Служба, установленная из копии, берёт данные там же.
-#
-# Раскладка папки:
-#   dno-tool.exe        загрузчик клиента (значок программы), запускается двойным щелчком
-#   dno-core.exe        ядро: один файл со всеми библиотеками внутри
-#   qt.conf             указывает Qt на плагины в bin
-#   assets\             темы и значки
-#   bin\                клиент (dno-tool-app.dll), DLL и плагины Qt, рантайм MinGW
-# Python и Qt на машине не нужны: клиент находит dno-core.exe рядом с собой и запускает его сам.
+﻿<#
+.SYNOPSIS
+Сборка Windows: клиент (C++/Qt) и ядро (PyInstaller или Nuitka), обычная и переносная копия.
+
+.DESCRIPTION
+Результат - папки dist\dno-tool и dist\dno-tool-portable (с -Zip ещё архивы
+dist\dno-tool-<версия>-windows.zip и -windows-portable.zip); у ядра Nuitka всё то же в dist\nuitka.
+Python и Qt на машине пользователя не нужны: клиент находит dno-core.exe рядом с собой.
+
+Перед сборкой скрипт проверяет окружение (Qt, MinGW, .venv, сборщик ядра) и сразу говорит, чего
+не хватает и как это исправить. Полный вывод сохраняется в build\logs.
+
+Варианты различаются местом системных данных (условная компиляция, а не файл рядом с exe):
+  installed  %ProgramData%\dno-tool (клиент с -DDNO_PORTABLE=OFF, ядро без признака);
+  portable   <папка программы>\data (клиент с -DDNO_PORTABLE=ON, ядро с признаком dno-portable
+             внутри сборки). Служба, установленная из копии, берёт данные там же.
+
+Раскладка папки:
+  dno-tool.exe   загрузчик клиента (значок программы), запускается двойным щелчком
+  dno-core.exe   ядро: один файл со всеми библиотеками внутри
+  qt.conf        указывает Qt на плагины в bin
+  assets\        темы и значки
+  bin\           клиент (dno-tool-app.dll), DLL и плагины Qt, рантайм MinGW
+
+Ядро pyinstaller - packaging\dno-core.spec, каталог сборки build\pyinstaller*; nuitka -
+packaging\build_core_nuitka.py (тот же состав), каталог build\nuitka*, нужен компилятор MSVC (Build Tools),
+Nuitka и zstandard ставятся в .venv сами. Клиент от выбора ядра не зависит.
+
+.PARAMETER Variant
+Что собрать: all (обе копии), installed (обычная) или portable (переносная).
+
+.PARAMETER Core
+Чем собрать ядро: pyinstaller (по умолчанию) или nuitka.
+
+.PARAMETER Zip
+Упаковать каждую копию в zip (их публикует release.ps1).
+
+.PARAMETER Check
+Только проверить окружение и показать план, ничего не собирая.
+
+.PARAMETER CoreOnedir
+Ядро PyInstaller папкой dno-core-lib вместо одного файла.
+
+.PARAMETER SkipSmoke
+Не запускать собранное ядро (packaging\smoke_core.py).
+
+.PARAMETER Jobs
+Число параллельных компиляций C у Nuitka (по умолчанию - все ядра процессора).
+
+.EXAMPLE
+.\scripts\build_win.ps1 -Zip
+Обе копии и их архивы.
+
+.EXAMPLE
+.\scripts\build_win.ps1 -Variant portable
+Только переносная копия.
+
+.EXAMPLE
+.\scripts\build_win.ps1 -Core nuitka -Zip
+Ядро Nuitka, результат в dist\nuitka.
+
+.EXAMPLE
+.\scripts\build_win.ps1 -Check
+Проверить окружение без сборки.
+#>
+[CmdletBinding()]
 param(
-    [string]$QtDir = "D:\Qt\6.12.0\mingw_64",
-    [string]$MinGWDir = "D:\Qt\Tools\mingw1310_64",
+    [ValidateSet("all", "installed", "portable")][string]$Variant = "all",
     [ValidateSet("pyinstaller", "nuitka")][string]$Core = "pyinstaller",
     [switch]$Zip,
+    [switch]$Check,
     [switch]$CoreOnedir,
-    [ValidateSet("all", "installed", "portable")][string]$Variant = "all",
     [switch]$SkipSmoke,
-    [int]$Jobs = 0
+    [int]$Jobs = 0,
+    [string]$QtDir = "D:\Qt\6.12.0\mingw_64",
+    [string]$MinGWDir = "D:\Qt\Tools\mingw1310_64"
 )
 
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'build_common.ps1')
+$root = $DnoRoot
 $venv = Join-Path $root ".venv\Scripts"
 $python = Join-Path $venv "python.exe"
 $nuitka = $Core -eq "nuitka"
-$distRoot = if ($nuitka) { Join-Path $root "dist\nuitka" } else { Join-Path $root "dist" }
-if ($CoreOnedir -and $nuitka) { throw "-CoreOnedir есть только у ядра PyInstaller" }
-
-foreach ($path in @($QtDir, $MinGWDir, $python)) {
-    if (-not (Test-Path $path)) { throw "Не найдено: $path" }
-}
-$env:PATH = "$MinGWDir\bin;$QtDir\bin;$venv;$env:PATH"
-
-function Invoke-Checked([string]$what, [scriptblock]$action) {
-    Write-Host "== $what"
-    # Внешние программы пишут предупреждения в stderr: в PowerShell 5.1 при "Stop"
-    # это прерывало бы сборку. Итог проверяется только по коду возврата.
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        # Write-Host, а не вывод в конвейер: иначе строки сборки попали бы в результат функций сборки ядра.
-        & $action 2>&1 | ForEach-Object { Write-Host "$_" }
-    } finally {
-        $ErrorActionPreference = $previous
-    }
-    if ($LASTEXITCODE -ne 0) { throw "$what завершилось с кодом $LASTEXITCODE" }
-}
+$distRoot = (Get-DnoDistDirs $Core).Windows
+$version = Get-DnoVersion
+$script:Results = @()
 
 # Ядро PyInstaller по packaging\dno-core.spec: один файл dno-core.exe, с -CoreOnedir - файл и каталог
 # dno-core-lib. Открытая часть служебного мастер-ключа нод в git не хранится: есть файл - spec кладёт его
@@ -73,7 +93,7 @@ function Build-CorePyInstaller([bool]$portable, [string]$work, [string]$label) {
     if ($CoreOnedir) { $env:DNO_CORE_ONEDIR = "1" } else { Remove-Item Env:DNO_CORE_ONEDIR -ErrorAction SilentlyContinue }
     if ($portable) { $env:DNO_PORTABLE = "1" } else { Remove-Item Env:DNO_PORTABLE -ErrorAction SilentlyContinue }
     try {
-        Invoke-Checked "PyInstaller (ядро, $label)" {
+        Invoke-Step "PyInstaller (ядро, $label)" {
             & $python -m PyInstaller --noconfirm --clean --log-level WARN `
                 --distpath (Join-Path $work "dist") --workpath (Join-Path $work "work") `
                 (Join-Path $root "packaging\dno-core.spec")
@@ -91,32 +111,30 @@ function Build-CoreNuitka([bool]$portable, [string]$work, [string]$label) {
     $arguments = @((Join-Path $root "packaging\build_core_nuitka.py"), "--output-dir", $work)
     if ($portable) { $arguments += "--portable" }
     if ($Jobs -gt 0) { $arguments += "--jobs=$Jobs" }
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-Checked "Nuitka (ядро, $label)" { & $python @arguments }
-    Write-Host ("Ядро собрано за {0:N1} мин" -f $timer.Elapsed.TotalMinutes)
+    Invoke-Step "Nuitka (ядро, $label)" { & $python @arguments }
     return Join-Path $work "dno-core.exe"
 }
 
 function Build-Variant([bool]$portable) {
     $suffix = if ($portable) { "-portable" } else { "" }
-    $label = if ($portable) { "переносная" } else { "установленная" }
+    $label = if ($portable) { "переносная" } else { "обычная" }
     # Свой каталог сборки клиента и ядра на вариант: определение DNO_PORTABLE_BUILD меняет
     # библиотеку клиента, общий каталог пересобирался бы целиком при каждом переключении.
     $build = Join-Path $root "client\build-release$suffix"
     $work = Join-Path $root "build\$Core$suffix"
     $dist = Join-Path $distRoot "dno-tool$suffix"
     $portableFlag = if ($portable) { "ON" } else { "OFF" }
-    Write-Host "=== Вариант: $label, ядро $Core ($dist)"
+    Write-Title "Windows, $label сборка, ядро $Core"
 
     # 1. Клиент: Release без пути к .venv разработки (ядро берётся только рядом с exe),
     # раскладка с загрузчиком: dno-tool.exe + dno-tool-app.dll.
-    Invoke-Checked "Настройка клиента ($label)" {
+    Invoke-Step "Настройка клиента ($label)" {
         cmake -S (Join-Path $root "client") -B $build -G Ninja `
             "-DCMAKE_PREFIX_PATH=$QtDir" "-DCMAKE_BUILD_TYPE=Release" `
             "-DCMAKE_CXX_COMPILER=$MinGWDir\bin\g++.exe" "-DDNO_DEV_CORE=OFF" "-DDNO_DEPLOY_QT=OFF" `
             "-DDNO_SPLIT_LAYOUT=ON" "-DDNO_PORTABLE=$portableFlag"
     }
-    Invoke-Checked "Сборка клиента ($label)" { cmake --build $build --target dno-tool dno-tool-app }
+    Invoke-Step "Сборка клиента ($label)" { cmake --build $build --target dno-tool dno-tool-app }
 
     if (Test-Path $dist) {
         # Ядро, оставшееся от прежней проверки этой сборки, держит файлы каталога (журнал, база).
@@ -143,7 +161,7 @@ function Build-Variant([bool]$portable) {
     # Qt ищет плагины относительно папки программы (там, где dno-tool.exe).
     [IO.File]::WriteAllText((Join-Path $dist "qt.conf"), "[Paths]`r`nPlugins = bin`r`nQmlImports = bin/qml`r`n", (New-Object Text.UTF8Encoding($false)))
     # windeployqt кладёт DLL Qt, рантайм MinGW и плагины рядом с библиотекой клиента, в bin.
-    Invoke-Checked "windeployqt ($label)" {
+    Invoke-Step "windeployqt ($label)" {
         windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw `
             --include-plugins qoffscreen --qmldir (Join-Path $root "client\src\ui\cameras\qml") --verbose 0 (Join-Path $bin "dno-tool-app.dll")
     }
@@ -166,48 +184,55 @@ function Build-Variant([bool]$portable) {
     # страница входа отвечает 404) и вариант сборки (признак dno-portable есть только в переносной).
     $variantArg = if ($portable) { "--portable" } else { "--installed" }
     if ($nuitka) {
-        Invoke-Checked "Состав ядра ($label)" {
+        Invoke-Step "Состав ядра ($label)" {
             & $python (Join-Path $root "packaging\check_core_bundle.py") (Join-Path $work "dno-core.dist") `
                 --nuitka-report (Join-Path $work "compilation-report.xml") $variantArg
         }
     } else {
         $coreTarget = if ($CoreOnedir) { $dist } else { Join-Path $dist "dno-core.exe" }
-        Invoke-Checked "Состав ядра ($label)" { & $python (Join-Path $root "packaging\check_core_bundle.py") $coreTarget $variantArg }
+        Invoke-Step "Состав ядра ($label)" { & $python (Join-Path $root "packaging\check_core_bundle.py") $coreTarget $variantArg }
     }
     # Значок программы вшит в оба exe (иначе проводник покажет обычный значок).
-    Invoke-Checked "Значок exe" { & $python (Join-Path $root "packaging\check_exe_icon.py") (Join-Path $dist "dno-tool.exe") (Join-Path $dist "dno-core.exe") }
-    & (Join-Path $dist "dno-core.exe") --help | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "dno-core.exe --help завершилось с кодом $LASTEXITCODE" }
+    Invoke-Step "Значок exe" { & $python (Join-Path $root "packaging\check_exe_icon.py") (Join-Path $dist "dno-tool.exe") (Join-Path $dist "dno-core.exe") }
+    Invoke-Step "dno-core.exe --help" { & (Join-Path $dist "dno-core.exe") --help | Out-Null }
     # Запуск ядра на временном каталоге данных и ответы API.
     if (-not $SkipSmoke) {
-        Invoke-Checked "Запуск ядра ($label)" { & $python (Join-Path $root "packaging\smoke_core.py") (Join-Path $dist "dno-core.exe") }
+        Invoke-Step "Запуск ядра ($label)" { & $python (Join-Path $root "packaging\smoke_core.py") (Join-Path $dist "dno-core.exe") }
     }
 
-    $size = [math]::Round(((Get-ChildItem -Recurse $dist | Measure-Object Length -Sum).Sum) / 1MB)
-    $coreSize = [math]::Round((Get-Item (Join-Path $dist "dno-core.exe")).Length / 1MB)
-    Write-Host "Готово: $dist ($size МБ, ядро $coreSize МБ)"
-
+    $script:Results += $dist
     if ($Zip) {
-        $version = (& $python -c "import sys; sys.path.insert(0, r'$root'); import protocol; print(protocol.__version__)").Trim()
         # Имя архива ищет обновление (core/services/updater.py system_target): -windows и -windows-portable.
         $archive = Join-Path $distRoot "dno-tool-$version-windows$suffix.zip"
         if (Test-Path $archive) { Remove-Item $archive }
+        Write-Step "Архив ($label)"
         Compress-Archive -Path $dist -DestinationPath $archive
-        Write-Host "Архив: $archive"
+        $script:Results += $archive
     }
 }
 
-# Nuitka и zstandard ставятся в .venv по требованию: сборке PyInstaller они не нужны.
-if ($nuitka) {
-    $ErrorActionPreference = "Continue"
-    & $python -c "import nuitka, zstandard" 2>&1 | Out-Null
-    $ErrorActionPreference = "Stop"
-    if ($LASTEXITCODE -ne 0) {
-        Invoke-Checked "Установка Nuitka" { & $python -m pip install -r (Join-Path $root "packaging\nuitka-requirements.txt") }
-    }
-}
+Invoke-DnoMain 'build_win' {
+    if ($CoreOnedir -and $nuitka) { throw "-CoreOnedir есть только у ядра PyInstaller" }
+    $variants = @()
+    if ($Variant -in @("all", "installed")) { $variants += "обычная" }
+    if ($Variant -in @("all", "portable")) { $variants += "переносная" }
+    $archives = if ($Zip) { ", с архивами zip" } else { "" }
+    $coreNote = $Core
+    if ($CoreOnedir) { $coreNote += " (папкой)" }
+    if ($SkipSmoke) { $coreNote += ", без пробного запуска" }
+    Write-Title "Сборка Windows $version"
+    Write-Note "Копии: $($variants -join ', ')$archives"
+    Write-Note "Ядро: $coreNote"
+    Write-Note "Результат: $($distRoot.Replace($root + '\', ''))\"
+    Assert-Checks 'окружение Windows' { Get-WindowsBuildChecks $QtDir $MinGWDir $Core }
+    if ($Check) { return }
 
-$total = [Diagnostics.Stopwatch]::StartNew()
-if ($Variant -in @("all", "installed")) { Build-Variant $false }
-if ($Variant -in @("all", "portable")) { Build-Variant $true }
-Write-Host ("=== Готово за {0:N0} мин" -f $total.Elapsed.TotalMinutes)
+    $env:PATH = "$MinGWDir\bin;$QtDir\bin;$venv;$env:PATH"
+    # Nuitka и zstandard ставятся в .venv по требованию: сборке PyInstaller они не нужны.
+    if ($nuitka -and -not (Test-Command { & $python -c "import nuitka, zstandard" })) {
+        Invoke-Step "Установка Nuitka" { & $python -m pip install -r (Join-Path $root "packaging\nuitka-requirements.txt") }
+    }
+    if ($Variant -in @("all", "installed")) { Build-Variant $false }
+    if ($Variant -in @("all", "portable")) { Build-Variant $true }
+    Write-Artifacts 'Собрано:' $script:Results
+}

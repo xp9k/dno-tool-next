@@ -1,40 +1,109 @@
-﻿# Весь дистрибутив: Windows (build_win.ps1, обычный и переносной zip) и Linux, МОС 12 и МОС 13 (build_linux.ps1).
-#   .\scripts\build_all.ps1                  # dist\dno-tool-<версия>-windows.zip, -windows-portable.zip и dist\rpm\*.rpm
-#   .\scripts\build_all.ps1 -Core nuitka     # то же с ядром Nuitka: dist\nuitka\*.zip и dist\rpm-nuitka\*.rpm
-#   .\scripts\build_all.ps1 -SkipLinux       # только Windows
-#   .\scripts\build_all.ps1 -SkipWindows -Variant mos13
-# Версия одна: __version__ в protocol\__init__.py. Выпуск на GitHub - scripts\release.ps1.
+﻿<#
+.SYNOPSIS
+Весь дистрибутив: Windows (обычная и переносная копия в zip) и RPM для МОС 12 и МОС 13.
+
+.DESCRIPTION
+Запускает build_win.ps1 -Zip и build_linux.ps1. Перед сборкой проверяет окружение обеих сторон сразу:
+недостающий стенд Linux обнаружится до долгой сборки Windows, а не после неё. Полный вывод - build\logs.
+Версия одна: __version__ в protocol\__init__.py. Выпуск на GitHub - release.ps1.
+
+.PARAMETER Only
+Собрать только часть: windows (обе копии Windows), installed, portable, linux (оба RPM), mos12, mos13.
+Можно несколько через запятую. Без параметра собирается всё.
+
+.PARAMETER Core
+Чем собрать ядро: pyinstaller (по умолчанию, результат в dist\ и dist\rpm) или nuitka
+(dist\nuitka\ и dist\rpm-nuitka).
+
+.PARAMETER Check
+Только проверить окружение и показать план, ничего не собирая.
+
+.PARAMETER CoreOnedir
+Ядро Windows папкой, а не одним файлом (только PyInstaller).
+
+.PARAMETER SkipSmoke
+Не запускать собранное ядро (packaging\smoke_core.py).
+
+.EXAMPLE
+.\scripts\build_all.ps1
+Всё: два zip и два RPM.
+
+.EXAMPLE
+.\scripts\build_all.ps1 -Core nuitka
+То же с ядром Nuitka.
+
+.EXAMPLE
+.\scripts\build_all.ps1 -Only windows
+Только Windows.
+
+.EXAMPLE
+.\scripts\build_all.ps1 -Only portable,mos13
+Переносная копия Windows и пакет МОС 13.
+
+.EXAMPLE
+.\scripts\build_all.ps1 -Check
+Проверить окружение обеих сторон без сборки.
+#>
 [CmdletBinding()]
 param(
-    [switch]$SkipWindows,
-    [switch]$SkipLinux,
-    # Какие пакеты Linux собирать (build_linux.ps1 -Variant).
-    [ValidateSet('all', 'mos12', 'mos13')][string]$Variant = 'all',
-    # Чем собирать ядро: PyInstaller (packaging\dno-core.spec) или Nuitka (packaging\build_core_nuitka.py).
+    [ValidateSet('windows', 'installed', 'portable', 'linux', 'mos12', 'mos13')][string[]]$Only = @(),
     [ValidateSet('pyinstaller', 'nuitka')][string]$Core = 'pyinstaller',
-    # Ядро Windows папкой, а не одним файлом (build_win.ps1 -CoreOnedir, только PyInstaller).
+    [switch]$Check,
     [switch]$CoreOnedir,
-    # Не запускать собранное ядро (packaging\smoke_core.py).
     [switch]$SkipSmoke
 )
 
 $ErrorActionPreference = 'Stop'
-if ($SkipWindows -and $SkipLinux) { throw 'Нечего собирать: заданы -SkipWindows и -SkipLinux' }
-if ($CoreOnedir -and $Core -ne 'pyinstaller') { throw '-CoreOnedir есть только у ядра PyInstaller' }
+. (Join-Path $PSScriptRoot 'build_common.ps1')
+
+# Части сборки -> варианты build_win.ps1 и build_linux.ps1 (all, один или ничего).
+function Get-Variant([string[]]$parts, [string]$group, [string]$first, [string]$second) {
+    if (-not $Only) { return 'all' }
+    $wantFirst = ($Only -contains $group) -or ($Only -contains $first)
+    $wantSecond = ($Only -contains $group) -or ($Only -contains $second)
+    if ($wantFirst -and $wantSecond) { return 'all' }
+    if ($wantFirst) { return $first }
+    if ($wantSecond) { return $second }
+    ''
+}
 
 function Invoke-Script([string]$name, [hashtable]$arguments) {
-    Write-Host "=== $name"
     $global:LASTEXITCODE = 0
     & (Join-Path $PSScriptRoot $name) @arguments
-    if (-not $?) { throw "$name завершился с ошибкой" }
     if ($LASTEXITCODE -ne 0) { throw "$name завершился с кодом $LASTEXITCODE" }
 }
 
-$timer = [Diagnostics.Stopwatch]::StartNew()
-if (-not $SkipWindows) {
-    Invoke-Script 'build_win.ps1' @{ Zip = $true; Core = $Core; CoreOnedir = [bool]$CoreOnedir; SkipSmoke = [bool]$SkipSmoke }
+Invoke-DnoMain 'build_all' {
+    if ($CoreOnedir -and $Core -ne 'pyinstaller') { throw '-CoreOnedir есть только у ядра PyInstaller' }
+    $windows = Get-Variant $Only 'windows' 'installed' 'portable'
+    $linux = Get-Variant $Only 'linux' 'mos12' 'mos13'
+    $version = Get-DnoVersion
+    $winArgs = @{ Variant = $windows; Core = $Core; Zip = $true; CoreOnedir = [bool]$CoreOnedir; SkipSmoke = [bool]$SkipSmoke }
+    $linuxArgs = @{ Variant = $linux; Core = $Core; SkipSmoke = [bool]$SkipSmoke }
+
+    Write-Title "Сборка дистрибутива $version, ядро $Core"
+    $names = @{ all = 'обе'; installed = 'обычная'; portable = 'переносная'; mos12 = 'МОС 12'; mos13 = 'МОС 13' }
+    if ($windows) { Write-Note "Windows: $($names[$windows]) (zip)" } else { Write-Note 'Windows: нет' }
+    if ($linux -eq 'all') { Write-Note 'Linux: МОС 12 и МОС 13' } elseif ($linux) { Write-Note "Linux: $($names[$linux])" } else { Write-Note 'Linux: нет' }
+
+    # Сначала проверки обеих сторон, затем сборка.
+    if ($windows) { Invoke-Script 'build_win.ps1' ($winArgs + @{ Check = $true }) }
+    if ($linux) { Invoke-Script 'build_linux.ps1' ($linuxArgs + @{ Check = $true }) }
+    if ($Check) { return }
+
+    if ($windows) { Invoke-Script 'build_win.ps1' $winArgs }
+    if ($linux) { Invoke-Script 'build_linux.ps1' $linuxArgs }
+
+    $files = Get-DnoReleaseFiles $Core $version
+    $wanted = @()
+    if ($windows -in @('all', 'installed')) { $wanted += $files.windows }
+    if ($windows -in @('all', 'portable')) { $wanted += $files.portable }
+    if ($linux -in @('all', 'mos12')) { $wanted += $files.mos12 }
+    if ($linux -in @('all', 'mos13')) { $wanted += $files.mos13 }
+    Write-Artifacts "Файлы выпуска ${version}:" $wanted
+    if ($wanted.Count -eq 4) {
+        $publish = '.\scripts\release.ps1'
+        if ($Core -eq 'nuitka') { $publish += ' -Core nuitka' }
+        Write-Note "Опубликовать: $publish"
+    }
 }
-if (-not $SkipLinux) {
-    Invoke-Script 'build_linux.ps1' @{ Variant = $Variant; Core = $Core; SkipSmoke = [bool]$SkipSmoke }
-}
-Write-Host ('=== Готово за {0:N0} мин' -f $timer.Elapsed.TotalMinutes)

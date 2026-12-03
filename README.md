@@ -113,14 +113,16 @@ py -3.14 -m venv .venv
 .venv\Scripts\python -m pytest          # тесты ядра
 
 # клиент
-.\scripts\build_client.ps1               # настройка, сборка, ctest
+.\scripts\build_client.ps1               # настройка, сборка, ctest (-Test dialogs - часть тестов)
 client\build\dno-tool.exe                # запуск, ядро берётся из .venv
 
 # дистрибутивы
-.\scripts\build_win.ps1 -Zip             # Windows: обычная и переносная сборка
-.\scripts\build_linux.ps1                # RPM для МОС 12 и 13 (WSL-стенд)
-.\scripts\build_all.ps1                  # всё сразу; -Core nuitka - ядро на Nuitka
-.\scripts\release.ps1                    # выпуск собранного на GitHub (сам находит сборку PyInstaller или Nuitka)
+.\scripts\build_all.ps1 -Check           # проверить окружение и показать план, ничего не собирая
+.\scripts\build_all.ps1                  # всё сразу; -Only windows|mos13|... - часть, -Core nuitka - ядро на Nuitka
+.\scripts\build_win.ps1 -Zip             # только Windows: обычная и переносная сборка
+.\scripts\build_linux.ps1                # только RPM для МОС 12 и 13 (WSL-стенд)
+.\scripts\release.ps1 -DryRun            # что будет опубликовано; без -DryRun - выпуск на GitHub с подтверждением
+Get-Help .\scripts\release.ps1 -Detailed  # справка любого скрипта
 ```
 
 Тесты ядра (`tests/`) в репозиторий не входят. Подробности сборки и поставки - [docs/BUILD.md](docs/BUILD.md).

@@ -1,128 +1,255 @@
-﻿# Выпуск на GitHub уже собранного дистрибутива: релиз vX.Y.Z с файлами
-# dno-tool-<версия>-windows.zip, dno-tool-<версия>-windows-portable.zip и dno-tool-<версия>-1.mos12|mos13.x86_64.rpm.
-#   .\scripts\release.ps1                     # найти собранное (PyInstaller или Nuitka) и опубликовать
-#   .\scripts\release.ps1 -DryRun             # только показать, что будет опубликовано
-#   .\scripts\release.ps1 -Core nuitka        # явно выбрать сборку: dist (pyinstaller) или dist\nuitka, dist\rpm-nuitka (nuitka)
-#   .\scripts\release.ps1 -Build -Core nuitka # сначала собрать всё (build_all.ps1), затем опубликовать
-#   .\scripts\release.ps1 -Replace            # заменить уже опубликованный релиз этой версии
-# Какая сборка есть, скрипт определяет сам: полный набор из четырёх файлов текущей версии в dist (PyInstaller)
-# или в dist\nuitka и dist\rpm-nuitka (Nuitka). Если полных наборов два, берётся более свежий.
-# Описание релиза - раздел "## [X.Y.Z]" файла CHANGELOG.md или файл из -NotesFile. Без описания релиз не публикуется.
-# Вход в GitHub: GITHUB_TOKEN_WRITE из файла .env.tokens в корне (в git не входит), иначе вход gh CLI (gh auth login).
-# Обновление программы (core/services/updater.py) ищет именно эти имена файлов.
+﻿<#
+.SYNOPSIS
+Выпуск на GitHub: релиз vX.Y.Z с двумя zip Windows и двумя RPM (МОС 12, МОС 13).
+
+.DESCRIPTION
+Порядок: проверки (описание, git, вход в GitHub, нет ли уже такого релиза) -> сборка (с -Build) ->
+поиск файлов -> сводка -> подтверждение -> публикация. Всё, что может помешать, проверяется до
+долгой сборки.
+
+Файлы: dno-tool-<версия>-windows.zip, -windows-portable.zip, dno-tool-<версия>-1.mos12|mos13.x86_64.rpm
+(их имена ищет обновление программы, core/services/updater.py). Какая сборка есть, скрипт находит сам:
+полный набор текущей версии в dist (PyInstaller) или в dist\nuitka и dist\rpm-nuitka (Nuitka); если полных
+наборов два, берётся более свежий. Сборка старше последнего коммита - предупреждение в сводке.
+
+Описание релиза: файл -NotesFile, раздел "## [X.Y.Z]" файла CHANGELOG.md или build\release-notes-<версия>.md.
+Если описания нет, скрипт пишет туда черновик из коммитов после прошлого тега и останавливается: перепишите
+его, удалите первую строку-комментарий (метку черновика) и запустите скрипт снова.
+Таблица "### Файлы" с именами файлов и строкой установки
+добавляется к описанию сама, если её там нет.
+
+Вход в GitHub: GITHUB_TOKEN_WRITE из файла .env.tokens в корне (в git не входит), иначе вход gh CLI
+(gh auth login). Тег ставится на текущий коммит, он должен быть отправлен на GitHub.
+
+.PARAMETER Build
+Сначала собрать всё (build_all.ps1 с выбранным -Core).
+
+.PARAMETER Core
+Какую сборку публиковать: auto (найти самому), pyinstaller или nuitka. Для -Build обязателен явный выбор.
+
+.PARAMETER DryRun
+Всё проверить и показать сводку, ничего не публикуя (с -Build - только проверить окружение сборки).
+
+.PARAMETER Replace
+Заменить уже опубликованный релиз этой версии.
+
+.PARAMETER Yes
+Не спрашивать подтверждения (обязателен, когда скрипт запущен без консоли).
+
+.PARAMETER NotesFile
+Файл описания релиза (Markdown).
+
+.PARAMETER Repo
+Репозиторий GitHub.
+
+.EXAMPLE
+.\scripts\release.ps1 -DryRun
+Проверить всё и показать, что будет опубликовано.
+
+.EXAMPLE
+.\scripts\release.ps1
+Опубликовать собранное. Первый запуск без описания создаёт черновик build\release-notes-<версия>.md.
+
+.EXAMPLE
+.\scripts\release.ps1 -Build -Core nuitka -NotesFile notes.md
+Собрать всё с ядром Nuitka и опубликовать.
+
+.EXAMPLE
+.\scripts\release.ps1 -Replace -Yes -NotesFile notes.md
+Заменить опубликованный релиз без вопросов.
+#>
 [CmdletBinding()]
 param(
     [switch]$Build,
+    [ValidateSet('auto', 'pyinstaller', 'nuitka')][string]$Core = 'auto',
     [switch]$DryRun,
     [switch]$Replace,
+    [switch]$Yes,
     [string]$NotesFile = '',
-    [ValidateSet('auto', 'pyinstaller', 'nuitka')][string]$Core = 'auto',
     [string]$Repo = 'xp9k/dno-tool-next'
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'build_common.ps1')
+$root = $DnoRoot
 Set-Location $root
 
-$init = Get-Content (Join-Path $root 'protocol\__init__.py') -Encoding UTF8 |
-    Select-String -Pattern '^__version__\s*=\s*"([^"]+)"' | Select-Object -First 1
-if (-not $init) { throw 'Не найдена __version__ в protocol\__init__.py' }
-$version = $init.Matches[0].Groups[1].Value
-$tag = "v$version"
-Write-Host "=== Релиз $tag ($Repo)" -ForegroundColor Cyan
-
-if ($Build) {
-    if ($Core -eq 'auto') { throw 'Для -Build укажите -Core pyinstaller или -Core nuitka' }
-    & (Join-Path $PSScriptRoot 'build_all.ps1') -Core $Core
-    if (-not $?) { throw 'Сборка завершилась с ошибкой' }
+# Вывод git и gh без исключений: код возврата проверяет вызывающий.
+function Invoke-Quiet([scriptblock]$action) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $action 2>$null } finally { $ErrorActionPreference = $previous }
 }
 
-# Набор файлов сборки: все четыре обязательны, иначе какая-то система осталась бы без обновления.
-function Get-Assets([string]$kind) {
-    $zipDir = if ($kind -eq 'nuitka') { Join-Path $root 'dist\nuitka' } else { Join-Path $root 'dist' }
-    $rpmDir = if ($kind -eq 'nuitka') { Join-Path $root 'dist\rpm-nuitka' } else { Join-Path $root 'dist\rpm' }
-    $files = @(
-        (Join-Path $zipDir "dno-tool-$version-windows.zip"),
-        (Join-Path $zipDir "dno-tool-$version-windows-portable.zip"),
-        (Join-Path $rpmDir "dno-tool-$version-1.mos12.x86_64.rpm"),
-        (Join-Path $rpmDir "dno-tool-$version-1.mos13.x86_64.rpm")
-    )
-    $missing = @($files | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
-    $newest = $null
-    if (-not $missing) { $newest = ($files | ForEach-Object { (Get-Item -LiteralPath $_).LastWriteTime } | Measure-Object -Maximum).Maximum }
-    [pscustomobject]@{ Kind = $kind; Files = $files; Missing = $missing; Newest = $newest }
-}
-
-$candidates = if ($Core -eq 'auto') { @('pyinstaller', 'nuitka') } else { @($Core) }
-$sets = @($candidates | ForEach-Object { Get-Assets $_ })
-$complete = @($sets | Where-Object { -not $_.Missing } | Sort-Object Newest -Descending)
-if (-not $complete) {
-    $report = ($sets | ForEach-Object { "$($_.Kind): нет" + [Environment]::NewLine + (($_.Missing | ForEach-Object { "  $_" }) -join [Environment]::NewLine) }) -join [Environment]::NewLine
-    throw ("Нет полного набора файлов версии $($version):" + [Environment]::NewLine + $report + [Environment]::NewLine + 'Соберите: .\scripts\build_all.ps1 [-Core nuitka]')
-}
-$chosen = $complete[0]
-if ($complete.Count -gt 1) {
-    Write-Host ("Собраны обе сборки, выбрана более свежая: {0} ({1:g}); другую можно выбрать через -Core" -f $chosen.Kind, $chosen.Newest) -ForegroundColor Yellow
-}
-$assets = $chosen.Files
-Write-Host ("Сборка: {0}, собрана {1:g}" -f $chosen.Kind, $chosen.Newest)
-foreach ($asset in $assets) { Write-Host ('  {0} ({1:N1} МБ)' -f (Split-Path $asset -Leaf), ((Get-Item $asset).Length / 1MB)) }
-
-# Описание релиза.
-$notes = ''
-if ($NotesFile) {
-    if (-not (Test-Path -LiteralPath $NotesFile -PathType Leaf)) { throw "Нет файла описания: $NotesFile" }
-    $notes = (Get-Content -LiteralPath $NotesFile -Encoding UTF8 -Raw).Trim()
-} elseif (Test-Path 'CHANGELOG.md') {
-    $lines = @(); $inside = $false
-    foreach ($line in Get-Content 'CHANGELOG.md' -Encoding UTF8) {
-        if ($line.StartsWith("## [$version]")) { $inside = $true; continue }
-        if ($inside -and $line.StartsWith('## [')) { break }
-        if ($inside) { $lines += $line }
+# Описание: -NotesFile, раздел CHANGELOG.md или черновик build\release-notes-<версия>.md.
+# Черновик готов, когда из него убрана первая строка-комментарий (DraftMarker).
+$DraftMarker = '<!-- Черновик описания'
+function Read-Notes([string]$version) {
+    $draftPath = Join-Path $root "build\release-notes-$version.md"
+    if ($NotesFile) {
+        if (-not (Test-Path -LiteralPath $NotesFile -PathType Leaf)) { throw "Нет файла описания: $NotesFile" }
+        $path = (Resolve-Path -LiteralPath $NotesFile).Path
+        $text = (Get-Content -LiteralPath $path -Encoding UTF8 -Raw).Trim()
+        return [pscustomobject]@{ Text = $text; Source = $path.Replace($root + '\', ''); Path = $path; Draft = $text.Contains($DraftMarker) }
     }
-    $notes = ($lines -join [Environment]::NewLine).Trim()
-}
-if (-not $notes) { throw "Нет описания релиза: добавьте раздел '## [$version]' в CHANGELOG.md или укажите -NotesFile" }
-Write-Host ('Описание: {0} строк' -f @($notes -split "\r?\n").Count)
-
-# Релиз ставит тег на текущий коммит: он должен быть уже отправлен на GitHub.
-$commit = (& git rev-parse HEAD).Trim()
-$pushed = @(& git branch -r --contains $commit 2>$null | Where-Object { $_ -match 'origin/' })
-if (-not $pushed) { throw "Коммит $commit не отправлен на GitHub: сначала git push" }
-if (& git status --porcelain --untracked-files=no) { Write-Host 'Внимание: в рабочем каталоге есть незакоммиченные изменения' -ForegroundColor Yellow }
-Write-Host "Коммит тега: $commit"
-
-if ($DryRun) { Write-Host 'DryRun: релиз не публикуется'; return }
-
-if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'Не найден gh CLI: https://cli.github.com/' }
-$tokens = Join-Path $root '.env.tokens'
-if (Test-Path $tokens) {
-    $token = Get-Content $tokens | ForEach-Object { if ($_ -match '^GITHUB_TOKEN_WRITE=(.+)$') { $Matches[1] } } | Select-Object -First 1
-    if ($token) { $env:GH_TOKEN = $token }
-}
-if (-not $env:GH_TOKEN) {
-    $ErrorActionPreference = 'Continue'
-    & gh auth status *> $null
-    $ErrorActionPreference = 'Stop'
-    if ($LASTEXITCODE -ne 0) { throw 'Нет входа в GitHub: выполните gh auth login или добавьте GITHUB_TOKEN_WRITE в .env.tokens' }
+    $changelog = Join-Path $root 'CHANGELOG.md'
+    if (Test-Path $changelog) {
+        $lines = @(); $inside = $false
+        foreach ($line in Get-Content $changelog -Encoding UTF8) {
+            if ($line.StartsWith("## [$version]")) { $inside = $true; continue }
+            if ($inside -and $line.StartsWith('## [')) { break }
+            if ($inside) { $lines += $line }
+        }
+        $text = ($lines -join "`n").Trim()
+        if ($text) { return [pscustomobject]@{ Text = $text; Source = "CHANGELOG.md, раздел [$version]"; Path = $changelog; Draft = $false } }
+    }
+    if (Test-Path -LiteralPath $draftPath) {
+        $text = (Get-Content -LiteralPath $draftPath -Encoding UTF8 -Raw).Trim()
+        return [pscustomobject]@{ Text = $text; Source = $draftPath.Replace($root + '\', ''); Path = $draftPath; Draft = $text.Contains($DraftMarker) }
+    }
+    $null
 }
 
-$notesPath = Join-Path ([IO.Path]::GetTempPath()) "dno-tool-release-notes-$version.md"
-[IO.File]::WriteAllText($notesPath, $notes + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
-try {
-    $ErrorActionPreference = 'Continue'
-    & gh release view $tag --repo $Repo *> $null
-    $exists = ($LASTEXITCODE -eq 0)
-    $ErrorActionPreference = 'Stop'
+# Черновик описания: заголовки коммитов после прошлого тега, кроме коммитов смены версии.
+function Write-NotesDraft([string]$version, [string]$tag) {
+    $previousTag = (Invoke-Quiet { git describe --tags --abbrev=0 --exclude $tag HEAD }) | Select-Object -First 1
+    $range = if ($previousTag) { "$previousTag..HEAD" } else { 'HEAD' }
+    $subjects = @(Invoke-Quiet { git log --no-merges --format=%s $range } | Where-Object { $_ -and $_ -notmatch '^Версия \d' })
+    $since = if ($previousTag) { " после $previousTag" } else { '' }
+    $body = @("$DraftMarker $tag из коммитов$since. Перепишите для пользователей, разделите на Новое и Исправления, затем удалите эту строку. -->",
+              '', '### Новое', '') + @($subjects | ForEach-Object { "- $_" }) + @('', '### Исправления', '')
+    $path = Join-Path $root "build\release-notes-$version.md"
+    New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+    [IO.File]::WriteAllText($path, ($body -join "`r`n") + "`r`n", $DnoUtf8)
+    $path
+}
+
+# Таблица файлов и строка установки в конце описания.
+function Add-FilesTable([string]$notes, [System.Collections.Specialized.OrderedDictionary]$files) {
+    if ($notes -match '(?m)^###\s+Файлы') { return $notes }
+    $labels = [ordered]@{ windows = 'Windows 10/11 x64'; portable = 'Windows, переносная'; mos12 = 'МОС 12'; mos13 = 'МОС 13' }
+    $rows = @('### Файлы', '', '| Система | Файл |', '|---|---|')
+    foreach ($key in $labels.Keys) { $rows += '| {0} | `{1}` |' -f $labels[$key], (Split-Path $files[$key] -Leaf) }
+    $rows += ''
+    $rows += 'Windows: распаковать и запустить `dno-tool.exe` (или обновить из «О программе»). МОС: `sudo dnf install ./<файл>.rpm`.'
+    $notes + "`n`n" + ($rows -join "`n")
+}
+
+Invoke-DnoMain 'release' {
+    $version = Get-DnoVersion
+    $tag = "v$version"
+    if ($Build -and $Core -eq 'auto') { throw 'Для -Build укажите, чем собирать ядро: -Core pyinstaller или -Core nuitka' }
+    Write-Title "Выпуск $tag ($Repo)"
+
+    # 1. Всё, что не требует сборки.
+    $notes = Read-Notes $version
+    $created = $false
+    if (-not $notes) {
+        Write-NotesDraft $version $tag | Out-Null
+        $notes = Read-Notes $version
+        $created = $true
+    }
+    $commit = (Invoke-Quiet { git rev-parse HEAD }).Trim()
+    $subject = (Invoke-Quiet { git log -1 --format=%s }).Trim()
+    $pushed = @(Invoke-Quiet { git branch -r --contains $commit } | Where-Object { $_ -match 'origin/' }).Count -gt 0
+    $dirty = [bool](Invoke-Quiet { git status --porcelain --untracked-files=no })
+    $gh = [bool](Get-Command gh -ErrorAction SilentlyContinue)
+    $tokens = Join-Path $root '.env.tokens'
+    if (Test-Path $tokens) {
+        $token = Get-Content $tokens | ForEach-Object { if ($_ -match '^GITHUB_TOKEN_WRITE=(.+)$') { $Matches[1] } } | Select-Object -First 1
+        if ($token) { $env:GH_TOKEN = $token }
+    }
+    $signedIn = $gh -and (Test-Command { gh auth status })
+    $exists = $signedIn -and (Test-Command { gh release view $tag --repo $Repo })
+
+    Assert-Checks 'выпуск' {
+        if ($created) {
+            New-Check 'Описание релиза' $false "Создан черновик из коммитов: $($notes.Source). Перепишите его, удалите первую строку-комментарий и запустите скрипт снова"
+        } elseif ($notes.Draft) {
+            New-Check "Описание: $($notes.Source)" $false 'Это ещё черновик: когда описание готово, удалите его первую строку-комментарий'
+        } elseif (-not $notes.Text) {
+            New-Check "Описание: $($notes.Source)" $false 'Файл пустой'
+        } else {
+            New-Check "Описание: $($notes.Source)" $true
+        }
+        New-Check "Коммит $($commit.Substring(0, 7)) отправлен на GitHub" $pushed 'git push (если он уже отправлен с другой машины - git fetch)'
+        if ($dirty) { New-Check 'Незакоммиченные изменения' $false 'Сборка Linux берёт и незакоммиченные файлы, а тег ставится на коммит: лучше закоммитить' -Warning }
+        New-Check 'gh CLI' $gh 'Установите https://cli.github.com/'
+        if ($gh) { New-Check 'Вход в GitHub' $signedIn 'gh auth login или GITHUB_TOKEN_WRITE=... в файле .env.tokens' }
+        if ($exists -and $Replace) {
+            New-Check "Релиз $tag уже опубликован: будет заменён (-Replace)" $false -Warning
+        } elseif ($signedIn) {
+            New-Check "Релиз $tag ещё не опубликован" (-not $exists) 'Поднимите версию в protocol\__init__.py или замените релиз: -Replace'
+        }
+    }
+
+    # 2. Сборка.
+    if ($Build) {
+        $buildArgs = @{ Core = $Core }
+        if ($DryRun) { $buildArgs.Check = $true }
+        & (Join-Path $PSScriptRoot 'build_all.ps1') @buildArgs
+        if ($DryRun) { Write-Done 'DryRun: сборка не запускалась, окружение готово'; return }
+    }
+
+    # 3. Файлы: все четыре обязательны, иначе какая-то система осталась бы без обновления.
+    $candidates = if ($Core -eq 'auto') { @('pyinstaller', 'nuitka') } else { @($Core) }
+    $sets = @($candidates | ForEach-Object {
+        $files = Get-DnoReleaseFiles $_ $version
+        $missing = @($files.Values | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+        $times = @($files.Values | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { (Get-Item -LiteralPath $_).LastWriteTime })
+        [pscustomobject]@{
+            Kind = $_; Files = $files; Missing = $missing
+            Newest = ($times | Measure-Object -Maximum).Maximum; Oldest = ($times | Measure-Object -Minimum).Minimum
+        }
+    })
+    $complete = @($sets | Where-Object { -not $_.Missing } | Sort-Object Newest -Descending)
+    if (-not $complete) {
+        foreach ($set in $sets) {
+            Write-Host "Сборка $($set.Kind), нет файлов:" -ForegroundColor Red
+            $set.Missing | ForEach-Object { Write-Host "  $($_.Replace($root + '\', ''))" }
+        }
+        $hint = '.\scripts\build_all.ps1'
+        if ($Core -eq 'nuitka') { $hint += ' -Core nuitka' }
+        throw "Нет полного набора файлов версии $version. Соберите: $hint (или добавьте -Build -Core ...)"
+    }
+    $chosen = $complete[0]
+    if ($complete.Count -gt 1) { Write-Warn "собраны обе сборки, выбрана более свежая: $($chosen.Kind); другую можно выбрать через -Core" }
+    $commitTime = [DateTimeOffset]::FromUnixTimeSeconds([long](Invoke-Quiet { git log -1 --format=%ct })).LocalDateTime
+
+    # 4. Сводка и подтверждение.
+    $text = Add-FilesTable $notes.Text $chosen.Files
+    $notesPath = Join-Path $root "build\release-notes-$version-final.md"
+    New-Item -ItemType Directory -Force (Split-Path $notesPath) | Out-Null
+    [IO.File]::WriteAllText($notesPath, $text + "`n", $DnoUtf8)
+
+    Write-Title 'Сводка'
+    Write-Host "  Релиз:     $tag в $Repo$(if ($exists) { ' (заменит опубликованный)' })"
+    Write-Host "  Коммит:    $($commit.Substring(0, 7)) $subject"
+    Write-Host ('  Сборка:    {0}, собрана {1:g}' -f $chosen.Kind, $chosen.Newest)
+    Write-Host "  Описание:  $($notesPath.Replace($root + '\', ''))"
+    Write-Artifacts 'Файлы:' @($chosen.Files.Values)
+    if ($chosen.Oldest -lt $commitTime) {
+        Write-Warn ('часть файлов собрана {0:g}, раньше последнего коммита ({1:g}): в них может не быть последних правок' -f $chosen.Oldest, $commitTime)
+    }
+    Write-Host ''
+    Write-Host 'Описание (начало):' -ForegroundColor Green
+    $preview = @($text -split "\r?\n")
+    $preview | Select-Object -First 12 | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
+    if ($preview.Count -gt 12) { Write-Host "  ... ещё $($preview.Count - 12) строк" -ForegroundColor DarkGray }
+    Write-Host ''
+
+    if ($DryRun) { Write-Done 'DryRun: релиз не публикуется'; return }
+    $question = if ($exists) { "Удалить опубликованный $tag и опубликовать заново?" } else { "Опубликовать $tag?" }
+    if (-not (Confirm-Step $question ([bool]$Yes))) { Write-Warn 'отменено, ничего не опубликовано'; return }
+
+    # 5. Публикация.
     if ($exists) {
-        if (-not $Replace) { throw "Релиз $tag уже есть на GitHub: для замены добавьте -Replace" }
-        Write-Host "Удаление прежнего релиза $tag"
-        & gh release delete $tag --repo $Repo --yes --cleanup-tag
-        if ($LASTEXITCODE -ne 0) { throw "Не удалось удалить релиз $tag" }
+        Invoke-Step "Удаление прежнего релиза $tag" { gh release delete $tag --repo $Repo --yes --cleanup-tag }
     }
-    & gh release create $tag --repo $Repo --target $commit --title $tag --notes-file $notesPath --latest @assets
-    if ($LASTEXITCODE -ne 0) { throw "Не удалось создать релиз $tag" }
-} finally {
-    Remove-Item -LiteralPath $notesPath -ErrorAction SilentlyContinue
+    $assets = @($chosen.Files.Values)
+    Invoke-Step "Публикация $tag ($($chosen.Kind))" {
+        gh release create $tag --repo $Repo --target $commit --title $tag --notes-file $notesPath --latest @assets
+    }
+    $url = (Invoke-Quiet { gh release view $tag --repo $Repo --json url -q .url }) | Select-Object -First 1
+    Write-Done "Релиз $tag опубликован: $url"
 }
-Write-Host "=== Релиз $tag опубликован ($($chosen.Kind))" -ForegroundColor Green
