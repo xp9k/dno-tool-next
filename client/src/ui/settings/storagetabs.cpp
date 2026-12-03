@@ -70,7 +70,7 @@ bool askExportPassword(QWidget *parent, QString *password)
     second->setEchoMode(QLineEdit::Password);
     form->addRow(QStringLiteral("Пароль экспорта:"), first);
     form->addRow(QStringLiteral("Повтор:"), second);
-    auto *hint = note(QStringLiteral("Пароли в архиве шифруются этим паролем: без него их не прочитать."));
+    auto *hint = note(QStringLiteral("Этим паролем шифруются только пароли и закрытые ключи. Сам архив - обычный zip: хосты с адресами, логины, задачи и настройки в нём открыты любому архиватору. Храните файл как секретный."));
     auto *error = new QLabel;
     error->setStyleSheet(QStringLiteral("color: #d9534f;"));
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
