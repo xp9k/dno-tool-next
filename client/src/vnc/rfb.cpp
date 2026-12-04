@@ -923,7 +923,8 @@ RfbHandshake::Result RfbHandshake::feed(const QByteArray &data)
             const quint32 nameSize = getU32(m_buffer.constData() + 20);
             if (nameSize > quint32(MaxTextBytes))
                 return fail(QStringLiteral("Сервер VNC прислал слишком длинное имя"));
-            take(24, &chunk);
+            if (!take(24, &chunk))
+                return Result::NeedMore;
             m_init.width = getU16(chunk.constData());
             m_init.height = getU16(chunk.constData() + 2);
             m_pending = int(nameSize);
