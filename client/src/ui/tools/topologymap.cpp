@@ -15,12 +15,14 @@
 #include <QHostAddress>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMap>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSet>
 #include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
@@ -317,11 +319,9 @@ void TopologyMapDialog::buildUi()
     form->addRow(m_exactRoutes);
     m_mergeUnknown = new QCheckBox(QStringLiteral("Объединить неизвестные"));
     m_mergeUnknown->setToolTip(QStringLiteral(
-        "Визуально совместить молчащие хопы в одной точке. Измерения, узлы и связи маршрутов остаются независимыми."));
-    connect(m_mergeUnknown, &QCheckBox::toggled, this, [this] {
-        persistSettings();
-        rebuildUnknownNodes();
-    });
+        "Показать одним узлом молчащие хопы на одном месте пути: после одного и того же ответившего узла "
+        "и с тем же номером хопа. Измерения, узлы и связи маршрутов остаются независимыми."));
+    connect(m_mergeUnknown, &QCheckBox::toggled, this, &TopologyMapDialog::layoutOptionChanged);
     form->addRow(m_mergeUnknown);
     m_layoutCombo = new QComboBox;
     m_layoutCombo->addItem(QStringLiteral("Круги"), QStringLiteral("circles"));
@@ -341,10 +341,14 @@ void TopologyMapDialog::buildUi()
     });
     form->addRow(QStringLiteral("Линии:"), narrow(m_edgeStyleCombo));
     m_nodeStyleCombo = new QComboBox;
-    m_nodeStyleCombo->addItem(QStringLiteral("Схема"), QStringLiteral("scheme"));
+    m_nodeStyleCombo->addItem(QStringLiteral("Карточки"), QStringLiteral("scheme"));
     m_nodeStyleCombo->addItem(QStringLiteral("Иконки"), QStringLiteral("icons"));
+    m_nodeStyleCombo->addItem(QStringLiteral("Неон"), QStringLiteral("neon"));
+    m_nodeStyleCombo->addItem(QStringLiteral("Плоская схема"), QStringLiteral("flat"));
     m_nodeStyleCombo->setToolTip(QStringLiteral(
-        "Отображение узлов: Схема - цветные прямоугольники, Иконки - иконка сверху, подпись снизу, без прямоугольника."));
+        "Вид карты. Карточки - карточки со значком типа, прямые линии. Иконки - крупный значок с подписью снизу, "
+        "плавные линии. Неон - светящиеся капсулы, линии цветами узлов. Плоская схема - плоские блоки, "
+        "прямоугольные соединители."));
     connect(m_nodeStyleCombo, &QComboBox::currentIndexChanged, this, [this] {
         persistSettings();
         m_view->networkScene()->setNodeStyle(nodeStyle());
@@ -428,37 +432,38 @@ void TopologyMapDialog::buildUi()
     buttonsGrid->addWidget(m_resetButton, 0, 1);
     buttonsGrid->addWidget(m_clearButton, 1, 0);
     toolsLayout->addLayout(buttonsGrid);
-    // Легенда: в режиме «Иконки» вместо цветных точек - иконки типов узлов.
-    auto *legendLayout = new QVBoxLayout;
-    legendLayout->setContentsMargins(0, 0, 0, 0);
-    legendLayout->setSpacing(0);
-    for (const auto &[key, text] : QList<QPair<QString, QString>>{{QStringLiteral("topo_network"), QStringLiteral("Сеть")},
-                                                                  {QStringLiteral("topo_router"), QStringLiteral("Маршрутизатор")},
-                                                                  {QStringLiteral("topo_host"), QStringLiteral("Хост")},
-                                                                  {QStringLiteral("topo_local"), QStringLiteral("Этот компьютер")},
-                                                                  {QStringLiteral("topo_unknown"), QStringLiteral("Без ответа")}}) {
-        auto *row = new QHBoxLayout;
-        row->setContentsMargins(0, 0, 0, 0);
-        row->setSpacing(6);
-        auto *entry = new QLabel;
-        entry->setFixedWidth(16);
-        entry->setAlignment(Qt::AlignCenter);
-        entry->setToolTip(QStringLiteral("Цвета типов узлов на графе."));
-        entry->setProperty("dnoIconKey", key);
-        row->addWidget(entry, 0, Qt::AlignVCenter);
+    // Легенда: значки типов узлов и образцы линий связей в текущем стиле отображения.
+    auto *legendBox = new QGroupBox(QStringLiteral("Обозначения"));
+    auto *legendGrid = new QGridLayout(legendBox);
+    legendGrid->setHorizontalSpacing(8);
+    legendGrid->setVerticalSpacing(4);
+    int legendRow = 0;
+    auto addLegendRow = [&](const char *property, const QString &value, const QString &text, const QString &tip) {
+        auto *sample = new QLabel;
+        sample->setFixedSize(32, 20);
+        sample->setAlignment(Qt::AlignCenter);
+        sample->setProperty(property, value);
+        sample->setToolTip(tip);
         auto *label = new QLabel(text);
-        label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-        row->addWidget(label, 1);
-        legendLayout->addLayout(row);
-        m_legendLabels.append(entry);
-    }
+        label->setToolTip(tip);
+        legendGrid->addWidget(sample, legendRow, 0);
+        legendGrid->addWidget(label, legendRow, 1);
+        ++legendRow;
+        m_legendLabels.append(sample);
+    };
+    const QString nodeTip = QStringLiteral("Типы узлов на графе.");
+    addLegendRow("dnoTopologyNode", QStringLiteral("network"), QStringLiteral("Сеть"), nodeTip);
+    addLegendRow("dnoTopologyNode", QStringLiteral("router"), QStringLiteral("Маршрутизатор"), nodeTip);
+    addLegendRow("dnoTopologyNode", QStringLiteral("host"), QStringLiteral("Хост"), nodeTip);
+    addLegendRow("dnoTopologyNode", QStringLiteral("local"), QStringLiteral("Этот компьютер"), nodeTip);
+    addLegendRow("dnoTopologyNode", QStringLiteral("unknown"), QStringLiteral("Без ответа"), nodeTip);
+    const QString edgeTip = QStringLiteral("Виды связей на графе.");
+    addLegendRow("dnoTopologyEdge", QStringLiteral("observed"), QStringLiteral("Наблюдаемый переход"), edgeTip);
+    addLegendRow("dnoTopologyEdge", QStringLiteral("unknown"), QStringLiteral("Неизвестный участок"), edgeTip);
+    addLegendRow("dnoTopologyEdge", QStringLiteral("hypothesis"), QStringLiteral("Гипотеза"), edgeTip);
+    addLegendRow("dnoTopologyEdge", QStringLiteral("group"), QStringLiteral("Принадлежность CIDR"), edgeTip);
+    legendGrid->setColumnStretch(1, 1);
     updateLegend();
-    auto *edgeLegend = new QLabel(QStringLiteral("Сплошная - наблюдаемый переход\nШтрихи - неизвестный участок\n"
-                                                 "Штрих-точки - гипотеза\nТочки - принадлежность CIDR"));
-    edgeLegend->setWordWrap(true);
-    legendLayout->addWidget(edgeLegend);
-    auto *legendBox = new QWidget;
-    legendBox->setLayout(legendLayout);
     toolsLayout->addStretch(1);
     toolsLayout->addWidget(legendBox);
 
@@ -636,29 +641,19 @@ void TopologyMapDialog::sendPersist(const QJsonObject &body)
 
 QString TopologyMapDialog::nodeStyle() const
 {
-    return m_nodeStyleCombo->currentData().toString().isEmpty() ? QStringLiteral("scheme")
-                                                                : m_nodeStyleCombo->currentData().toString();
+    return topologyNodeStyle(m_nodeStyleCombo->currentData().toString());
 }
 
 void TopologyMapDialog::updateLegend()
 {
-    static const QHash<QString, QString> colors = {
-        {QStringLiteral("topo_network"), QStringLiteral("#4f9cff")}, {QStringLiteral("topo_router"), QStringLiteral("#ffb74d")},
-        {QStringLiteral("topo_host"), QStringLiteral("#55d98b")},    {QStringLiteral("topo_local"), QStringLiteral("#b388ff")},
-        {QStringLiteral("topo_unknown"), QStringLiteral("#8a93a3")},
-    };
-    const bool iconsMode = nodeStyle() == QLatin1String("icons");
+    // Значки типов одинаковы во всех стилях, образцы связей - в текущем стиле.
+    const qreal dpr = devicePixelRatioF();
     for (QLabel *label : std::as_const(m_legendLabels)) {
-        const QString key = label->property("dnoIconKey").toString();
-        label->clear();
-        if (iconsMode) {
-            const QPixmap pixmap = icons::icon(key).pixmap(16, 16);
-            if (!pixmap.isNull()) {
-                label->setPixmap(pixmap);
-                continue;
-            }
-        }
-        label->setText(QStringLiteral("<font color=\"%1\">●</font>").arg(colors.value(key)));
+        const QString type = label->property("dnoTopologyNode").toString();
+        if (!type.isEmpty())
+            label->setPixmap(topologyBadge(type, 20, dpr));
+        else
+            label->setPixmap(topologyEdgeSample(label->property("dnoTopologyEdge").toString(), nodeStyle(), QSize(32, 12), dpr));
     }
 }
 
@@ -709,7 +704,13 @@ TopologyMapDialog::Presentation TopologyMapDialog::devicePresentation(const QStr
         name = QStringLiteral("Этот компьютер");
         key = QStringLiteral("topo_local");
     } else {
-        const bool known = dev.value(QStringLiteral("known")).toBool();
+        // Транзитный адрес трассы - маршрутизатор, даже если признаки дают лишь
+        // обобщённый тип («Сетевое устройство», «Компьютер (Linux)» по TTL).
+        static const QSet<QString> genericTypes = {
+            QStringLiteral("Сетевое устройство"), QStringLiteral("Веб-устройство"), QStringLiteral("Компьютер"),
+            QStringLiteral("Компьютер (Linux)"), QStringLiteral("Компьютер (Windows)")};
+        const bool known = dev.value(QStringLiteral("known")).toBool()
+                           && !(role == QLatin1String("router") && genericTypes.contains(type));
         const QString fallback = role == QLatin1String("router") ? QStringLiteral("Маршрутизатор") : QStringLiteral("Хост");
         name = !hostname.isEmpty() ? hostname : known ? type : fallback;
         key = known ? dev.value(QStringLiteral("icon")).toString() : QString();
@@ -776,24 +777,60 @@ QStringList TopologyMapDialog::chainIds(const QString &destination, const QJsonA
 
 void TopologyMapDialog::rebuildUnknownNodes()
 {
-    // Визуальная группировка: маршруты, id и связи остаются прежними.
+    // Визуальная группировка: маршруты, id и связи остаются прежними. В группе виден
+    // первый узел, остальные скрыты на его месте (связи сходятся в нём).
     const bool grouped = m_mergeUnknown->isChecked();
-    for (NetworkNode *node : std::as_const(m_view->networkScene()->nodes)) {
-        if (node->nodeType != QLatin1String("unknown"))
-            continue;
-        if (grouped) {
-            if (!node->ungroupedPosition)
-                node->ungroupedPosition = node->pos();
-            node->setPos(-250, -150);
-            node->updateLabel(QStringLiteral("Без ответа (визуальная группа)"));
-        } else {
-            if (node->ungroupedPosition) {
-                node->setPos(*node->ungroupedPosition);
-                node->ungroupedPosition.reset();
+    m_unknownShownAs.clear();
+    const auto groups = unknownGroups();
+    for (const QList<NetworkNode *> &members : groups) {
+        NetworkNode *shown = members.first();
+        shown->setVisible(true);
+        shown->updateLabel(grouped && members.size() > 1 ? QStringLiteral("Без ответа (×%1)").arg(members.size())
+                                                         : QStringLiteral("Без ответа"));
+        for (qsizetype i = 1; i < members.size(); ++i) {
+            NetworkNode *member = members.at(i);
+            member->updateLabel(QStringLiteral("Без ответа"));
+            member->setVisible(!grouped);
+            if (grouped) {
+                member->setPos(shown->pos());
+                m_unknownShownAs.insert(member->nodeId, shown->nodeId);
             }
-            node->updateLabel(QStringLiteral("Без ответа"));
         }
     }
+}
+
+QString TopologyMapDialog::unknownGroupKey(NetworkNode *node) const
+{
+    // Предшественник молчащего хопа - единственный: узел живёт в одном измерении.
+    const NetworkScene *scene = m_view->networkScene();
+    NetworkNode *current = node;
+    QSet<NetworkNode *> seen;
+    while (current && current->nodeType == QLatin1String("unknown") && !seen.contains(current)) {
+        seen.insert(current);
+        NetworkNode *previous = nullptr;
+        for (NetworkEdge *edge : scene->incident.value(current->nodeId)) {
+            if (edge->target == current && edge->kind != QLatin1String("group")) {
+                previous = edge->source;
+                break;
+            }
+        }
+        current = previous;
+    }
+    return (current ? current->nodeId : QString()) + QLatin1Char('|') + node->nodeId.section(QLatin1Char(':'), -1);
+}
+
+QHash<QString, QList<NetworkNode *>> TopologyMapDialog::unknownGroups() const
+{
+    QList<NetworkNode *> unknown;
+    for (NetworkNode *node : std::as_const(m_view->networkScene()->nodes)) {
+        if (node->nodeType == QLatin1String("unknown"))
+            unknown.append(node);
+    }
+    std::sort(unknown.begin(), unknown.end(), [](NetworkNode *a, NetworkNode *b) { return a->creationIndex < b->creationIndex; });
+    QHash<QString, QList<NetworkNode *>> groups;
+    for (NetworkNode *node : std::as_const(unknown))
+        groups[unknownGroupKey(node)].append(node);
+    return groups;
 }
 
 // --- Скан ----------------------------------------------------------------------------------
@@ -1204,20 +1241,31 @@ void TopologyMapDialog::onRouteFound(const QString &network, const QString &repr
                                                     {QStringLiteral("hops"), hops},
                                                     {QStringLiteral("src"), source},
                                                     {QStringLiteral("result"), route}});
-        if (chain.isEmpty())
+        // Сеть рядом с этим компьютером: префикса нет, связь - от него к узлу сети.
+        const bool direct = jsonString(route, QStringLiteral("reason")) == QLatin1String("direct");
+        if (chain.isEmpty() && (!direct || source.isEmpty()))
             return;
+        bool needed = false;
         for (auto it = m_hostNetwork.begin(); it != m_hostNetwork.end(); ++it) {
-            const QString ip = it.key();
-            if (it.value() != network || m_routes.contains(ip))
+            if (it.value() != network || m_routes.contains(it.key()))
                 continue;
-            m_routeSource.insert(ip, source);
-            if (!source.isEmpty())
-                ensureLocal(source);
-            QStringList full = source.isEmpty() ? QStringList() : QStringList{source};
-            full << chain << ip;
-            for (int i = 0; i + 1 < full.size(); ++i)
-                scene->addEdge(full.at(i), full.at(i + 1), QStringLiteral("hypothesis"),
-                               QStringLiteral("hypothesis:%1:%2").arg(network, ip));
+            m_routeSource.insert(it.key(), source);
+            needed = true;
+        }
+        if (!needed)
+            return;
+        if (!source.isEmpty())
+            ensureLocal(source);
+        // Общий префикс ведёт к узлу сети, а не к каждому хосту: за последним
+        // ответившим хопом могут быть молчащие, соседями ему хосты не являются.
+        // Участок, уже наблюдавшийся в трассе, второй линией не дублируется.
+        QStringList full = source.isEmpty() ? QStringList() : QStringList{source};
+        full << chain;
+        if (scene->nodes.contains(network))
+            full << network;
+        for (int i = 0; i + 1 < full.size(); ++i) {
+            if (!scene->edge(full.at(i), full.at(i + 1), QStringLiteral("observed")))
+                scene->addEdge(full.at(i), full.at(i + 1), QStringLiteral("hypothesis"), owner + QStringLiteral(":prefix"));
         }
     } else {
         applyPersonalRoute(representative, route, network);
@@ -1450,6 +1498,13 @@ void TopologyMapDialog::layoutGraph()
     auto byZ = [](NetworkNode *a, NetworkNode *b) { return a->creationIndex < b->creationIndex; };
     std::sort(networks.begin(), networks.end(), byZ);
     std::sort(routers.begin(), routers.end(), byZ);
+    if (m_mergeUnknown->isChecked()) {
+        // Группа молчащих хопов занимает одно место в слое.
+        QSet<NetworkNode *> hidden;
+        for (const QList<NetworkNode *> &members : unknownGroups())
+            hidden.unite(QSet<NetworkNode *>(members.begin() + 1, members.end()));
+        routers.removeIf([&hidden](NetworkNode *node) { return hidden.contains(node); });
+    }
     std::sort(locals.begin(), locals.end(), byZ);
     std::sort(hosts.begin(), hosts.end(), byZ);
     QList<QPair<QString, QList<NetworkNode *>>> hostsByNetwork;
@@ -1469,7 +1524,7 @@ void TopologyMapDialog::layoutGraph()
     const bool circles = m_layoutCombo->currentData().toString() != QLatin1String("rings");
     const double spread = std::clamp(m_spreadSlider->value(), 40, 150) / 100.0;
     auto circleRadius = [spread, pi](int count) {
-        return count <= 0 ? 0.0 : std::max(160.0, count * 150.0 / (2 * pi)) * spread;
+        return count <= 0 ? 0.0 : std::max(160.0, count * 180.0 / (2 * pi)) * spread;
     };
     auto ringsOuter = [spread](int count) {
         if (count <= 0)
@@ -1477,57 +1532,163 @@ void TopologyMapDialog::layoutGraph()
         const int rings = (count + int(slotAngles.size()) - 1) / int(slotAngles.size());
         return (ringBase + (rings - 1) * ringStep) * spread;
     };
-    double outerMax = 0.0;
+    // Круг - одна окружность на сеть; большая сеть - несколько концентрических: иначе радиус
+    // растёт с числом хостов, и сеть на сотню адресов раздувает всю карту.
+    constexpr int singleCircleMax = 40;
+    auto circleRings = [pi](int count) {
+        QList<int> rings;  // хостов на окружности, изнутри наружу
+        if (count <= singleCircleMax) {
+            if (count > 0)
+                rings << count;
+            return rings;
+        }
+        for (int k = 0, left = count; left > 0; ++k) {
+            const int capacity = std::max(1, int(2 * pi * (400.0 + k * 110.0) / 180.0));
+            rings << std::min(capacity, left);
+            left -= rings.last();
+        }
+        return rings;
+    };
+    auto ringRadius = [&](int count, int ring) {
+        return count <= singleCircleMax ? circleRadius(count) : (400.0 + ring * 110.0) * spread;
+    };
+    auto outerRadius = [&](int count) {
+        if (!circles)
+            return ringsOuter(count);
+        const qsizetype rings = circleRings(count).size();
+        return rings ? ringRadius(count, int(rings) - 1) : 0.0;
+    };
+    auto hostOffset = [&](int i, int count) {
+        double radius;
+        double angle;
+        if (circles) {
+            const QList<int> rings = circleRings(count);
+            int ring = 0;
+            int index = i;
+            while (ring + 1 < rings.size() && index >= rings.at(ring)) {
+                index -= rings.at(ring);
+                ++ring;
+            }
+            radius = ringRadius(count, ring);
+            angle = 2 * pi * (index + (ring % 2) * 0.5) / std::max(1, rings.at(ring));
+        } else {
+            const int ring = i / int(slotAngles.size());
+            const int slot = i % int(slotAngles.size());
+            radius = (ringBase + ring * ringStep) * spread;
+            angle = slotAngles.at(slot) * pi / 180.0;
+        }
+        return QPointF(std::cos(angle) * radius, std::sin(angle) * radius);
+    };
+    // Сети - строками по три, место каждой - по её собственному радиусу.
+    QHash<QString, double> radiusOf;
     for (const auto &entry : std::as_const(hostsByNetwork))
-        outerMax = std::max(outerMax, circles ? circleRadius(int(entry.second.size())) : ringsOuter(int(entry.second.size())));
+        radiusOf.insert(entry.first, outerRadius(int(entry.second.size())));
+    struct NetworkRow {
+        QList<NetworkNode *> nodes;
+        double width = 0;
+        double maxRadius = 0;
+    };
+    QList<NetworkRow> networkRows;
+    for (int i = 0; i < networks.size(); ++i) {
+        if (i % 3 == 0)
+            networkRows.append(NetworkRow());
+        const double radius = std::max(80.0, radiusOf.value(networks.at(i)->nodeId));
+        networkRows.last().nodes.append(networks.at(i));
+        networkRows.last().width += 2 * radius + 210;
+        networkRows.last().maxRadius = std::max(networkRows.last().maxRadius, radius);
+    }
     scene->setEdgeUpdatesSuspended(true);
-    // Этот компьютер - строкой выше сетей, по центру.
-    const double localY = !networks.isEmpty() ? -(outerMax + 140) : -110;
+    // Сверху вниз: этот компьютер, маршрутизаторы и молчащие хопы слоями по числу
+    // переходов от него, затем сети с хостами. Линии трасс идут сверху вниз.
+    constexpr double layerStep = 110.0;
+    constexpr double layerRowStep = 84.0;
+    constexpr double layerColumn = 200.0;
+    constexpr int layerWidth = 6;
+    constexpr double centerX = 0.0;
     for (int i = 0; i < locals.size(); ++i)
-        locals.at(i)->setPos(i * 190 - (locals.size() - 1) * 95, localY);
-    const double cellW = 2 * outerMax + 210;
-    const double cellH = 2 * outerMax + 150;
-    for (int i = 0; i < networks.size(); ++i)
-        networks.at(i)->setPos((i % 3) * cellW, (i / 3) * cellH);
-    const int netRows = std::max(1, int(networks.size() + 2) / 3);
+        locals.at(i)->setPos(centerX + i * 190 - (locals.size() - 1) * 95, 0);
+    // Слой - кратчайшее число переходов по связям трасс (направленным от этого компьютера).
+    QHash<QString, int> depth;
+    QList<NetworkNode *> queue;
+    QSet<NetworkNode *> placed;
+    for (NetworkNode *local : std::as_const(locals)) {
+        depth.insert(local->nodeId, 0);
+        queue.append(local);
+        placed.insert(local);
+    }
+    for (qsizetype head = 0; head < queue.size(); ++head) {
+        NetworkNode *current = queue.at(head);
+        const int next = depth.value(current->nodeId) + 1;
+        for (NetworkEdge *edge : scene->incident.value(current->nodeId)) {
+            NetworkNode *target = edge->target;
+            if (edge->kind == QLatin1String("group") || edge->source != current || depth.contains(target->nodeId)
+                || (target->nodeType != QLatin1String("router") && target->nodeType != QLatin1String("unknown")))
+                continue;
+            depth.insert(target->nodeId, next);
+            queue.append(target);
+        }
+    }
+    int deepest = 0;
+    for (NetworkNode *router : std::as_const(routers))
+        deepest = std::max(deepest, depth.value(router->nodeId, 0));
+    QMap<int, QList<NetworkNode *>> layers;
+    for (NetworkNode *router : std::as_const(routers))
+        layers[depth.value(router->nodeId, deepest + 1)].append(router);
+    // В слое - по средней позиции предшественников (меньше пересечений), затем по появлению.
+    double layerY = 0;
+    for (auto it = layers.begin(); it != layers.end(); ++it) {
+        QList<NetworkNode *> &layer = it.value();
+        QHash<NetworkNode *, double> barycenter;
+        for (NetworkNode *node : std::as_const(layer)) {
+            double sum = 0;
+            int count = 0;
+            for (NetworkEdge *edge : scene->incident.value(node->nodeId)) {
+                if (edge->target == node && edge->kind != QLatin1String("group") && placed.contains(edge->source)) {
+                    sum += edge->source->pos().x();
+                    ++count;
+                }
+            }
+            barycenter.insert(node, count ? sum / count : centerX);
+        }
+        std::stable_sort(layer.begin(), layer.end(), [&barycenter](NetworkNode *a, NetworkNode *b) {
+            return barycenter.value(a) < barycenter.value(b);
+        });
+        const int rows = int(layer.size() + layerWidth - 1) / layerWidth;
+        for (int row = 0; row < rows; ++row) {
+            const int first = row * layerWidth;
+            const int count = std::min<int>(layerWidth, int(layer.size()) - first);
+            for (int i = 0; i < count; ++i)
+                layer.at(first + i)->setPos(centerX + (i - (count - 1) / 2.0) * layerColumn, layerY + layerStep + row * layerRowStep);
+        }
+        layerY += layerStep + (rows - 1) * layerRowStep;
+        placed.unite(QSet<NetworkNode *>(layer.begin(), layer.end()));
+    }
+    double rowY = layerY + 140;
+    for (const NetworkRow &row : std::as_const(networkRows)) {
+        const double y = rowY + row.maxRadius;
+        double x = centerX - row.width / 2;
+        for (NetworkNode *node : row.nodes) {
+            const double radius = std::max(80.0, radiusOf.value(node->nodeId));
+            node->setPos(x + radius + 105, y);
+            x += 2 * radius + 210;
+        }
+        rowY = y + row.maxRadius + 150;
+    }
     for (const auto &[networkName, hostNodes] : std::as_const(hostsByNetwork)) {
         NetworkNode *networkNode = scene->nodes.value(networkName);
         if (!networkNode)
             continue;
         const QPointF center = networkNode->scenePos();
         const int count = int(hostNodes.size());
-        for (int i = 0; i < count; ++i) {
-            double radius;
-            double angle;
-            if (circles) {
-                radius = circleRadius(count);
-                angle = 2 * pi * i / std::max(1, count);
-            } else {
-                const int ring = i / int(slotAngles.size());
-                const int slot = i % int(slotAngles.size());
-                radius = (ringBase + ring * ringStep) * spread;
-                angle = slotAngles.at(slot) * pi / 180.0;
-            }
-            hostNodes.at(i)->setPos(center.x() + std::cos(angle) * radius, center.y() + std::sin(angle) * radius);
-        }
+        for (int i = 0; i < count; ++i)
+            hostNodes.at(i)->setPos(center + hostOffset(i, count));
     }
-    // Маршрутизаторы - блоком ниже сетей, шаг 190×84.
-    const double routerY0 = !networks.isEmpty() ? netRows * cellH + 90 : 90;
-    for (int i = 0; i < routers.size(); ++i)
-        routers.at(i)->setPos((i % 5) * 190 + 50, (i / 5) * 84 + routerY0);
-    const int routerRows = std::max(1, int(routers.size() + 4) / 5);
-    const double orphanY0 = !routers.isEmpty() ? routerY0 + (routerRows - 1) * 84 + 130
-                                               : (!networks.isEmpty() ? routerY0 + 60 : 90);
+    // Хосты вне сканированных сетей (конечные хопы) - строками под сетями.
+    const double orphanY0 = networks.isEmpty() ? layerY + layerStep : rowY;
     for (int i = 0; i < orphans.size(); ++i)
-        orphans.at(i)->setPos((i % 8) * 175, (i / 8) * 82 + orphanY0);
+        orphans.at(i)->setPos(centerX + ((i % 8) - (std::min<qsizetype>(8, orphans.size()) - 1) / 2.0) * 175, (i / 8) * 82 + orphanY0);
     scene->setEdgeUpdatesSuspended(false);
-    if (m_mergeUnknown->isChecked()) {
-        for (NetworkNode *node : std::as_const(scene->nodes)) {
-            if (node->nodeType == QLatin1String("unknown"))
-                node->ungroupedPosition.reset();
-        }
-        rebuildUnknownNodes();
-    }
+    rebuildUnknownNodes();
     scene->setSceneRect(scene->itemsBoundingRect().adjusted(-300, -300, 300, 300));
 }
 
@@ -1958,7 +2119,9 @@ std::tuple<QStringList, QString, QStringList> TopologyMapDialog::chainForHost(co
         const QString network = m_hostNetwork.value(ip);
         const QJsonObject info = network.isEmpty() ? QJsonObject() : m_networkRoutes.value(network);
         const QJsonArray prefix = info.value(QStringLiteral("prefix")).toArray();
-        if (prefix.isEmpty())
+        const bool direct = info.value(QStringLiteral("result")).toObject().value(QStringLiteral("reason")).toString()
+                            == QLatin1String("direct");
+        if (prefix.isEmpty() && !direct)
             return {{}, {}, {}};
         for (const QJsonValue &value : prefix)
             chain.append(value.toString());
@@ -2045,7 +2208,13 @@ int TopologyMapDialog::highlightPathTo(NetworkNode *node)
     };
     if (node->nodeType == QLatin1String("host")) {
         const auto [full, src, chain] = chainForHost(node->ip);
-        if (!full.isEmpty()) {
+        const QString hostNetwork = m_hostNetwork.value(node->ip);
+        if (!full.isEmpty() && !m_routes.contains(node->ip) && !hostNetwork.isEmpty()) {
+            // Путь по гипотезе сети: префикс, узел сети, хост.
+            QStringList path = full.mid(0, full.size() - 1);
+            path << hostNetwork << node->ip;
+            addPath(path);
+        } else if (!full.isEmpty()) {
             addPath(full);
         } else {
             addPath(chain);
@@ -2080,6 +2249,10 @@ int TopologyMapDialog::highlightPathTo(NetworkNode *node)
             addIncident();
     } else {
         addIncident();
+    }
+    for (const QString &id : QStringList(nodeIds)) {
+        if (m_unknownShownAs.contains(id))
+            nodeIds.append(m_unknownShownAs.value(id));
     }
     return scene->highlightPath(nodeIds, pairs);
 }

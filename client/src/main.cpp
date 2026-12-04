@@ -67,6 +67,10 @@
 #include <QTabWidget>
 #include <QTreeView>
 #include <QTimer>
+#include <QGraphicsScene>
+#include <QGraphicsView>
+#include <QImage>
+#include <QPainter>
 
 #include <functional>
 #include <memory>
@@ -650,8 +654,37 @@ static int runApp(int argc, char *argv[])
         } else if (!dialog.isEmpty()) {
             // Окно открывается, когда данные ядра уже пришли; снимок - через 3 с после этого.
             QTimer::singleShot(4000, &window, [&window, dialog] { openSnapshotDialog(window, dialog); });
-            // Скан карты сети идёт дольше открытия окна: снимок через 30 с.
-            const int grabDelay = dialog == QLatin1String("topology:run") ? 30000 : 7000;
+            // Скан карты сети идёт дольше открытия окна: снимок через 1,5 с после завершения скана
+            // (запасной срок - 10 минут).
+            const bool topologyRun = dialog == QLatin1String("topology:run");
+            if (topologyRun) {
+                QTimer::singleShot(4500, &window, [&window, path] {
+                    auto *map = window.findChild<dno::TopologyMapDialog *>();
+                    if (!map)
+                        return;
+                    QObject::connect(map, &dno::TopologyMapDialog::scanFinished, map, [map, path] {
+                        QTimer::singleShot(1500, map, [map, path] {
+                            map->grab().save(path);
+                            // Вся сцена карты крупно: в окне большая карта слишком мелкая.
+                            const QString scenePath = qEnvironmentVariable("DNO_TOPOLOGY_SCENE_SHOT");
+                            auto *view = map->findChild<QGraphicsView *>();
+                            if (view && !scenePath.isEmpty()) {
+                                const QRectF bounds = view->scene()->itemsBoundingRect().adjusted(-40, -40, 40, 40);
+                                const double scale = std::min(1.0, 7000.0 / std::max(bounds.width(), bounds.height()));
+                                QImage image((bounds.size() * scale).toSize(), QImage::Format_ARGB32_Premultiplied);
+                                image.fill(view->palette().color(QPalette::Base));
+                                QPainter painter(&image);
+                                painter.setRenderHint(QPainter::Antialiasing);
+                                view->scene()->render(&painter, QRectF(QPointF(), QSizeF(image.size())), bounds);
+                                painter.end();
+                                image.save(scenePath);
+                            }
+                            QApplication::quit();
+                        });
+                    });
+                });
+            }
+            const int grabDelay = topologyRun ? 600000 : 7000;
             QTimer::singleShot(grabDelay, &window, [path] {
                 // Окна верхнего уровня: окно результата и параметров - без родителя.
                 for (QWidget *top : QApplication::topLevelWidgets()) {

@@ -112,6 +112,9 @@ private:
     static QString hopNodeId(const QString &destination, const QJsonObject &hop, int index);
     QStringList chainIds(const QString &destination, const QJsonArray &hops) const;
     void rebuildUnknownNodes();
+    // Молчащие хопы, неотличимые по положению: ключ - ближайший ответивший предшественник и номер хопа.
+    QString unknownGroupKey(NetworkNode *node) const;
+    QHash<QString, QList<NetworkNode *>> unknownGroups() const;
 
     // События скана.
     void applyItem(const QJsonObject &item);
@@ -169,6 +172,7 @@ private:
     QHash<QString, QJsonObject> m_networkRoutes;  // подсеть -> {representative, prefix, hops, src, result}
     QHash<QString, QString> m_routeSource;        // назначение -> адрес этого компьютера
     QHash<QString, QString> m_nodeNames;          // сохранённые подписи узлов
+    QHash<QString, QString> m_unknownShownAs;     // скрытый молчащий хоп -> видимый узел его группы
     QSet<QString> m_checkedHosts;                 // адреса, проверенные текущим сканом
     QSet<QString> m_foundHosts;
     int m_planChecked = 0;
