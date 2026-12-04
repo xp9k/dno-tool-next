@@ -3,6 +3,7 @@
 #include "core/coreconnection.h"
 #include "ui/common/machinelock.h"
 #include "ui/common/centeredcheck.h"
+#include "ui/common/hintlabel.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -12,6 +13,7 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileDialog>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -101,7 +103,7 @@ void NodeSettingsDialog::buildUi()
 {
     auto *layout = new QVBoxLayout(this);
 
-    auto *hint = new QLabel(QStringLiteral(
+    auto *hint = new HintLabel(QStringLiteral(
         "Ноды - другие копии программы, объединённые в единую сеть: "
         "хосты каждой ноды видны в общем дереве, со статусами, "
         "миниатюрами и возможностью выполнять команды. Чтобы подключить "
@@ -109,8 +111,6 @@ void NodeSettingsDialog::buildUi()
         "свой ключ передавать не нужно. Владелец ключа доступа получает "
         "полное управление нодой; новый ключ отзывает доступ у всех. "
         "Node API использует HTTPS с проверкой ключа."));
-    hint->setWordWrap(true);
-    hint->setStyleSheet(QStringLiteral("color: gray;"));
     layout->addWidget(hint);
 
     m_banLabel = new QLabel(QStringLiteral(
@@ -388,30 +388,33 @@ void NodeSettingsDialog::report(bool ok, const QString &message, bool critical)
 
 void NodeSettingsDialog::showAddDialog()
 {
+    // Строки формы прижаты кверху, свободное место снизу.
     QDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("Добавить ноду"));
-    auto *form = new QVBoxLayout(&dialog);
-    form->addWidget(new QLabel(QStringLiteral("Имя ноды:")));
+    dialog.setMinimumWidth(600);
+    auto *outer = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout;
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    outer->addLayout(form);
     auto *nameEdit = new QLineEdit;
-    form->addWidget(nameEdit);
-    form->addWidget(new QLabel(QStringLiteral("Хост (IP или hostname):")));
+    form->addRow(QStringLiteral("Имя ноды:"), nameEdit);
     auto *hostEdit = new QLineEdit;
     hostEdit->setPlaceholderText(QStringLiteral("например, 192.168.1.10"));
-    form->addWidget(hostEdit);
-    form->addWidget(new QLabel(QStringLiteral("Порт:")));
     auto *portSpin = new QSpinBox;
     portSpin->setRange(1, 65535);
     portSpin->setValue(DefaultNodePort);
-    form->addWidget(portSpin);
-    form->addWidget(new QLabel(QStringLiteral("Ключ доступа ноды:")));
+    auto *addressRow = new QHBoxLayout;
+    addressRow->addWidget(hostEdit, 1);
+    addressRow->addWidget(new QLabel(QStringLiteral("Порт:")));
+    addressRow->addWidget(portSpin);
+    form->addRow(QStringLiteral("Хост (IP или hostname):"), addressRow);
     auto *keyEdit = new QLineEdit;
     keyEdit->setEchoMode(QLineEdit::Password);
     keyEdit->setPlaceholderText(QStringLiteral("вставьте ключ доступа из настроек той ноды"));
-    form->addWidget(keyEdit);
-    auto *fpHint = new QLabel;
-    fpHint->setWordWrap(true);
-    fpHint->setStyleSheet(QStringLiteral("color: gray;"));
-    form->addWidget(fpHint);
+    form->addRow(QStringLiteral("Ключ доступа ноды:"), keyEdit);
+    auto *fpHint = new HintLabel;
+    form->addRow(QString(), fpHint);
+    outer->addStretch(1);
     connect(keyEdit, &QLineEdit::textChanged, fpHint, [fpHint](const QString &raw) {
         const QString text = raw.trimmed();
         if (text.isEmpty()) {
@@ -430,7 +433,7 @@ void NodeSettingsDialog::showAddDialog()
     buttons->addStretch(1);
     buttons->addWidget(ok);
     buttons->addWidget(cancel);
-    form->addLayout(buttons);
+    outer->addLayout(buttons);
     connect(ok, &QPushButton::clicked, &dialog, &QDialog::accept);
     connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
     if (dialog.exec() != QDialog::Accepted)
