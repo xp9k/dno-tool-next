@@ -8,9 +8,9 @@
 # Переменные:
 #   DNO_TARGET        mos12 или mos13: суффикс выпуска RPM и пределы версий системных библиотек
 #   QT_DIR            префикс Qt 6 (в образе - официальная сборка /opt/qt/<версия>/gcc_64)
-#   DNO_CORE_BUILDER  pyinstaller (по умолчанию, packaging/dno-core.spec) или nuitka
-#                     (packaging/build_core_nuitka.py, тот же состав; Nuitka и zstandard ставятся из
-#                     packaging/nuitka-requirements.txt, если их нет в окружении)
+#   DNO_CORE_BUILDER  nuitka (по умолчанию, packaging/build_core_nuitka.py; Nuitka и zstandard ставятся из
+#                     packaging/nuitka-requirements.txt, если их нет в окружении) или pyinstaller
+#                     (packaging/dno-core.spec, тот же состав)
 #   DNO_CORE_SMOKE    1 (по умолчанию) - запустить собранное ядро и проверить ответы API (packaging/smoke_core.py)
 # Нужны: rpmbuild, cmake, ninja, g++, Qt 6 с приватными заголовками, python с requirements.txt и
 # pyinstaller, patchelf. Результат - dist/rpm/*.rpm.
@@ -20,7 +20,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 QT_DIR="${QT_DIR:?Не задан QT_DIR: префикс Qt 6}"
 PYTHON="${PYTHON:-python}"
 TARGET="${DNO_TARGET:?Не задана цель: DNO_TARGET=mos12 или mos13}"
-CORE_BUILDER="${DNO_CORE_BUILDER:-pyinstaller}"
+CORE_BUILDER="${DNO_CORE_BUILDER:-nuitka}"
 case "${CORE_BUILDER}" in
     pyinstaller|nuitka) ;;
     *) echo "DNO_CORE_BUILDER: pyinstaller или nuitka" >&2; exit 1 ;;

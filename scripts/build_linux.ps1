@@ -14,15 +14,15 @@
 
 Пакеты не содержат Qt: dnf доставляет его из репозитория системы, а клиент собирается с официальной Qt
 той же версии (МОС 12 - 6.6.2, МОС 13 - 6.11.1; при обновлении Qt в системе поменяйте версию параметром
-и пересоберите пакет). Ядро pyinstaller - packaging/dno-core.spec; nuitka - packaging/build_core_nuitka.py
-(тот же состав, Nuitka ставится в контейнер при каждом запуске, кэш - /srv/dno-build/next/cache).
+и пересоберите пакет). Ядро nuitka - packaging/build_core_nuitka.py (Nuitka ставится в контейнер при каждом запуске,
+кэш - /srv/dno-build/next/cache); pyinstaller - packaging/dno-core.spec (тот же состав).
 Подробности - docs\BUILD.md.
 
 .PARAMETER Variant
 Какие пакеты собрать: all (оба), mos12 или mos13.
 
 .PARAMETER Core
-Чем собрать ядро: pyinstaller (по умолчанию) или nuitka.
+Чем собрать ядро: nuitka (по умолчанию, результат в dist\rpm-nuitka) или pyinstaller (dist\rpm).
 
 .PARAMETER Check
 Только проверить стенд и показать план, ничего не собирая.
@@ -48,8 +48,8 @@
 Оба пакета.
 
 .EXAMPLE
-.\scripts\build_linux.ps1 -Variant mos13 -Core nuitka
-Только МОС 13, ядро Nuitka.
+.\scripts\build_linux.ps1 -Variant mos13 -Core pyinstaller
+Только МОС 13, ядро PyInstaller.
 
 .EXAMPLE
 .\scripts\build_linux.ps1 -Check
@@ -58,7 +58,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('all', 'mos12', 'mos13')][string]$Variant = 'all',
-    [ValidateSet('pyinstaller', 'nuitka')][string]$Core = 'pyinstaller',
+    [ValidateSet('pyinstaller', 'nuitka')][string]$Core = 'nuitka',
     [switch]$Check,
     [switch]$RebuildImage,
     [switch]$SkipSmoke,
@@ -121,7 +121,7 @@ Invoke-DnoMain 'build_linux' {
         $arguments = @('-d', $Distribution, '-u', 'root', '--exec', 'bash', $runner,
                        (ConvertTo-WslPath $archive), $target, $all[$target], (ConvertTo-WslPath $destination))
         if ($RebuildImage) { $arguments += '--rebuild-image' }
-        if ($Core -eq 'nuitka') { $arguments += '--nuitka' }
+        $arguments += "--$Core"
         if ($SkipSmoke) { $arguments += '--skip-smoke' }
         # Стенд сообщает о готовом пакете строкой "@@RPM@@|<имя>".
         Invoke-Step "Пакет $target (Qt $($all[$target]), ядро $Core)" {

@@ -22,15 +22,15 @@ Python и Qt на машине пользователя не нужны: кли�
   assets\        темы и значки
   bin\           клиент (dno-tool-app.dll), DLL и плагины Qt, рантайм MinGW
 
-Ядро pyinstaller - packaging\dno-core.spec, каталог сборки build\pyinstaller*; nuitka -
-packaging\build_core_nuitka.py (тот же состав), каталог build\nuitka*, нужен компилятор MSVC (Build Tools),
-Nuitka и zstandard ставятся в .venv сами. Клиент от выбора ядра не зависит.
+Ядро nuitka - packaging\build_core_nuitka.py, каталог сборки build\nuitka*, нужен компилятор MSVC (Build Tools),
+Nuitka и zstandard ставятся в .venv сами; pyinstaller - packaging\dno-core.spec (тот же состав), каталог
+build\pyinstaller*. Клиент от выбора ядра не зависит.
 
 .PARAMETER Variant
 Что собрать: all (обе копии), installed (обычная) или portable (переносная).
 
 .PARAMETER Core
-Чем собрать ядро: pyinstaller (по умолчанию) или nuitka.
+Чем собрать ядро: nuitka (по умолчанию, результат в dist\nuitka) или pyinstaller (dist).
 
 .PARAMETER Zip
 Упаковать каждую копию в zip (их публикует release.ps1).
@@ -39,7 +39,7 @@ Nuitka и zstandard ставятся в .venv сами. Клиент от выб
 Только проверить окружение и показать план, ничего не собирая.
 
 .PARAMETER CoreOnedir
-Ядро PyInstaller папкой dno-core-lib вместо одного файла.
+Ядро PyInstaller папкой dno-core-lib вместо одного файла (только с -Core pyinstaller).
 
 .PARAMETER SkipSmoke
 Не запускать собранное ядро (packaging\smoke_core.py).
@@ -56,8 +56,8 @@ Nuitka и zstandard ставятся в .venv сами. Клиент от выб
 Только переносная копия.
 
 .EXAMPLE
-.\scripts\build_win.ps1 -Core nuitka -Zip
-Ядро Nuitka, результат в dist\nuitka.
+.\scripts\build_win.ps1 -Core pyinstaller -Zip
+Ядро PyInstaller, результат в dist.
 
 .EXAMPLE
 .\scripts\build_win.ps1 -Check
@@ -66,7 +66,7 @@ Nuitka и zstandard ставятся в .venv сами. Клиент от выб
 [CmdletBinding()]
 param(
     [ValidateSet("all", "installed", "portable")][string]$Variant = "all",
-    [ValidateSet("pyinstaller", "nuitka")][string]$Core = "pyinstaller",
+    [ValidateSet("pyinstaller", "nuitka")][string]$Core = "nuitka",
     [switch]$Zip,
     [switch]$Check,
     [switch]$CoreOnedir,
@@ -211,7 +211,7 @@ function Build-Variant([bool]$portable) {
 }
 
 Invoke-DnoMain 'build_win' {
-    if ($CoreOnedir -and $nuitka) { throw "-CoreOnedir есть только у ядра PyInstaller" }
+    if ($CoreOnedir -and $nuitka) { throw "-CoreOnedir есть только у ядра PyInstaller: добавьте -Core pyinstaller" }
     $variants = @()
     if ($Variant -in @("all", "installed")) { $variants += "обычная" }
     if ($Variant -in @("all", "portable")) { $variants += "переносная" }

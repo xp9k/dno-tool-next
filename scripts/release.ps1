@@ -233,7 +233,7 @@ Invoke-DnoMain 'release' {
             $set.Missing | ForEach-Object { Write-Line "  $($_.Replace($root + '\', ''))" }
         }
         $hint = '.\scripts\build_all.ps1'
-        if ($Core -eq 'nuitka') { $hint += ' -Core nuitka' }
+        if ($Core -eq 'pyinstaller') { $hint += ' -Core pyinstaller' }
         throw "Нет полного набора файлов версии $version. Соберите: $hint (или добавьте -Build -Core ...)"
     }
     $chosen = $complete[0]

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Сборка RPM на WSL-стенде (выполняется внутри WSL от root; запускает scripts/build_linux.ps1):
-#   run-wsl-build.sh <архив исходников> <mos12|mos13> <версия Qt> <каталог результатов> [--rebuild-image] [--nuitka] [--skip-smoke]
-#   --nuitka      ядро Nuitka вместо PyInstaller (образ тот же; внутри - scripts/build_rpm.sh с DNO_CORE_BUILDER=nuitka)
+#   run-wsl-build.sh <архив исходников> <mos12|mos13> <версия Qt> <каталог результатов> [--rebuild-image] [--nuitka|--pyinstaller] [--skip-smoke]
+#   --nuitka      ядро Nuitka (по умолчанию; внутри - scripts/build_rpm.sh с DNO_CORE_BUILDER=nuitka)
+#   --pyinstaller ядро PyInstaller (образ тот же, DNO_CORE_BUILDER=pyinstaller)
 #   --skip-smoke  не запускать собранное ядро в контейнере
 # Снимок исходников и образ живут в Linux-ФС стенда (/srv/dno-build/next), на Windows
 # возвращаются только готовые пакеты. Контейнеры других проектов стенда не затрагиваются.
@@ -13,12 +14,13 @@ QT_VERSION="${3:?Нужна версия Qt, например 6.12.0}"
 DESTINATION="${4:?Нужен каталог результатов}"
 shift 4
 REBUILD=""
-CORE_BUILDER=pyinstaller
+CORE_BUILDER=nuitka
 SMOKE=1
 for option in "$@"; do
     case "${option}" in
         --rebuild-image) REBUILD=--rebuild-image ;;
         --nuitka) CORE_BUILDER=nuitka ;;
+        --pyinstaller) CORE_BUILDER=pyinstaller ;;
         --skip-smoke) SMOKE=0 ;;
         *) echo "Неизвестный параметр: ${option}" >&2; exit 1 ;;
     esac

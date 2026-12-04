@@ -118,7 +118,7 @@ client\build\dno-tool.exe                # запуск, ядро берётся
 
 # дистрибутивы
 .\scripts\build_all.ps1 -Check           # проверить окружение и показать план, ничего не собирая
-.\scripts\build_all.ps1                  # всё сразу; -Only windows|mos13|... - часть, -Core nuitka - ядро на Nuitka
+.\scripts\build_all.ps1                  # всё сразу; -Only windows|mos13|... - часть, -Core pyinstaller - ядро на PyInstaller
 .\scripts\build_win.ps1 -Zip             # только Windows: обычная и переносная сборка
 .\scripts\build_linux.ps1                # только RPM для МОС 12 и 13 (WSL-стенд)
 .\scripts\release.ps1 -DryRun            # что будет опубликовано; без -DryRun - выпуск на GitHub с подтверждением

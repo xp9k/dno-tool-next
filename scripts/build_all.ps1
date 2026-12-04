@@ -12,14 +12,14 @@
 Можно несколько через запятую. Без параметра собирается всё.
 
 .PARAMETER Core
-Чем собрать ядро: pyinstaller (по умолчанию, результат в dist\ и dist\rpm) или nuitka
-(dist\nuitka\ и dist\rpm-nuitka).
+Чем собрать ядро: nuitka (по умолчанию, результат в dist\nuitka\ и dist\rpm-nuitka) или pyinstaller
+(dist\ и dist\rpm).
 
 .PARAMETER Check
 Только проверить окружение и показать план, ничего не собирая.
 
 .PARAMETER CoreOnedir
-Ядро Windows папкой, а не одним файлом (только PyInstaller).
+Ядро Windows папкой, а не одним файлом (только с -Core pyinstaller).
 
 .PARAMETER SkipSmoke
 Не запускать собранное ядро (packaging\smoke_core.py).
@@ -29,8 +29,8 @@
 Всё: два zip и два RPM.
 
 .EXAMPLE
-.\scripts\build_all.ps1 -Core nuitka
-То же с ядром Nuitka.
+.\scripts\build_all.ps1 -Core pyinstaller
+То же с ядром PyInstaller.
 
 .EXAMPLE
 .\scripts\build_all.ps1 -Only windows
@@ -47,7 +47,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('windows', 'installed', 'portable', 'linux', 'mos12', 'mos13')][string[]]$Only = @(),
-    [ValidateSet('pyinstaller', 'nuitka')][string]$Core = 'pyinstaller',
+    [ValidateSet('pyinstaller', 'nuitka')][string]$Core = 'nuitka',
     [switch]$Check,
     [switch]$CoreOnedir,
     [switch]$SkipSmoke
@@ -74,7 +74,7 @@ function Invoke-Script([string]$name, [hashtable]$arguments) {
 }
 
 Invoke-DnoMain 'build_all' {
-    if ($CoreOnedir -and $Core -ne 'pyinstaller') { throw '-CoreOnedir есть только у ядра PyInstaller' }
+    if ($CoreOnedir -and $Core -ne 'pyinstaller') { throw '-CoreOnedir есть только у ядра PyInstaller: добавьте -Core pyinstaller' }
     $windows = Get-Variant $Only 'windows' 'installed' 'portable'
     $linux = Get-Variant $Only 'linux' 'mos12' 'mos13'
     $version = Get-DnoVersion
@@ -104,7 +104,7 @@ Invoke-DnoMain 'build_all' {
     Write-Artifacts "Файлы выпуска ${version}:" $wanted
     if ($wanted.Count -eq 4) {
         $publish = '.\scripts\release.ps1'
-        if ($Core -eq 'nuitka') { $publish += ' -Core nuitka' }
+        if ($Core -eq 'pyinstaller') { $publish += ' -Core pyinstaller' }
         Write-Note "Опубликовать: $publish"
     }
 }

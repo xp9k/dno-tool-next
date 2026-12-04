@@ -26,7 +26,7 @@
   ходу. Скрипт, вызванный другим (`build_win` из `build_all`), пишет в журнал вызвавшего, а план и проверки не
   повторяет: `build_all` проверяет обе стороны сам.
 
-Сборок два вида, они отличаются только тем, чем собрано ядро (`-Core`, по умолчанию `pyinstaller`):
+Сборок два вида, они отличаются только тем, чем собрано ядро (`-Core`, по умолчанию `nuitka`):
 
 | | PyInstaller (`-Core pyinstaller`) | Nuitka (`-Core nuitka`) |
 | --- | --- | --- |
@@ -135,7 +135,7 @@ FFmpeg 9 из PyAV и др.).
 официальный Qt 6 с master.qt.io (`packaging/linux/fetch_qt.py`: SHA1 каждого архива сверяется с
 файлом `.sha1`), Python 3.14 - автономная сборка CPython через `uv` (в Debian 3.14 нет), cmake и
 ninja из pip. Сборка в образе - `scripts/build_rpm.sh`: клиент (Release) против Qt образа, ядро по
-`packaging/dno-core.spec` (или Nuitka при `DNO_CORE_BUILDER=nuitka`), проверка ELF (`packaging/linux/audit_elf.py`), `rpmbuild` по
+`packaging/build_core_nuitka.py` (или PyInstaller при `DNO_CORE_BUILDER=pyinstaller`), проверка ELF (`packaging/linux/audit_elf.py`), `rpmbuild` по
 `packaging/rpm/dno-tool.spec`.
 
 Что учтено:
