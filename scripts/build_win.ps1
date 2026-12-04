@@ -141,7 +141,7 @@ function Build-Variant([bool]$portable) {
         Get-CimInstance Win32_Process -Filter "Name = 'dno-core.exe' OR Name = 'dno-tool.exe'" |
             Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dist + "\", [StringComparison]::OrdinalIgnoreCase) } |
             ForEach-Object {
-                Write-Host "Останов $($_.Name) (PID $($_.ProcessId)) из $dist"
+                Write-Note "Останов $($_.Name) (PID $($_.ProcessId)) из $dist"
                 Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
             }
         Start-Sleep -Milliseconds 500
@@ -205,8 +205,7 @@ function Build-Variant([bool]$portable) {
         # Имя архива ищет обновление (core/services/updater.py system_target): -windows и -windows-portable.
         $archive = Join-Path $distRoot "dno-tool-$version-windows$suffix.zip"
         if (Test-Path $archive) { Remove-Item $archive }
-        Write-Step "Архив ($label)"
-        Compress-Archive -Path $dist -DestinationPath $archive
+        Invoke-Step "Архив ($label)" { Compress-Archive -Path $dist -DestinationPath $archive -ErrorAction Stop }
         $script:Results += $archive
     }
 }
@@ -220,11 +219,12 @@ Invoke-DnoMain 'build_win' {
     $coreNote = $Core
     if ($CoreOnedir) { $coreNote += " (папкой)" }
     if ($SkipSmoke) { $coreNote += ", без пробного запуска" }
-    Write-Title "Сборка Windows $version"
-    Write-Note "Копии: $($variants -join ', ')$archives"
-    Write-Note "Ядро: $coreNote"
-    Write-Note "Результат: $($distRoot.Replace($root + '\', ''))\"
-    Assert-Checks 'окружение Windows' { Get-WindowsBuildChecks $QtDir $MinGWDir $Core }
+    # Из build_all план и проверки уже показаны.
+    if (-not $script:DnoIsNested) {
+        Write-Title "Сборка Windows $version"
+        Write-Note "Копии: $($variants -join ', ')$archives; ядро: $coreNote; результат: $($distRoot.Replace($root + '\', ''))\"
+        Assert-Checks 'окружение Windows' { Get-WindowsBuildChecks $QtDir $MinGWDir $Core } -Detailed:$Check
+    }
     if ($Check) { return }
 
     $env:PATH = "$MinGWDir\bin;$QtDir\bin;$venv;$env:PATH"

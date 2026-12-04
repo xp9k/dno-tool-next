@@ -89,11 +89,16 @@ Invoke-DnoMain 'build_linux' {
     $options = @()
     if ($RebuildImage) { $options += 'образ сборки заново' }
     if ($SkipSmoke) { $options += 'без пробного запуска ядра' }
-    Write-Title "Сборка RPM $version"
-    Write-Note ('Пакеты: ' + (($targets | ForEach-Object { '{0} (Qt {1})' -f $_.ToUpper().Replace('MOS', 'МОС '), $all[$_] }) -join ', '))
-    Write-Note ("Ядро: $Core" + $(if ($options) { ', ' + ($options -join ', ') } else { '' }))
-    Write-Note "Стенд: WSL $Distribution; результат: $($destination.Replace($root + '\', ''))\"
-    Assert-Checks 'стенд Linux' { Get-LinuxBuildChecks $Distribution }
+    # Из build_all план и проверки уже показаны.
+    if (-not $script:DnoIsNested) {
+        Write-Title "Сборка RPM $version"
+        Write-Note ('Пакеты: ' + (($targets | ForEach-Object { '{0} (Qt {1})' -f $_.ToUpper().Replace('MOS', 'МОС '), $all[$_] }) -join ', ') +
+                    "; ядро: $Core" + $(if ($options) { ', ' + ($options -join ', ') } else { '' }) +
+                    "; результат: $($destination.Replace($root + '\', ''))\")
+        Assert-Checks 'стенд Linux' { Get-LinuxBuildChecks $Distribution } -Detailed:$Check
+    } else {
+        Write-Title "Сборка RPM $version"
+    }
     if ($Check) { return }
 
     New-Item -ItemType Directory -Force $cache, $destination | Out-Null

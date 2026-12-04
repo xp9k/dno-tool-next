@@ -1,11 +1,20 @@
 ﻿<#
 Общие функции скриптов сборки и выпуска (build_win, build_linux, build_all, build_client, release).
 Подключение: . (Join-Path $PSScriptRoot 'build_common.ps1')
+
+Вывод: на экран - план, одна строка на шаг (итог и время), предупреждения и ошибки. Полный вывод
+внешних программ - только в журнал build\logs\<скрипт>-<время>.log; при сбое шага на экран выводятся
+строки с ошибками и конец его вывода. -Verbose у любого скрипта показывает весь вывод по ходу.
 #>
 
 $DnoRoot = Split-Path -Parent $PSScriptRoot
 $DnoCommonScript = $PSCommandPath
 $DnoUtf8 = New-Object Text.UTF8Encoding($false)
+# Каталоги Qt и MinGW по умолчанию (параметры -QtDir и -MinGWDir скриптов их перекрывают).
+$DnoQtDir = 'D:\Qt\6.12.0\mingw_64'
+$DnoMinGWDir = 'D:\Qt\Tools\mingw1310_64'
+# Дистрибутив WSL стенда сборки Linux.
+$DnoDistribution = 'dno-build'
 
 # Версия программы: __version__ в protocol\__init__.py (одна на клиент, ядро, zip и RPM).
 function Get-DnoVersion {
@@ -30,38 +39,108 @@ function Format-Size([long]$bytes) {
 # Часы сборки общие на вложенные скрипты: время шагов build_win внутри build_all идёт от начала build_all.
 if (-not $global:DnoBuildClock) { $global:DnoBuildClock = [Diagnostics.Stopwatch]::StartNew() }
 
-function Write-Title([string]$text) {
-    Write-Host ''
-    Write-Host "=== $text" -ForegroundColor Cyan
+# Строка в журнал сборки (если он открыт).
+function Write-DnoLog([string]$text) {
+    if ($global:DnoBuildLog) { $global:DnoBuildLog.WriteLine($text) }
 }
 
-# Шаг сборки: время от начала скрипта в начале строки.
-function Write-Step([string]$text) {
+# Строка на экран и в журнал.
+function Write-Line([string]$text = '', [string]$Color = '', [switch]$NoNewline) {
+    if ($Color) { Write-Host $text -ForegroundColor $Color -NoNewline:$NoNewline } else { Write-Host $text -NoNewline:$NoNewline }
+    Write-DnoLog $text
+}
+
+function Get-StampText {
     $at = $global:DnoBuildClock.Elapsed
-    Write-Host ('[{0:00}:{1:00}] ' -f [int][math]::Floor($at.TotalMinutes), $at.Seconds) -NoNewline -ForegroundColor DarkGray
-    Write-Host "==> $text" -ForegroundColor White
+    '[{0:00}:{1:00}] ' -f [int][math]::Floor($at.TotalMinutes), $at.Seconds
 }
 
-function Write-Note([string]$text) { Write-Host "    $text" -ForegroundColor DarkGray }
-function Write-Warn([string]$text) { Write-Host "Внимание: $text" -ForegroundColor Yellow }
-function Write-Done([string]$text) { Write-Host $text -ForegroundColor Green }
+function Write-Title([string]$text) {
+    Write-Line ''
+    Write-Line "=== $text" Cyan
+}
 
-# Внешняя программа как шаг сборки. Предупреждения в stderr не прерывают её (в PowerShell 5.1 при "Stop"
-# они стали бы ошибкой), итог проверяется по коду возврата. Вывод идёт через Write-Host: так он попадает
-# в журнал сборки и не смешивается с возвращаемым значением функций.
+# Шаг без внешней программы: время от начала скрипта в начале строки.
+function Write-Step([string]$text) {
+    Write-Host (Get-StampText) -NoNewline -ForegroundColor DarkGray
+    Write-Line $text White
+}
+
+function Write-Note([string]$text) { Write-Line "    $text" DarkGray }
+function Write-Warn([string]$text) { Write-Line "Внимание: $text" Yellow }
+function Write-Done([string]$text) { Write-Line $text Green }
+
+# Строки вывода, по которым видно причину сбоя.
+$DnoErrorPattern = '(?i)(\berror\b|\bfatal\b|\bfailed\b|traceback|exception|ошибка|не удалось|не найден)'
+
+# Внешняя программа как шаг сборки: на экране одна строка "шаг ... ok, время", весь вывод - в журнал.
+# Предупреждения в stderr не прерывают шаг (в PowerShell 5.1 при "Stop" они стали бы ошибкой), итог
+# проверяется по коду возврата. При сбое на экран выводятся строки с ошибками и конец вывода шага.
 function Invoke-Step([string]$what, [scriptblock]$action) {
-    Write-Step $what
+    $verbose = [bool]$global:DnoBuildVerbose
+    Write-Host (Get-StampText) -NoNewline -ForegroundColor DarkGray
+    Write-Host "$what " -NoNewline -ForegroundColor White
+    if ($verbose) { Write-Host '' }
+    Write-DnoLog ''
+    Write-DnoLog "==> $what"
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $lines = 0
+    $tail = New-Object 'System.Collections.Generic.Queue[string]'
+    $errors = New-Object 'System.Collections.Generic.List[object]'
+    $shown = 0
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = 0
+    $failure = $null
     try {
-        & $action 2>&1 | ForEach-Object { Write-Host "$_" }
+        & $action 2>&1 | ForEach-Object {
+            $line = "$_"
+            $lines++
+            Write-DnoLog $line
+            $tail.Enqueue($line)
+            if ($tail.Count -gt 15) { [void]$tail.Dequeue() }
+            if ($errors.Count -lt 30 -and $line -match $DnoErrorPattern) { $errors.Add(@($lines, $line)) }
+            if ($verbose) {
+                Write-Host $line
+            } elseif ($timer.ElapsedMilliseconds - $shown -ge 500) {
+                # Ход длинного шага - последней строкой вывода в полосе прогресса консоли.
+                $shown = $timer.ElapsedMilliseconds
+                $status = $line.Trim()
+                if ($status.Length -gt 100) { $status = $status.Substring(0, 97) + '...' }
+                if ($status) { Write-Progress -Activity $what -Status $status }
+            }
+        }
+    } catch {
+        $failure = $_.Exception.Message
     } finally {
         $ErrorActionPreference = $previous
+        if (-not $verbose) { Write-Progress -Activity $what -Completed }
     }
-    if ($LASTEXITCODE -ne 0) { throw "Шаг «$what» завершился с кодом $LASTEXITCODE" }
-    if ($timer.Elapsed.TotalSeconds -ge 10) { Write-Note ('{0}: {1}' -f $what, (Format-Elapsed $timer.Elapsed)) }
+    $code = $LASTEXITCODE
+    if (-not $failure -and $code -eq 0) {
+        $elapsed = if ($timer.Elapsed.TotalSeconds -ge 1) { ', ' + (Format-Elapsed $timer.Elapsed) } else { '' }
+        if ($verbose) { Write-Host "    ok$elapsed" -ForegroundColor Green } else { Write-Host "ok$elapsed" -ForegroundColor Green }
+        Write-DnoLog "<== ok$elapsed"
+        return
+    }
+    $reason = if ($failure) { $failure } else { "код $code" }
+    if (-not $verbose) { Write-Host "ошибка ($reason)" -ForegroundColor Red }
+    Write-DnoLog "<== ошибка ($reason)"
+    if (-not $verbose) {
+        $firstTail = $lines - $tail.Count + 1
+        $before = @($errors | Where-Object { $_[0] -lt $firstTail })
+        if ($before) {
+            Write-Host '    Строки с ошибками:' -ForegroundColor DarkGray
+            $before | ForEach-Object { Write-Host "      $($_[1])" -ForegroundColor Red }
+        }
+        if ($tail.Count) {
+            Write-Host '    Конец вывода:' -ForegroundColor DarkGray
+            $tail | ForEach-Object {
+                if ($_ -match $DnoErrorPattern) { Write-Host "      $_" -ForegroundColor Red } else { Write-Host "      $_" }
+            }
+        }
+    }
+    throw "Шаг «$what» завершился с ошибкой ($reason)"
 }
 
 # Код возврата команды без вывода и без исключений (для проверок окружения).
@@ -78,25 +157,32 @@ function New-Check([string]$name, [bool]$ok, [string]$fix = '', [switch]$Warning
     [pscustomobject]@{ Name = $name; Ok = $ok; Fix = $fix; Warning = [bool]$Warning }
 }
 
-function Assert-Checks([string]$title, [scriptblock]$collect) {
-    Write-Step "Проверка: $title"
+# Пройденные проверки сворачиваются в одну строку; подробно - только проблемы (все пункты - с -Detailed).
+function Assert-Checks([string]$title, [scriptblock]$collect, [switch]$Detailed) {
+    Write-Host (Get-StampText) -NoNewline -ForegroundColor DarkGray
+    Write-Host "Проверка: $title " -NoNewline -ForegroundColor White
     $checks = @(& $collect)
+    $failed = @($checks | Where-Object { -not $_.Ok -and -not $_.Warning })
+    $warned = @($checks | Where-Object { -not $_.Ok -and $_.Warning })
+    Write-DnoLog "Проверка: $title"
+    if (-not $failed -and -not $warned) {
+        Write-Host ('ok ({0})' -f $checks.Count) -ForegroundColor Green
+    } elseif ($failed) {
+        Write-Host 'не готово' -ForegroundColor Red
+    } else {
+        Write-Host 'ok, есть предупреждения' -ForegroundColor Yellow
+    }
     foreach ($check in $checks) {
         if ($check.Ok) {
-            Write-Host "    [ok]  $($check.Name)" -ForegroundColor Green
+            Write-DnoLog "    [ok]  $($check.Name)"
+            if ($Detailed) { Write-Host "    [ok]  $($check.Name)" -ForegroundColor Green }
             continue
         }
-        if ($check.Warning) {
-            Write-Host "    [!]   $($check.Name)" -ForegroundColor Yellow
-        } else {
-            Write-Host "    [нет] $($check.Name)" -ForegroundColor Red
-        }
-        if ($check.Fix) { Write-Host "          $($check.Fix)" -ForegroundColor DarkGray }
+        if ($check.Warning) { Write-Line "    [!]   $($check.Name)" Yellow } else { Write-Line "    [нет] $($check.Name)" Red }
+        if ($check.Fix) { Write-Line "          $($check.Fix)" DarkGray }
     }
-    $failed = @($checks | Where-Object { -not $_.Ok -and -not $_.Warning })
     if ($failed) { throw "Не готово ($title): $(($failed | ForEach-Object { $_.Name }) -join '; ')" }
 }
-
 # Сборка Windows: компиляторы, Qt, .venv и сборщик ядра.
 function Get-WindowsBuildChecks([string]$QtDir, [string]$MinGWDir, [string]$Core) {
     $venv = Join-Path $DnoRoot '.venv\Scripts'
@@ -168,8 +254,8 @@ function Get-DnoReleaseFiles([string]$Core, [string]$Version) {
 function Write-Artifacts([string]$title, [string[]]$paths) {
     $items = @($paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
     if (-not $items) { return }
-    Write-Host ''
-    Write-Host $title -ForegroundColor Green
+    Write-Line ''
+    Write-Line $title Green
     foreach ($path in $items) {
         $item = Get-Item -LiteralPath $path
         if ($item.PSIsContainer) {
@@ -179,7 +265,7 @@ function Write-Artifacts([string]$title, [string[]]$paths) {
             $size = $item.Length
             $shown = $item.FullName
         }
-        Write-Host ('  {0,8}  {1}' -f (Format-Size $size), $shown.Replace($DnoRoot + '\', ''))
+        Write-Line ('  {0,8}  {1}' -f (Format-Size $size), $shown.Replace($DnoRoot + '\', ''))
     }
 }
 
@@ -192,22 +278,31 @@ function Confirm-Step([string]$question, [bool]$yes) {
 }
 
 # Тело скрипта: журнал build\logs\<имя>-<время>.log, понятная ошибка вместо трассировки PowerShell.
-# Скрипт, вызванный другим скриптом сборки, журнал не ведёт и ошибку передаёт вызвавшему.
+# Скрипт, вызванный другим скриптом сборки, пишет в журнал вызвавшего и ошибку передаёт ему;
+# $script:DnoIsNested говорит телу, что его вызвал другой скрипт (тот уже проверил окружение).
 function Invoke-DnoMain([string]$name, [scriptblock]$body) {
     $self = $MyInvocation.PSCommandPath
     $here = Split-Path -Parent $DnoCommonScript
     $nested = @(Get-PSCallStack | ForEach-Object { $_.ScriptName } | Where-Object {
         $_ -and $_ -ne $self -and $_ -ne $DnoCommonScript -and (Split-Path -Parent $_) -eq $here
     }).Count -gt 0
+    $script:DnoIsNested = $nested
     $log = $null
     if (-not $nested) {
         $global:DnoBuildClock = [Diagnostics.Stopwatch]::StartNew()
+        # -Verbose: весь вывод на экран; сами командлеты подробностей не пишут.
+        $global:DnoBuildVerbose = $VerbosePreference -ne 'SilentlyContinue'
+        $VerbosePreference = 'SilentlyContinue'
         $logs = Join-Path $DnoRoot 'build\logs'
         New-Item -ItemType Directory -Force $logs | Out-Null
         Get-ChildItem $logs -Filter "$name-*.log" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 19 |
             Remove-Item -ErrorAction SilentlyContinue
         $log = Join-Path $logs ('{0}-{1:yyyyMMdd-HHmmss}.log' -f $name, (Get-Date))
-        try { Start-Transcript -Path $log -Force | Out-Null } catch { $log = $null }
+        try {
+            $global:DnoBuildLog = New-Object IO.StreamWriter($log, $false, (New-Object Text.UTF8Encoding($true)))
+            $global:DnoBuildLog.AutoFlush = $true
+            Write-DnoLog ('{0}, {1:yyyy-MM-dd HH:mm:ss}' -f $name, (Get-Date))
+        } catch { $log = $null; $global:DnoBuildLog = $null }
     }
     $failed = $null
     try {
@@ -216,22 +311,22 @@ function Invoke-DnoMain([string]$name, [scriptblock]$body) {
         if ($nested) { throw }
         $failed = $_
     } finally {
-        if ($log) { try { Stop-Transcript | Out-Null } catch { } }
+        if (-not $nested -and $failed) {
+            Write-Line ''
+            Write-Line "Ошибка: $($failed.Exception.Message)" Red
+            # Место нужно только неожиданной ошибке: у throw "текст" скриптов сборки сообщение уже всё объясняет.
+            if ($failed.InvocationInfo -and $failed.InvocationInfo.ScriptName -and $failed.FullyQualifiedErrorId -ne $failed.Exception.Message) {
+                Write-Line ('  место: {0}:{1}' -f $failed.InvocationInfo.ScriptName.Replace($DnoRoot + '\', ''), $failed.InvocationInfo.ScriptLineNumber) DarkGray
+            }
+        }
+        if (-not $nested) {
+            $total = Format-Elapsed $global:DnoBuildClock.Elapsed
+            if ($failed) { Write-Line "Прошло $total" DarkGray } else { Write-Line ''; Write-Done "Готово за $total" }
+            if ($global:DnoBuildLog) { $global:DnoBuildLog.Dispose(); $global:DnoBuildLog = $null }
+            if ($log) { Write-Host "Журнал: $log" -ForegroundColor DarkGray }
+        }
     }
     # Код возврата последней внешней программы (например, неудачной проверки) не должен выглядеть сбоем скрипта.
     $global:LASTEXITCODE = 0
-    if ($nested) { return }
-    Write-Host ''
-    if ($failed) {
-        Write-Host "Ошибка: $($failed.Exception.Message)" -ForegroundColor Red
-        # Место нужно только неожиданной ошибке: у throw "текст" скриптов сборки сообщение уже всё объясняет.
-        if ($failed.InvocationInfo -and $failed.InvocationInfo.ScriptName -and $failed.FullyQualifiedErrorId -ne $failed.Exception.Message) {
-            Write-Host ('  место: {0}:{1}' -f $failed.InvocationInfo.ScriptName.Replace($DnoRoot + '\', ''), $failed.InvocationInfo.ScriptLineNumber) -ForegroundColor DarkGray
-        }
-        Write-Host ('Прошло {0}' -f (Format-Elapsed $global:DnoBuildClock.Elapsed)) -ForegroundColor DarkGray
-        if ($log) { Write-Host "Журнал: $log" -ForegroundColor DarkGray }
-        exit 1
-    }
-    Write-Done ('Готово за {0}' -f (Format-Elapsed $global:DnoBuildClock.Elapsed))
-    if ($log) { Write-Host "Журнал: $log" -ForegroundColor DarkGray }
+    if ($failed) { exit 1 }
 }

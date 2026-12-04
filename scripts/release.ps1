@@ -229,8 +229,8 @@ Invoke-DnoMain 'release' {
     $complete = @($sets | Where-Object { -not $_.Missing } | Sort-Object Newest -Descending)
     if (-not $complete) {
         foreach ($set in $sets) {
-            Write-Host "Сборка $($set.Kind), нет файлов:" -ForegroundColor Red
-            $set.Missing | ForEach-Object { Write-Host "  $($_.Replace($root + '\', ''))" }
+            Write-Line "Сборка $($set.Kind), нет файлов:" Red
+            $set.Missing | ForEach-Object { Write-Line "  $($_.Replace($root + '\', ''))" }
         }
         $hint = '.\scripts\build_all.ps1'
         if ($Core -eq 'nuitka') { $hint += ' -Core nuitka' }
@@ -247,20 +247,20 @@ Invoke-DnoMain 'release' {
     [IO.File]::WriteAllText($notesPath, $text + "`n", $DnoUtf8)
 
     Write-Title 'Сводка'
-    Write-Host "  Релиз:     $tag в $Repo$(if ($exists) { ' (заменит опубликованный)' })"
-    Write-Host "  Коммит:    $($commit.Substring(0, 7)) $subject"
-    Write-Host ('  Сборка:    {0}, собрана {1:g}' -f $chosen.Kind, $chosen.Newest)
-    Write-Host "  Описание:  $($notesPath.Replace($root + '\', ''))"
+    Write-Line "  Релиз:     $tag в $Repo$(if ($exists) { ' (заменит опубликованный)' })"
+    Write-Line "  Коммит:    $($commit.Substring(0, 7)) $subject"
+    Write-Line ('  Сборка:    {0}, собрана {1:g}' -f $chosen.Kind, $chosen.Newest)
+    Write-Line "  Описание:  $($notesPath.Replace($root + '\', ''))"
     Write-Artifacts 'Файлы:' @($chosen.Files.Values)
     if ($chosen.Oldest -lt $commitTime) {
         Write-Warn ('часть файлов собрана {0:g}, раньше последнего коммита ({1:g}): в них может не быть последних правок' -f $chosen.Oldest, $commitTime)
     }
-    Write-Host ''
-    Write-Host 'Описание (начало):' -ForegroundColor Green
+    Write-Line ''
+    Write-Line 'Описание (начало):' Green
     $preview = @($text -split "\r?\n")
-    $preview | Select-Object -First 12 | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
-    if ($preview.Count -gt 12) { Write-Host "  ... ещё $($preview.Count - 12) строк" -ForegroundColor DarkGray }
-    Write-Host ''
+    $preview | Select-Object -First 12 | ForEach-Object { Write-Line "  $_" Gray }
+    if ($preview.Count -gt 12) { Write-Line "  ... ещё $($preview.Count - 12) строк" DarkGray }
+    Write-Line ''
 
     if ($DryRun) { Write-Done 'DryRun: релиз не публикуется'; return }
     $question = if ($exists) { "Удалить опубликованный $tag и опубликовать заново?" } else { "Опубликовать $tag?" }

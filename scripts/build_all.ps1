@@ -83,12 +83,13 @@ Invoke-DnoMain 'build_all' {
 
     Write-Title "Сборка дистрибутива $version, ядро $Core"
     $names = @{ all = 'обе'; installed = 'обычная'; portable = 'переносная'; mos12 = 'МОС 12'; mos13 = 'МОС 13' }
-    if ($windows) { Write-Note "Windows: $($names[$windows]) (zip)" } else { Write-Note 'Windows: нет' }
-    if ($linux -eq 'all') { Write-Note 'Linux: МОС 12 и МОС 13' } elseif ($linux) { Write-Note "Linux: $($names[$linux])" } else { Write-Note 'Linux: нет' }
+    $winText = if ($windows) { "$($names[$windows]) (zip)" } else { 'нет' }
+    $linuxText = if ($linux -eq 'all') { 'МОС 12 и МОС 13' } elseif ($linux) { $names[$linux] } else { 'нет' }
+    Write-Note "Windows: $winText; Linux: $linuxText"
 
-    # Сначала проверки обеих сторон, затем сборка.
-    if ($windows) { Invoke-Script 'build_win.ps1' ($winArgs + @{ Check = $true }) }
-    if ($linux) { Invoke-Script 'build_linux.ps1' ($linuxArgs + @{ Check = $true }) }
+    # Сначала проверки обеих сторон, затем сборка (вложенные скрипты их не повторяют).
+    if ($windows) { Assert-Checks 'окружение Windows' { Get-WindowsBuildChecks $DnoQtDir $DnoMinGWDir $Core } -Detailed:$Check }
+    if ($linux) { Assert-Checks 'стенд Linux' { Get-LinuxBuildChecks $DnoDistribution } -Detailed:$Check }
     if ($Check) { return }
 
     if ($windows) { Invoke-Script 'build_win.ps1' $winArgs }
