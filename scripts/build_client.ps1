@@ -57,7 +57,7 @@ Invoke-DnoMain 'build_client' {
     $env:PATH = "$MinGWDir\bin;$QtDir\bin;$venv;$env:PATH"
     Invoke-Step "Настройка CMake" {
         cmake -S (Join-Path $DnoRoot "client") -B $build -G Ninja `
-            "-DCMAKE_PREFIX_PATH=$QtDir" "-DCMAKE_BUILD_TYPE=$Config" "-DCMAKE_CXX_COMPILER=$MinGWDir\bin\g++.exe"
+            "-DCMAKE_PREFIX_PATH=$QtDir" "-DCMAKE_BUILD_TYPE=$Config" "-DCMAKE_CXX_COMPILER=$MinGWDir\bin\g++.exe" @(Get-DnoVulkanArgs)
     }
     $targetArgs = @()
     if ($Target) { $targetArgs = @('--target') + $Target }

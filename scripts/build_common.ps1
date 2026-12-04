@@ -13,6 +13,17 @@ $DnoUtf8 = New-Object Text.UTF8Encoding($false)
 # Каталоги Qt и MinGW по умолчанию (параметры -QtDir и -MinGWDir скриптов их перекрывают).
 $DnoQtDir = 'D:\Qt\6.12.0\mingw_64'
 $DnoMinGWDir = 'D:\Qt\Tools\mingw1310_64'
+# Заголовки Vulkan (KhronosGroup/Vulkan-Headers): Qt Gui ищет их при настройке CMake и без них пишет
+# «Could NOT find WrapVulkanHeaders». На сборку не влияют: клиент Vulkan не использует.
+$DnoVulkanHeadersDir = 'D:\Qt\Tools\Vulkan-Headers'
+
+# Аргумент CMake с каталогом заголовков Vulkan, если они установлены.
+function Get-DnoVulkanArgs {
+    $include = Join-Path $DnoVulkanHeadersDir 'include'
+    if (Test-Path (Join-Path $include 'vulkan\vulkan.h')) { return @("-DVulkan_INCLUDE_DIR=$($include -replace '\\', '/')") }
+    @()
+}
+
 # Дистрибутив WSL стенда сборки Linux.
 $DnoDistribution = 'dno-build'
 

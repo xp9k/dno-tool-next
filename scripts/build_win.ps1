@@ -132,7 +132,7 @@ function Build-Variant([bool]$portable) {
         cmake -S (Join-Path $root "client") -B $build -G Ninja `
             "-DCMAKE_PREFIX_PATH=$QtDir" "-DCMAKE_BUILD_TYPE=Release" `
             "-DCMAKE_CXX_COMPILER=$MinGWDir\bin\g++.exe" "-DDNO_DEV_CORE=OFF" "-DDNO_DEPLOY_QT=OFF" `
-            "-DDNO_SPLIT_LAYOUT=ON" "-DDNO_PORTABLE=$portableFlag"
+            "-DDNO_SPLIT_LAYOUT=ON" "-DDNO_PORTABLE=$portableFlag" @(Get-DnoVulkanArgs)
     }
     Invoke-Step "Сборка клиента ($label)" { cmake --build $build --target dno-tool dno-tool-app }
 
