@@ -224,6 +224,23 @@ def common_prefix(results: list[TraceResult], network: str = "") -> list[dict]:
     return prefix
 
 
+def directly_attached(results: list[TraceResult], network: str = "") -> bool:
+    """Представители (кроме вероятных шлюзов) достигнуты первым хопом: сеть рядом с этим компьютером."""
+    if network:
+        net = ipaddress.ip_network(network, strict=False)
+        gateways = (
+            {str(net.network_address + 1), str(net.broadcast_address - 1)}
+            if net.prefixlen < 31
+            else set()
+        )
+        results = [r for r in results if r.destination not in gateways]
+    return (
+        len(results) >= 2
+        and all(r.reached and r.source and len(r.hops) == 1 for r in results)
+        and len({(r.source, r.method) for r in results}) == 1
+    )
+
+
 def trace_to_dict(result: TraceResult) -> dict:
     """Измерение для клиента: те же поля, попытки - вложенные словари."""
     data = asdict(result)
@@ -391,13 +408,29 @@ class TopologyScan:
                     break
         return alive, probes
 
-    def _identify_devices(self, initial: dict[str, tuple[ProbeResult, ...]], workers: int) -> None:
-        """Уточнить оборудование найденных узлов, сохраняя численную карту доступной."""
+    def _hop_facts(self, ip: str, timeout: int) -> Any:
+        """Транзитный адрес найден трассой без ping: эхо-ответ даёт TTL для классификации."""
+        icmp = ping_probe(ip, timeout, self._stop_event)
+        return collect_device_facts(ip, (icmp,), self._stop_event)
+
+    def _identify_devices(
+        self,
+        initial: dict[str, tuple[ProbeResult, ...]],
+        workers: int,
+        ping_timeout: int | None = None,
+    ) -> None:
+        """Уточнить оборудование найденных узлов, сохраняя численную карту доступной.
+
+        ping_timeout задаётся для адресов из трасс: у них ещё нет ответа ping.
+        """
         if not initial or self._stop_event.is_set():
             return
         self._post("phase_changed", "identify")
         self._post("status", f"Определение типов устройств: {len(initial)}")
-        jobs = ((ip, collect_device_facts, (ip, probes, self._stop_event), {}) for ip, probes in initial.items())
+        if ping_timeout is None:
+            jobs = ((ip, collect_device_facts, (ip, probes, self._stop_event), {}) for ip, probes in initial.items())
+        else:
+            jobs = ((ip, self._hop_facts, (ip, ping_timeout), {}) for ip in initial)
         self._post("progress", 0, len(initial))
         for done, (ip, facts) in enumerate(self._window(jobs, workers, "Карта сети (тип оборудования)"), 1):
             if not self._stop_event.is_set():
@@ -505,12 +538,15 @@ class TopologyScan:
                     for net, results in measurements.items():
                         results.sort(key=lambda r: ipaddress.IPv4Address(r.destination))
                         prefix = common_prefix(results, net)
+                        direct = not prefix and directly_attached(results, net)
                         self._post(
                             "status",
                             f"{net}: {len(results)} представителей; "
                             + (
                                 "согласованный префикс - гипотеза"
                                 if prefix
+                                else "сеть подключена напрямую"
+                                if direct
                                 else "недостаточная выборка или неоднородные пути"
                             ),
                         )
@@ -522,6 +558,8 @@ class TopologyScan:
                             prefix,
                             reason="hypothesis"
                             if prefix
+                            else "direct"
+                            if direct
                             else "insufficient_or_divergent_sample",
                             provenance="shared",
                             attempts=tuple(results),
@@ -559,7 +597,9 @@ class TopologyScan:
                     key=ipaddress.IPv4Address,
                 )
                 self._identify_devices(
-                    {ip: () for ip in self._seen_hop_ips - identified}, ping_workers
+                    {ip: () for ip in self._seen_hop_ips - identified},
+                    ping_workers,
+                    ping_timeout,
                 )
                 identified.update(self._seen_hop_ips)
                 dns_seen.update(names)

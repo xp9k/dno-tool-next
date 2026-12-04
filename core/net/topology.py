@@ -41,6 +41,8 @@ def source_ip_for_target(target: str, *, fallback: bool = True) -> str | None:
 
 IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 HOP_RE = re.compile(r"^\s*(\d+)\s+")
+# Единица времени ответа сразу после числа: это RTT, а не номер хопа.
+RTT_UNIT_RE = re.compile(r"(?:ms|мс)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -146,24 +148,34 @@ def decode_output(raw: bytes) -> str:
 
 
 def parse_hops(text: str) -> list[dict]:
-    """Сохранить повторения IP, молчащие TTL и терминальные ICMP-признаки."""
+    """Сохранить повторения IP, молчащие TTL и терминальные ICMP-признаки.
+
+    Строка хопа - только перевод строки: одиночный CR внутри строки (tracert под
+    нагрузкой) делил её надвое, и время ответа «10 ms» читалось как номер хопа 10.
+    Номер, за которым идёт единица времени, и номер не больше предыдущего - не новый
+    хоп: адрес такого продолжения достаётся молчавшему предыдущему хопу.
+    """
     hops = []
-    for line in text.splitlines():
+    for line in text.replace("\r\n", "\n").replace("\r", " ").split("\n"):
         match = HOP_RE.match(line)
         if not match:
             continue
         ttl = int(match[1])
-        if not 1 <= ttl <= 255:
-            continue
-        previous = hops[-1]["hop"] if hops else 0
-        for missing in range(previous + 1, ttl):
-            hops.append({"hop": missing, "ip": "", "hostname": "", "terminal": ""})
         addresses = []
         for value in IP_RE.findall(line):
             try:
                 addresses.append(str(ipaddress.IPv4Address(value)))
             except ValueError:
                 continue
+        previous = hops[-1]["hop"] if hops else 0
+        if RTT_UNIT_RE.match(line, match.end()) or ttl <= previous:
+            if hops and addresses and not hops[-1]["ip"]:
+                hops[-1]["ip"] = addresses[0]
+            continue
+        if not 1 <= ttl <= 255:
+            continue
+        for missing in range(previous + 1, ttl):
+            hops.append({"hop": missing, "ip": "", "hostname": "", "terminal": ""})
         terminal = re.search(r"!(?:H|N|X|P|S|F|V|C|\d+)", line)
         hops.append(
             {

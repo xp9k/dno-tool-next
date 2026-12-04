@@ -236,11 +236,24 @@ def _match_equipment(value: str | None) -> str | None:
     return None
 
 
+def _http_equipment(value: str | None) -> str | None:
+    """Явный тип из HTTP-заголовка Server.
+
+    Слово «server» здесь - сам веб-сервер («Web server» у Keenetic, «HTTP Server»
+    встроенных панелей), а не роль машины.
+    """
+    equipment = _match_equipment(value)
+    return None if equipment == TYPE_SERVER else equipment
+
+
 # Хостнейм-паттерны - порядок важен (узкие → общие).
 _HOSTNAME_RULES: list[tuple[re.Pattern, str]] = [
     (
         re.compile(
-            r"print|printer|hp-|canon|epson|kyocera|xerox|brother|lexmark|ricoh|sharp|konica",
+            r"print|printer|hp-|canon|epson|kyocera|xerox|brother|lexmark|ricoh|sharp|konica"
+            # Модели и сетевые карты принтеров в SNMP sysDescr.
+            r"|laserjet|officejet|deskjet|pagewide|designjet|jetdirect|multi-environment"
+            r"|imagerunner|workcentre|versalink|bizhub|ecosys|taskalfa|pantum|\bmfp\b",
             re.IGNORECASE,
         ),
         TYPE_PRINTER,
@@ -1068,8 +1081,8 @@ def classify_device_detailed(
         # тот же адаптер бывает у сервера, Mac и контроллера умного дома.
         explicit_role = any(
             _match_equipment(value)
-            for value in (hostname, http_server, snmp_description if use_port_signatures else None)
-        )
+            for value in (hostname, snmp_description if use_port_signatures else None)
+        ) or bool(_http_equipment(http_server))
         weight = _W_OUI
         if explicit_role and oui_type in (_OS_REFINABLE_CATEGORIES | {TYPE_LINUX, TYPE_WINDOWS}):
             weight = _W_PORTS_GENERIC
@@ -1098,10 +1111,23 @@ def classify_device_detailed(
     if ssh_banner:
         for pat, typ, reason in _SSH_BANNER_RULES:
             if pat.search(ssh_banner):
+                if typ == TYPE_AP_CISCO and not any(
+                    p.search(ssh_banner) for p in _CISCO_AP_BANNER_PATTERNS
+                ):
+                    # Тот же SSH у маршрутизаторов и коммутаторов IOS: Telnet,
+                    # DNS или SNMP - управление IOS, а не точка доступа.
+                    management = sorted(port_set & {_TELNET_PORT, _DNS_PORT, _SNMP_PORT})
+                    if management or snmp_description or any(
+                        p.search(ssh_banner) for p in _CISCO_ROUTER_BANNER_PATTERNS
+                    ):
+                        typ = TYPE_ROUTER
+                        reason = "SSH-баннер Cisco" + (
+                            f" + TCP {management} (управление IOS)" if management else ""
+                        )
                 _add(typ, _W_BANNER, reason)
                 break
     if http_server:
-        equipment = _match_equipment(http_server)
+        equipment = _http_equipment(http_server)
         if equipment:
             _add(equipment, _W_BANNER, "HTTP Server: явный тип устройства")
         for pat, typ, reason in (() if equipment else _HTTP_SERVER_RULES):
@@ -1116,7 +1142,9 @@ def classify_device_detailed(
         if category and category not in (TYPE_COMPUTER, TYPE_LINUX, TYPE_WINDOWS):
             _add(category, _W_BANNER, "SNMP sysDescr (UDP/161)")
         else:
-            _add(TYPE_NETWORK_DEVICE, _W_PORTS_GENERIC, "SNMP sysDescr (UDP/161)")
+            # Слабее категорийных портов: принтер с TTL 255 и SNMP иначе
+            # становился «Сетевым устройством».
+            _add(TYPE_NETWORK_DEVICE, _W_TTL_NETWORK, "SNMP sysDescr (UDP/161)")
 
     # --- Порты ---
     if use_port_signatures and port_set:
@@ -1262,6 +1290,11 @@ def classify_device_detailed(
                 os_evidence.items(),
                 key=lambda kv: (kv[1][0], -_TIE_PRIORITY.get(kv[0], 5)),
             )
+            # Один TTL не делает компьютером веб-панель или сетевое устройство:
+            # встроенная техника на Linux отвечает тем же TTL 64.
+            ttl_only = all(reason.startswith("TTL=") for reason in os_reasons)
+            if ttl_only and cat_type in (TYPE_WEB_DEVICE, TYPE_NETWORK_DEVICE) and cat_weight >= 1.0:
+                return _result(cat_type, cat_reasons_text)
             if os_weight >= 1.0:
                 os_reasons_text = ", ".join(os_reasons)
                 if cat_type not in (TYPE_UNKNOWN, "") and cat_weight >= 1.0:
