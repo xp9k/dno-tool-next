@@ -38,7 +38,7 @@ import json
 import logging
 import socket
 import threading
-from core.context import CtxThread
+from core.context import BindContextMiddleware, CtxThread
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -113,6 +113,8 @@ def create_node_app(runtime: Any, service: NodeService) -> FastAPI:
 
     app = FastAPI(title="DNO Tool Node API", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(NodeBodyLimitMiddleware)
+    # Задания, сведения и туннели ноды берут настройки SSH и учётные данные из контекста runtime.
+    app.add_middleware(BindContextMiddleware, ctx=runtime.ctx)
     jobs = WebJobManager(runtime._execution_threads,
                          lambda: load_web_config(runtime.settings_store).job_ttl_minutes)
     app.state.jobs = jobs

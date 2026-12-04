@@ -15,6 +15,7 @@ import random
 import socket
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -36,6 +37,8 @@ from core.web.uploads import MAX_UPLOAD_BYTES, TaskUploadStore
 log = logging.getLogger(__name__)
 
 THUMBNAIL_CONSUMER = "web"
+# Как часто поток живых статусов проверяет сессию и ревизию дерева хостов, с.
+LIVE_CHECK_SEC = 5.0
 VEYON_ICON_FEATURES = ("lock", "unlock", "powerdown", "reboot", "logoff", "lock_input", "unlock_input", "login",
                        "website", "start_app", "message", "power_on", "restart_service")
 DESKTOP_ICONS = (
@@ -666,6 +669,132 @@ def register_routes(app: FastAPI, runtime: Any, current_session: Callable) -> No
             raise HTTPException(422, "Слишком большой пакет для подсветки")
         return {"commands": await run_in_threadpool(highlight_commands, items)}
 
+    # --- Живые статусы ------------------------------------------------------------
+    #
+    # Страница подписывает выбранные хосты, а статусы берутся у службы проверок ядра (те же, что
+    # видит программа): изменения приходят сразу, без опроса по таймеру и без своего TCP-зонда.
+
+    live_lock = threading.Lock()
+    live_clients: set[LiveClient] = set()
+
+    def status_changed(iid: str, online: bool | None) -> None:
+        """Смена статуса в потоке проверок: только постановка в цикл событий страницы."""
+        with live_lock:
+            targets = [client for client in live_clients if iid in client.wanted]
+        for client in targets:
+            try:
+                client.loop.call_soon_threadsafe(client.offer, iid, online)
+            except RuntimeError:
+                pass  # цикл сервера уже закрыт
+
+    def status_service():
+        return getattr(runtime, "status", None)
+
+    def live_startup() -> None:
+        if status_service() is not None:
+            status_service().add_listener(status_changed)
+
+    def live_shutdown() -> None:
+        if status_service() is not None:
+            status_service().remove_listener(status_changed)
+
+    app.state.on_startup.append(live_startup)
+    app.state.on_shutdown.append(live_shutdown)
+
+    def known_statuses(iids: set[str]) -> dict[str, bool]:
+        snapshot = status_service().snapshot() if status_service() is not None else []
+        return {entry["iid"]: bool(entry["online"]) for entry in snapshot
+                if entry["iid"] in iids and entry.get("online") is not None}
+
+    @app.websocket("/ws/live")
+    async def ws_live(ws: WebSocket) -> None:
+        """Статусы подписанных хостов и признак изменения дерева хостов.
+
+        Сообщения страницы: {"type": "status", "iids": [...]} - заменить набор хостов,
+        {"type": "ping"}. Ответы: {"type": "status", "items": [{iid, online}], "full": bool}
+        (full - полный снимок набора), {"type": "hosts"} - дерево изменилось, {"type": "pong"}.
+        """
+        token = ws.cookies.get(COOKIE_NAME)
+        session = app.state.sessions.resolve(token)
+        # Закрытие до accept браузер видит как 1006: страница не отличила бы выход от обрыва.
+        await ws.accept()
+        if session is None or not origin_allowed(ws.headers, app.state.public_url()):
+            await ws.close(code=4401)
+            return
+        client = LiveClient(asyncio.get_running_loop())
+        client_id = "web:" + uuid.uuid4().hex
+        runtime.client_stream_opened(client_id)
+        with live_lock:
+            live_clients.add(client)
+        send_lock = asyncio.Lock()
+
+        async def send(message: dict[str, Any]) -> None:
+            async with send_lock:
+                await ws.send_text(json.dumps(message, ensure_ascii=False))
+
+        async def subscribe(raw: Any) -> None:
+            known = {h.get("iid") for h in runtime.store.hosts()}
+            iids = list(dict.fromkeys(i for i in raw if isinstance(i, str) and i in known))[:4096] \
+                if isinstance(raw, list) else []
+            client.wanted = frozenset(iids)
+            client.pending.clear()
+            await run_in_threadpool(runtime.set_status_subscription, client_id, iids)
+            statuses = known_statuses(client.wanted)
+            unknown = [iid for iid in iids if iid not in statuses]
+            if unknown and status_service() is not None:
+                # Новые хосты проверяются сразу, а не через случайную начальную задержку.
+                status_service().check_now(unknown)
+            await send({"type": "status", "full": True,
+                        "items": [{"iid": iid, "online": online} for iid, online in statuses.items()]})
+
+        async def receive() -> None:
+            while True:
+                try:
+                    message = json.loads(await ws.receive_text())
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get("type") == "status":
+                    await subscribe(message.get("iids"))
+                elif message.get("type") == "ping":
+                    await send({"type": "pong"})
+
+        async def push() -> None:
+            revision = runtime.store.revision
+            while True:
+                try:
+                    await asyncio.wait_for(client.wake.wait(), LIVE_CHECK_SEC)
+                except TimeoutError:
+                    pass
+                client.wake.clear()
+                # Выход, смена пароля или удаление пользователя закрывают поток.
+                if app.state.sessions.resolve(token) is None:
+                    await ws.close(code=4401)
+                    return
+                if runtime.store.revision != revision:
+                    revision = runtime.store.revision
+                    await send({"type": "hosts"})
+                if client.pending:
+                    items = [{"iid": iid, "online": online} for iid, online in client.pending.items()
+                             if iid in client.wanted]
+                    client.pending.clear()
+                    if items:
+                        await send({"type": "status", "full": False, "items": items})
+
+        tasks = [asyncio.create_task(receive()), asyncio.create_task(push())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            with live_lock:
+                live_clients.discard(client)
+            await run_in_threadpool(runtime.client_stream_closed, client_id)
+
     # --- Терминал -------------------------------------------------------------
 
     @app.websocket("/ws/terminal/{iid}")
@@ -1063,6 +1192,23 @@ def register_routes(app: FastAPI, runtime: Any, current_session: Callable) -> No
             await stop_subscription()
             await out_queue.put(None)
             await sender_task
+
+class LiveClient:
+    """Поток живых статусов одной страницы: набор хостов и ещё не отправленные изменения."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        # Читается из потока проверок: замена целиком, без изменения на месте.
+        self.wanted: frozenset[str] = frozenset()
+        self.pending: dict[str, bool | None] = {}
+        self.wake = asyncio.Event()
+
+    def offer(self, iid: str, online: bool | None) -> None:
+        """В цикле событий: изменения одного хоста схлопываются до последнего."""
+        if iid in self.wanted:
+            self.pending[iid] = online
+            self.wake.set()
+
 
 def close_reason(text: str, limit: int = 120) -> str:
     """Причина закрытия WebSocket не длиннее кадра закрытия (125 байт UTF-8)."""

@@ -6,6 +6,7 @@
     const { message: errorMessage, normalize: normalizeError } = window.DNOWebErrors;
     const el = D.element;
     const tools = new Map();
+    const LOGIN_HINT = 'Войдите в систему, чтобы работать с инструментом';
     const states = { open: 'Ответ', closed: 'Закрыт', timeout: 'Таймаут', unreachable: 'Недоступен', error: 'Ошибка', no_reply: 'Нет ответа', cancelled: 'Остановлено' };
 
     async function request(path, options = {}) {
@@ -56,7 +57,7 @@
         text.append(el('h2', '', title), el('p', '', subtitle));
         intro.append(text);
         if (tag) intro.append(el('span', 'tool-tag', tag));
-        const status = el('div', 'tool-status', 'Войдите в систему для работы с инструментом');
+        const status = el('div', 'tool-status', LOGIN_HINT);
         status.setAttribute('role', 'status');
         status.setAttribute('aria-live', 'polite');
         content.append(intro);
@@ -203,7 +204,9 @@
 
     function activate(tool) {
         if (A.authenticated() && D.visible(tool.id)) tool.refresh();
-        else { tool.stop(); if (!A.authenticated()) tool.message('Войдите в систему через кнопку в верхней панели'); }
+        else { tool.stop(); if (!A.authenticated()) tool.message(LOGIN_HINT); }
+        // После входа подсказка о входе не остаётся в окнах, которые ещё не открывали.
+        if (A.authenticated() && tool.status.textContent === LOGIN_HINT) tool.message('');
     }
     window.addEventListener('dno:window', event => {
         const tool = tools.get(event.detail.id);

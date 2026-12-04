@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
     <link rel="icon" href="favicon.ico">
     <title>DNO Tool - Веб-управление</title>
-    <link rel="stylesheet" href="styles.css?v=46">
-    <link rel="stylesheet" href="desktop.css?v=25">
+    <link rel="stylesheet" href="styles.css?v=47">
+    <link rel="stylesheet" href="desktop.css?v=26">
     <link rel="stylesheet" href="lib/xterm.css?v=1">
 </head>
 <body>
@@ -15,7 +15,6 @@
     <div id="dnoTooltip" class="hidden"></div>
     <header class="app-header">
         <div class="brand">
-            <button id="menuToggleBtn" class="btn btn-icon menu-toggle" data-tip="Устройства" aria-label="Устройства">☰</button>
             <span class="logo">⚙</span>
             <h1>DNO Tool <span id="version" class="version"></span></h1>
         </div>
@@ -24,9 +23,6 @@
             <span id="authStatus" class="auth-status">Не авторизован</span>
         </div>
     </header>
-
-    <!-- Затемнение для off-canvas drawer дерева (мобильная версия) -->
-    <div id="drawerOverlay" class="drawer-overlay"></div>
 
     <!-- Модальное окно входа -->
     <div id="loginModal" class="modal hidden">
@@ -55,53 +51,71 @@
         </div>
     </div>
 
-    <main class="main-layout">
-        <!-- Левая панель: дерево хостов (off-canvas drawer на мобильном) -->
+    <main class="main-layout" id="mainLayout" data-pane="hosts">
+        <!-- Мини-вкладки: на компьютере переключают левую панель (хосты и задачи),
+             на телефоне - весь экран окна (ещё выбранные устройства и результат). -->
+        <nav class="pane-tabs" id="paneTabs" role="tablist" aria-label="Разделы">
+            <button type="button" class="pane-tab" role="tab" data-pane="hosts" id="tabHosts" aria-controls="hostsPane">
+                <svg class="pane-tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+                <span class="pane-tab-label">Хосты</span>
+                <span class="pane-count" id="tabHostsCount" hidden>0</span>
+            </button>
+            <button type="button" class="pane-tab" role="tab" data-pane="tasks" id="tabTasks" aria-controls="tasksPane">
+                <svg class="pane-tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 5l1.5 1.5L4 8M4 11l1.5 1.5L4 14M4 17l1.5 1.5L4 20"/></svg>
+                <span class="pane-tab-label">Задачи</span>
+                <span class="pane-dot" id="tabTasksDot" hidden></span>
+            </button>
+            <button type="button" class="pane-tab pane-tab-mobile" role="tab" data-pane="devices" id="tabDevices" aria-controls="topPane">
+                <svg class="pane-tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+                <span class="pane-tab-label">Выбранные</span>
+                <span class="pane-count" id="tabDevicesCount" hidden>0</span>
+            </button>
+            <button type="button" class="pane-tab pane-tab-mobile" role="tab" data-pane="results" id="tabResults" aria-controls="bottomPane">
+                <svg class="pane-tab-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>
+                <span class="pane-tab-label">Результат</span>
+                <span class="pane-dot" id="tabResultsDot" hidden></span>
+            </button>
+        </nav>
+
+        <!-- Левая панель: дерево хостов или дерево задач -->
         <section class="panel tree-panel" id="treePanel">
-            <div class="panel-header">
-                <h2>Устройства</h2>
-                <div class="panel-actions">
-                    <button id="expandAllBtn" class="btn btn-icon" data-tip="Развернуть всё">⊕</button>
-                    <button id="collapseAllBtn" class="btn btn-icon" data-tip="Свернуть всё">⊖</button>
-                    <button id="refreshHostsBtn" class="btn btn-icon" data-tip="Обновить">⟳</button>
-                    <button id="drawerCloseBtn" class="btn btn-icon drawer-close" data-tip="Закрыть">✕</button>
+            <div class="side-pane" id="hostsPane" role="tabpanel" aria-labelledby="tabHosts">
+                <div class="pane-toolbar">
+                    <input type="search" id="hostSearch" class="pane-search" placeholder="Поиск устройств" aria-label="Поиск устройств" autocomplete="off">
+                    <button id="expandAllBtn" class="btn btn-icon btn-ghost" data-tip="Развернуть всё" aria-label="Развернуть всё">⊕</button>
+                    <button id="collapseAllBtn" class="btn btn-icon btn-ghost" data-tip="Свернуть всё" aria-label="Свернуть всё">⊖</button>
+                    <button id="refreshHostsBtn" class="btn btn-icon btn-ghost" data-tip="Обновить" aria-label="Обновить список устройств">⟳</button>
+                </div>
+                <div id="hostTree" class="tree-view"></div>
+                <div class="panel-footer">
+                    <span id="selectedCount">Выбрано: 0</span>
                 </div>
             </div>
-            <div class="tree-search">
-                <input type="text" id="hostSearch" placeholder="Поиск устройств...">
-            </div>
-            <div id="hostTree" class="tree-view"></div>
-            <div class="panel-footer">
-                <span id="selectedCount">Выбрано: 0</span>
+            <div class="side-pane" id="tasksPane" role="tabpanel" aria-labelledby="tabTasks">
+                <div class="pane-toolbar">
+                    <input type="search" id="taskSearch" class="pane-search" placeholder="Поиск задач" aria-label="Поиск задач" autocomplete="off">
+                    <button id="taskExpandAllBtn" class="btn btn-icon btn-ghost" data-tip="Развернуть всё" aria-label="Развернуть всё">⊕</button>
+                    <button id="taskCollapseAllBtn" class="btn btn-icon btn-ghost" data-tip="Свернуть всё" aria-label="Свернуть всё">⊖</button>
+                </div>
+                <div id="taskTree" class="tree-view task-tree"></div>
             </div>
         </section>
 
-        <!-- Вертикальный разделитель между деревом хостов и правой панелью -->
+        <!-- Вертикальный разделитель между левой и правой панелями -->
         <div class="splitter splitter-v" id="vSplitter" data-tip="Перетащите для изменения размера"></div>
 
         <!-- Правая панель -->
         <section class="panel right-panel">
-            <!-- Панель команд: combobox задач с выпадающим деревом -->
+            <!-- Запуск: выбранная задача, сведения о ней и выполнение -->
             <div class="command-bar">
-                <span class="command-label">Задача:</span>
-                <div class="task-row">
-                    <div class="task-combobox" id="taskCombobox">
-                        <div class="task-combobox-input placeholder" id="taskComboboxInput">Выберите задачу...</div>
-                        <span class="task-combobox-caret">▾</span>
-                        <div class="task-popup hidden" id="taskPopup">
-                        <div class="task-popup-bar">
-                            <button id="taskPopupCloseBtn" class="btn btn-icon task-popup-close" data-tip="Закрыть">✕</button>
-                            <div class="task-popup-search">
-                                <input type="text" id="taskSearch" placeholder="Поиск задач...">
-                            </div>
-                            <button id="taskExpandAllBtn" class="btn btn-icon" data-tip="Развернуть всё">⊕</button>
-                            <button id="taskCollapseAllBtn" class="btn btn-icon" data-tip="Свернуть всё">⊖</button>
-                        </div>
-                            <div id="taskTree" class="task-popup-tree"></div>
-                        </div>
-                    </div>
-                    <button id="taskInfoBtn" class="btn btn-secondary" data-tip="Информация о задаче">ℹ</button>
-                </div>
+                <button type="button" class="task-chip" id="taskChip" aria-label="Выбрать задачу">
+                    <span class="task-chip-icon" aria-hidden="true">▶</span>
+                    <span class="task-chip-text">
+                        <span class="task-chip-path" id="taskChipPath">Задача</span>
+                        <span class="task-chip-name placeholder" id="taskChipName">Не выбрана</span>
+                    </span>
+                </button>
+                <button id="taskInfoBtn" class="btn btn-icon btn-ghost" data-tip="Информация о задаче" aria-label="Информация о задаче">ℹ</button>
                 <div class="execute-wrap">
                     <button id="executeBtn" class="btn btn-primary">Выполнить</button>
                 </div>
@@ -176,7 +190,7 @@
                         </div>
                     </div>
                     <div class="panel-actions">
-                        <button id="clearResultsBtn" class="btn btn-icon" data-tip="Очистить">✕</button>
+                        <button id="clearResultsBtn" class="btn btn-icon btn-ghost" data-tip="Очистить" aria-label="Очистить результаты">✕</button>
                     </div>
                 </div>
                 <div id="resultsArea" class="results-area">
@@ -201,11 +215,11 @@
     <div id="toastContainer" class="toast-container"></div>
 
     <script src="network-errors.js?v=1"></script>
-    <script src="app.js?v=52"></script>
+    <script src="app.js?v=53"></script>
     <script src="desktop-wallpaper.js?v=1"></script>
     <script src="desktop-layout.js?v=1"></script>
-    <script src="desktop.js?v=8"></script>
-    <script src="desktop-tools.js?v=8"></script>
+    <script src="desktop.js?v=9"></script>
+    <script src="desktop-tools.js?v=9"></script>
     <script src="desktop-network.js?v=10"></script>
     <script src="desktop-cameras.js?v=12"></script>
     <script src="lib/xterm.min.js?v=1"></script>

@@ -352,7 +352,7 @@
     function updateAuthUI() {
         if (!state.user) {
             updateThumbTimer();
-            updateStatusTimer();
+            Live.stop();
         }
         window.dispatchEvent(new CustomEvent('dno:auth', { detail: { authenticated: !!state.user } }));
         if (state.user) {
@@ -495,8 +495,15 @@
             const data = await api('/api/hosts');
             state.hostsTree = Array.isArray(data) ? data : [];
             state.hostsByIid = new Map();
-            state.hostStatuses = {}; // сброс кэша: дерево могло измениться
             collectHostInfo(state.hostsTree, '');
+            // Удалённые хосты уходят из выбора и кэша статусов, остальные сохраняют статус:
+            // живой поток прислал бы его снова только при изменении.
+            for (const iid of Object.keys(state.hostStatuses)) {
+                if (!state.hostsByIid.has(iid)) delete state.hostStatuses[iid];
+            }
+            const before = state.selectedHosts.size;
+            state.selectedHosts = new Set([...state.selectedHosts].filter(iid => state.hostsByIid.has(iid)));
+            if (state.selectedHosts.size !== before) saveSelectedHosts();
             renderHosts(state.hostsTree);
             return true;
         } catch (e) {
@@ -601,16 +608,37 @@
     }
 
     // ===== Рендер дерева хостов (с рекурсивным выбором) =====
+    // Путь папки в дереве (имена от корня): по нему раскрытые папки переживают перечитывание.
+    function folderPath(item) {
+        const names = [item.querySelector('.label')?.textContent || ''];
+        let wrap = item.parentElement;
+        while (wrap?.classList.contains('tree-children')) {
+            const folder = wrap.previousElementSibling;
+            names.unshift(folder?.querySelector('.label')?.textContent || '');
+            wrap = folder?.parentElement;
+        }
+        return names.join('\n');
+    }
+
     function renderHosts(tree) {
         const root = $('hostTree');
+        const expanded = new Set([...root.querySelectorAll('.tree-item.folder:not(.collapsed)')].map(folderPath));
         root.innerHTML = '';
         if (!tree || !tree.length) {
             root.appendChild(el('div', 'empty-state', 'Нет устройств. Импортируйте через приложение.'));
             return;
         }
         for (const node of tree) buildHostNode(node, root);
+        if (expanded.size) {
+            root.querySelectorAll('.tree-item.folder').forEach(folder => {
+                if (!expanded.has(folderPath(folder))) return;
+                folder.classList.remove('collapsed');
+                folder.nextElementSibling?.classList.remove('hidden');
+            });
+        }
         syncAllFolderCheckboxes();
         updateSelectedCount();
+        applyHostSearch($('hostSearch').value);
     }
 
     function buildHostNode(node, parentEl) {
@@ -830,23 +858,10 @@
 
     function renderSelectedList() {
         renderSelectedListView();
-        // Запуск/остановка таймеров автообновления
-        updateThumbTimer();
-        updateStatusTimer();
-        // Немедленный первичный batch статусов (не ждать 15с до первого тика).
-        // Запускается ТОЛЬКО в режиме icons - там это и видно (раскраска иконок).
-        // Немедленный первичный зонд: статус для list/icons, миниатюры для thumbs.
-        // SSE отдаёт результаты по мере готовности (as_completed) - иконки/миниатюры
-        // появляются постепенно, видна скорость опроса (web.thread_count).
-        if (state.selectedHosts.size && (state.viewMode === 'list' || state.viewMode === 'icons')) {
-            streamProbe(false);
-        }
-        if (state.selectedHosts.size && state.viewMode === 'thumbs') {
-            // Если Veyon-миниатюры доступны - зонд с миниатюрами (wantThumb=true).
-            // Если нет - обычный пинг-зонд (wantThumb=false), чтобы хотя бы
-            // покрасить иконки статусов (online/offline) в режиме миниатюр.
-            streamProbe(state.thumbnailsAvailable);
-        }
+        // Статусы приходят живым потоком; набор хостов подписывается заново при изменении.
+        Live.sync();
+        // Миниатюры: первый кадр сразу, дальше по таймеру.
+        updateThumbTimer(true);
     }
 
     // Рендер выбранных устройств, сгруппированных по родительским папкам.
@@ -977,6 +992,7 @@
             resetTreeIconToDefault(iid);
             renderSelectedList();
             updateSelectedCount();
+            saveSelectedHosts();
         });
         item.appendChild(remove);
 
@@ -1131,6 +1147,17 @@
                 item.src = cached;
             } else {
                 item.src = `/api/icon/${encodeURIComponent(iid)}?${q}&s=${s}&t=${Date.now()}`;
+            }
+        }
+        if (state.viewMode === 'thumbs') {
+            // Без кадра плитка показывает значок состояния: он следует за статусом хоста.
+            const card = $('selectedList').querySelector(`.device-item[data-iid="${CSS.escape(iid)}"]`);
+            const badge = card?.querySelector('.thumb-status-icon');
+            const s = online ? 'online' : 'offline';
+            if (badge) badge.src = state.svgCache[s] || `/api/icon/${encodeURIComponent(iid)}?${q}&s=${s}`;
+            const img = card?.querySelector('.thumb-wrap img.thumb-img');
+            if (img && (img.classList.contains('is-placeholder') || !img.dataset.blobUrl)) {
+                setThumbnailPlaceholder(img, iid, !online ? 'offline' : state.hostBackendOk[iid] === false ? 'veyon_down' : 'online');
             }
         }
         updateTreeStatusIcon(iid, online);
@@ -1577,53 +1604,98 @@
         state.thumbTimer = setTimeout(tick, immediate ? 0 : interval);
     }
 
-    // Автообновление иконок статуса (online/offline) в режимах «список» и «иконки».
-    // Один SSE-зонд /api/hosts/probe (thumbnail=false) - сервер оркеструет
-    // параллельные TCP-пинги и отдаёт результаты по мере готовности.
-    // Дедуп: повторно используем streamProbe с его AbortController -
-    // если предыдущий зонд ещё в полёте, он отменяется, освобождая соединение.
-    function updateStatusTimer() {
-        if (state.statusTimer) {
-            clearTimeout(state.statusTimer);
-            state.statusTimer = null;
+    // ===== Живые статусы (/ws/live) =====
+    // Статусы выбранных хостов присылает служба проверок ядра (те же, что у программы):
+    // снимок при подписке и изменения сразу по мере проверок. Поток не зависит от видимости
+    // окна и таймеров страницы, после обрыва переподключается сам.
+    const Live = {
+        ws: null,
+        timer: null,
+        backoff: 1000,
+        sentKey: null,
+
+        start() {
+            if (!state.user || this.ws) return;
+            clearTimeout(this.timer);
+            this.timer = null;
+            const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+            this.ws = ws;
+            this.sentKey = null;
+            ws.onopen = () => {
+                if (this.ws !== ws) return;
+                this.backoff = 1000;
+                this.sync();
+            };
+            ws.onmessage = event => {
+                if (this.ws !== ws) return;
+                let message;
+                try { message = JSON.parse(event.data); } catch { return; }
+                if (message.type === 'status') applyLiveStatuses(message.items || [], !!message.full);
+                else if (message.type === 'hosts') reloadHostsLive();
+            };
+            ws.onclose = event => {
+                if (this.ws !== ws) return;
+                this.ws = null;
+                if (event.code === 4401) { sessionLost(); return; }
+                if (!state.user) return;
+                // Обрыв: повтор с растущей паузой, сервер мог перезапуститься.
+                this.timer = setTimeout(() => this.start(), this.backoff);
+                this.backoff = Math.min(this.backoff * 2, 15000);
+            };
+        },
+
+        stop() {
+            clearTimeout(this.timer);
+            this.timer = null;
+            const ws = this.ws;
+            this.ws = null;
+            this.sentKey = null;
+            if (ws) try { ws.close(); } catch { /* уже закрыт */ }
+        },
+
+        // Подписать текущий выбор; повтор того же набора не отправляется.
+        sync() {
+            if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+            const iids = Array.from(state.selectedHosts);
+            const key = iids.slice().sort().join('\n');
+            if (key === this.sentKey) return;
+            this.sentKey = key;
+            this.ws.send(JSON.stringify({ type: 'status', iids }));
+        },
+
+        // Снимок заново (после перечитывания дерева иконки построены без статусов).
+        resync() {
+            this.sentKey = null;
+            this.sync();
+        },
+    };
+
+    function applyLiveStatuses(items, full) {
+        for (const item of items) {
+            if (!item || typeof item.iid !== 'string' || !state.selectedHosts.has(item.iid)) continue;
+            if (item.online === null || item.online === undefined) resetTreeIconToDefault(item.iid);
+            else updateOneStatusIcon(item.iid, !!item.online);
         }
-        // Статусы (online/offline) обновляются в режимах list и icons, а также
-        // в режиме thumbs когда Veyon-миниатюры недоступны - чтобы иконки миниатюр
-        // покрашались по реальному статусу хостов. При доступных миниатюрах
-        // thumbs статусы обновляет updateThumbTimer (тот же SSE-зонд).
-        const statusMode = state.viewMode === 'list' || state.viewMode === 'icons'
-            || (state.viewMode === 'thumbs' && !state.thumbnailsAvailable);
-        if (!devicesVisible() || !state.user || !statusMode) return;
-        if (!state.selectedHosts.size) return;
+        if (full && state.onlineOnly) scheduleOnlineOnlyRebuild();
+    }
 
-        const STATUS_INTERVAL = 15000; // 15 сек - статусы меняются реже миниатюр
-        const modeOk = () => devicesVisible() && !!state.user && (state.viewMode === 'list' || state.viewMode === 'icons'
-            || (state.viewMode === 'thumbs' && !state.thumbnailsAvailable));
-
-        const tick = async () => {
-            state.statusTimer = null;
-            if (!modeOk()) return;
-            if (!state.selectedHosts.size) return;
-            // Сервер недоступен - пропускаем тик, не спам запросами.
-            if (state.wasDown) {
-                if (modeOk() && state.selectedHosts.size) {
-                    state.statusTimer = setTimeout(tick, STATUS_INTERVAL);
-                }
-                return;
+    // Дерево хостов изменили в программе: перечитать, выбор и статусы сохраняются.
+    let _hostsReloadTimer = null;
+    function reloadHostsLive() {
+        clearTimeout(_hostsReloadTimer);
+        _hostsReloadTimer = setTimeout(async () => {
+            _hostsReloadTimer = null;
+            if (await loadHosts()) {
+                renderSelectedList();
+                Live.resync();
             }
-            await streamProbe(false);
-            // Планируем следующий цикл (даже если зонд отменили - следующий
-            // тик запустит новый с актуальным списком хостов).
-            if (modeOk() && state.selectedHosts.size) {
-                state.statusTimer = setTimeout(tick, STATUS_INTERVAL);
-            }
-        };
-
-        state.statusTimer = setTimeout(tick, STATUS_INTERVAL);
+        }, 300);
     }
 
     function updateSelectedCount() {
         $('selectedCount').textContent = `Выбрано: ${state.selectedHosts.size}`;
+        updatePaneBadges();
     }
 
     // ===== Рендер дерева задач (в выпадающем popup) =====
@@ -1694,40 +1766,79 @@
                     localStorage.setItem('dno-tool_selected_task', state.selectedTask.iid || '');
                 } catch { /* ignore */ }
                 updateTaskCombobox();
-                closeTaskPopup();
             });
 
             parentEl.appendChild(item);
         }
     }
 
-    // ===== Combobox задач: open/close popup =====
-    function openTaskPopup() {
-        $('taskPopup').classList.remove('hidden');
-        $('taskCombobox').classList.add('open');
-        // Фокус на поиск
-        setTimeout(() => $('taskSearch').focus(), 0);
+    // ===== Мини-вкладки окна: хосты, задачи, выбранные устройства, результат =====
+    // На компьютере вкладки переключают левую панель (хосты или задачи), правая видна всегда;
+    // на телефоне экран один, поэтому есть ещё вкладки выбранных устройств и результата.
+    const PANES = ['hosts', 'tasks', 'devices', 'results'];
+
+    function currentPane() {
+        const pane = $('mainLayout').dataset.pane;
+        // Вкладки правой панели на компьютере не показываются: слева остаются хосты.
+        if (!isMobile() && (pane === 'devices' || pane === 'results')) return 'hosts';
+        return PANES.includes(pane) ? pane : 'hosts';
     }
 
-    function closeTaskPopup() {
-        $('taskPopup').classList.add('hidden');
-        $('taskCombobox').classList.remove('open');
+    function setPane(pane, { focus = false } = {}) {
+        if (!PANES.includes(pane)) pane = 'hosts';
+        $('mainLayout').dataset.pane = pane;
+        try { localStorage.setItem('dno-tool_pane', pane); } catch { /* ignore */ }
+        syncPaneTabs();
+        if (pane === 'results') $('tabResultsDot').hidden = true;
+        if (focus && pane === 'tasks') setTimeout(() => $('taskSearch').focus(), 0);
+        if (focus && pane === 'hosts') setTimeout(() => $('hostSearch').focus(), 0);
     }
 
-    function toggleTaskPopup() {
-        if ($('taskPopup').classList.contains('hidden')) openTaskPopup();
-        else closeTaskPopup();
+    function syncPaneTabs() {
+        const active = currentPane();
+        document.querySelectorAll('#paneTabs .pane-tab').forEach(tab => {
+            const selected = tab.dataset.pane === active;
+            tab.classList.toggle('active', selected);
+            tab.setAttribute('aria-selected', String(selected));
+            tab.tabIndex = selected ? 0 : -1;
+        });
+    }
+
+    // Счётчики на вкладках: выбранные устройства, выбранная задача, новые результаты.
+    function updatePaneBadges() {
+        const count = state.selectedHosts.size;
+        for (const id of ['tabHostsCount', 'tabDevicesCount']) {
+            $(id).textContent = String(count);
+            $(id).hidden = count === 0;
+        }
+        $('tabTasksDot').hidden = !state.selectedTask;
+    }
+
+    // Отметка новых результатов на вкладке телефона: только ход задания, запущенного с этой
+    // страницы (повтор прежних заданий при открытии новым не считается).
+    function markResultsUpdated() {
+        if (state.running && isMobile() && currentPane() !== 'results') $('tabResultsDot').hidden = false;
     }
 
     function updateTaskCombobox() {
-        const input = $('taskComboboxInput');
+        const name = $('taskChipName');
+        const path = $('taskChipPath');
+        const chip = $('taskChip');
         if (state.selectedTask) {
-            input.textContent = state.selectedTask.path;
-            input.classList.remove('placeholder');
+            const parts = state.selectedTask.path.split(' → ');
+            name.textContent = state.selectedTask.name;
+            name.classList.remove('placeholder');
+            path.textContent = parts.length > 1 ? parts.slice(0, -1).join(' / ') : 'Задача';
+            chip.dataset.tip = state.selectedTask.path;
+            chip.setAttribute('aria-label', `Задача: ${state.selectedTask.path}. Выбрать другую`);
         } else {
-            input.textContent = 'Выберите задачу...';
-            input.classList.add('placeholder');
+            name.textContent = 'Выберите задачу';
+            name.classList.add('placeholder');
+            path.textContent = 'Задача';
+            delete chip.dataset.tip;
+            chip.setAttribute('aria-label', 'Выбрать задачу');
         }
+        updatePaneBadges();
     }
 
     // ===== Информация о задаче =====
@@ -2195,6 +2306,8 @@
         for (const iid of request.hosts) {
             addResultCard(iid, 'pending', 'Ожидание');
         }
+        // На телефоне ход выполнения виден только на своей вкладке.
+        if (isMobile()) setPane('results');
 
         state.ws.send(JSON.stringify({
             action: 'execute',
@@ -2356,6 +2469,7 @@
         if (output != null) {
             setResultOutput(r, output);
         }
+        markResultsUpdated();
     }
 
     function appendProgress(iid, chunk) {
@@ -3329,19 +3443,6 @@
         scheduleOnlineOnlyRebuild();
     }
 
-    // ===== Off-canvas drawer дерева (мобильная версия) =====
-    function openDrawer() {
-        $('treePanel').classList.add('open');
-        $('drawerOverlay').classList.add('show');
-    }
-    function closeDrawer() {
-        $('treePanel').classList.remove('open');
-        $('drawerOverlay').classList.remove('show');
-    }
-    function toggleDrawer() {
-        if ($('treePanel').classList.contains('open')) closeDrawer();
-        else openDrawer();
-    }
     function isMobile() {
         return window.matchMedia('(max-width: 820px)').matches;
     }
@@ -3353,10 +3454,26 @@
             if (state.user) logout(); else location.replace('/login.html');
         });
 
-        // Drawer (мобильный)
-        $('menuToggleBtn').addEventListener('click', toggleDrawer);
-        $('drawerCloseBtn').addEventListener('click', closeDrawer);
-        $('drawerOverlay').addEventListener('click', closeDrawer);
+        // Мини-вкладки: щелчок и стрелки клавиатуры (как у вкладок по WAI-ARIA)
+        const tabs = $('paneTabs');
+        tabs.addEventListener('click', event => {
+            const tab = event.target.closest('.pane-tab');
+            if (tab) setPane(tab.dataset.pane);
+        });
+        tabs.addEventListener('keydown', event => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            const visible = [...tabs.querySelectorAll('.pane-tab')].filter(tab => tab.offsetParent !== null);
+            const index = visible.findIndex(tab => tab.classList.contains('active'));
+            let next = index;
+            if (event.key === 'ArrowLeft') next = (index - 1 + visible.length) % visible.length;
+            else if (event.key === 'ArrowRight') next = (index + 1) % visible.length;
+            else if (event.key === 'Home') next = 0;
+            else next = visible.length - 1;
+            event.preventDefault();
+            setPane(visible[next].dataset.pane);
+            visible[next].focus();
+        });
+        $('taskChip').addEventListener('click', () => setPane('tasks', { focus: !isMobile() }));
         document.addEventListener('click', event => {
             if (!event.target.closest('.device-item')) {
                 $('selectedList').querySelectorAll('.actions-open').forEach(node => node.classList.remove('actions-open'));
@@ -3390,28 +3507,10 @@
             }
         });
 
-        // Combobox задач: открыть/закрыть попап по клику на input
-        $('taskComboboxInput').addEventListener('click', toggleTaskPopup);
-        // Закрытие попапа кликом вне его (на десктопе; на мобильном - fullscreen, вне некуда)
-        document.addEventListener('click', (e) => {
-            const popup = $('taskPopup');
-            if (popup.classList.contains('hidden')) return;
-            const box = $('taskCombobox');
-            if (!box.contains(e.target)) closeTaskPopup();
-        });
-        // Escape закрывает попап
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') {
-                closeTaskPopup();
-                closeDrawer();
-            }
-        });
-        // Поиск в попапе не должен закрывать его
-        $('taskSearch').addEventListener('click', (e) => e.stopPropagation());
-        $('taskExpandAllBtn').addEventListener('click', (e) => { e.stopPropagation(); expandAll('#taskTree'); });
-        $('taskCollapseAllBtn').addEventListener('click', (e) => { e.stopPropagation(); collapseAll('#taskTree'); });
+        // Дерево задач
+        $('taskExpandAllBtn').addEventListener('click', () => expandAll('#taskTree'));
+        $('taskCollapseAllBtn').addEventListener('click', () => collapseAll('#taskTree'));
         $('taskSearch').addEventListener('input', (e) => applyTaskSearch(e.target.value));
-        $('taskPopupCloseBtn').addEventListener('click', (e) => { e.stopPropagation(); closeTaskPopup(); });
 
         // Дерево хостов
         $('expandAllBtn').addEventListener('click', () => expandAll('#hostTree'));
@@ -3481,8 +3580,9 @@
         // Деревья нужны для восстановления выбора и не должны ждать медленную проверку Veyon;
         // комплекты иконок - до первого рендера, иначе каждая иконка грузится отдельным запросом.
         await Promise.all([loadHosts(), loadCommands(), loadIconSet(), loadVeyonIconSet()]);
-        // Восстановление выбранных хостов (после рендера дерева).
+        // Восстановление выбранных хостов (после рендера дерева) и живые статусы для них.
         await restoreSelectedHosts();
+        Live.start();
         // Восстановление выбранной задачи (после рендера дерева задач).
         restoreSelectedTask();
         await Promise.all([loadVersion(), loadVeyonStatus()]);
@@ -3765,26 +3865,21 @@
         document.addEventListener('touchend', onEnd);
     }
 
-    // Вертикальный перетаскиваемый разделитель между деревом хостов и правой
-    // панелью. Меняет ширину tree-panel в диапазоне 240..600px, сохраняет
-    // пропорцию в localStorage (dno-tool_split_tree_w, px).
+    // Вертикальный перетаскиваемый разделитель между левой и правой панелями.
+    // Меняет ширину левой панели в диапазоне 220..600px, сохраняет её в
+    // localStorage (dno-tool_split_tree_w, px).
     function initVSplitter() {
         const splitter = $('vSplitter');
         const tree = document.querySelector('.tree-panel');
         const layout = document.querySelector('.main-layout');
         if (!splitter || !tree || !layout) return;
 
-        const MIN_W = 240;
+        const MIN_W = 220;
         const MAX_W = 600;
 
-        // Восстановление сохранённой ширины (только на десктопе).
-        if (!isMobile()) {
-            const saved = parseInt(localStorage.getItem('dno-tool_split_tree_w'), 10);
-            if (saved && saved >= MIN_W && saved <= MAX_W) {
-                tree.style.width = saved + 'px';
-                layout.style.gridTemplateColumns = `${saved}px 6px 1fr`;
-            }
-        }
+        // Ширина левой панели - переменная сетки: на телефоне сетки нет, и она не мешает.
+        const saved = parseInt(localStorage.getItem('dno-tool_split_tree_w'), 10);
+        if (saved && saved >= MIN_W && saved <= MAX_W) layout.style.setProperty('--side-width', `${saved}px`);
 
         let dragging = false;
         let startX = 0;
@@ -3806,8 +3901,7 @@
             const x = (e.touches ? e.touches[0].clientX : e.clientX);
             const delta = x - startX;
             const newW = Math.max(MIN_W, Math.min(MAX_W, startW + delta));
-            tree.style.width = newW + 'px';
-            layout.style.gridTemplateColumns = `${newW}px 6px 1fr`;
+            layout.style.setProperty('--side-width', `${newW}px`);
         };
 
         const onEnd = () => {
@@ -3851,20 +3945,31 @@
         initVSplitter();
         initVncModalEvents();
         Tip.init();
-        // Сбросить инлайн-стили сплиттеров при переходе мобильный↔десктоп
+        // Пропорции разделителя - только для компьютера: на телефоне панели не делят экран.
+        let wasMobile = isMobile();
         window.addEventListener('resize', () => {
-            if (isMobile()) {
-                const tree = document.querySelector('.tree-panel');
-                const layout = document.querySelector('.main-layout');
-                const top = $('topPane');
-                const bottom = $('bottomPane');
-                if (tree) tree.style.width = '';
-                if (layout) layout.style.gridTemplateColumns = '';
-                if (top) top.style.flex = '';
-                if (bottom) bottom.style.flex = '';
-                closeDrawer();
+            const mobile = isMobile();
+            if (mobile === wasMobile) return;
+            wasMobile = mobile;
+            const top = $('topPane');
+            const bottom = $('bottomPane');
+            if (mobile) {
+                top.style.flex = '';
+                bottom.style.flex = '';
+            } else {
+                const saved = parseFloat(localStorage.getItem('dno-tool_split_top'));
+                if (saved && saved > 0.1 && saved < 0.9) {
+                    top.style.flex = `${saved} 1 0`;
+                    bottom.style.flex = `${1 - saved} 1 0`;
+                }
             }
+            syncPaneTabs();
         });
+        try {
+            const savedPane = localStorage.getItem('dno-tool_pane');
+            if (PANES.includes(savedPane)) $('mainLayout').dataset.pane = savedPane;
+        } catch { /* ignore */ }
+        syncPaneTabs();
         // Приложение загрузилось: страница входа отследит следующий сбой заново.
         sessionStorage.removeItem('dno-tool_login_reload');
         // Пароль прежних версий в localStorage больше не нужен.
@@ -3923,7 +4028,11 @@
         init() {
             this.el = document.getElementById('dnoTooltip');
             if (!this.el) return;
+            // На сенсорном экране касание порождает mouseover и фокус: подсказка оставалась бы
+            // висеть поверх кнопок, поэтому там она показывается только при работе с клавиатуры.
+            const hover = window.matchMedia('(hover: hover)');
             document.addEventListener('mouseover', (e) => {
+                if (!hover.matches) return;
                 const t = e.target.closest('[data-tip]');
                 if (!t) return;
                 this.schedule(t);
@@ -3937,7 +4046,7 @@
             });
             document.addEventListener('focusin', (e) => {
                 const t = e.target.closest('[data-tip]');
-                if (!t) return;
+                if (!t || !e.target.matches(':focus-visible')) return;
                 this.show(t);
             });
             document.addEventListener('focusout', (e) => {
@@ -3998,12 +4107,11 @@
     }
     window.addEventListener('dno:window', event => {
         if (event.detail.id !== 'devices') return;
-        updateThumbTimer();
-        updateStatusTimer();
+        // Окно снова видно: кадры обновляются сразу, а не через интервал.
+        updateThumbTimer(event.detail.visible);
         if (!event.detail.visible) {
             clearTimeout(state.deviceSizeTimer);
             state.deviceSizeTimer = null;
-            closeDrawer();
         }
     });
     window.DNODesktopAPI = {

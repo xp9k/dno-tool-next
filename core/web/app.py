@@ -17,6 +17,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
+from core.context import BindContextMiddleware
 from core.web.auth import (
     COOKIE_NAME,
     CSRF_HEADER,
@@ -51,6 +52,9 @@ def create_web_app(runtime: Any) -> FastAPI:
             app_.state.close()
 
     app = FastAPI(title="dno-tool web", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    # Запросы выполняются в контексте runtime веба: терминал, файлы, карточка и задания берут из
+    # него настройки SSH и учётные данные (в службе без привязки - NoContextError).
+    app.add_middleware(BindContextMiddleware, ctx=runtime.ctx)
     app.state.on_startup = []
     app.state.on_shutdown = []
     closed = threading.Event()

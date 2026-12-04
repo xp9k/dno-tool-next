@@ -170,6 +170,24 @@ class CtxTimer(threading.Timer):
         self._dno_context.run(super().run)
 
 
+class BindContextMiddleware:
+    """ASGI-обёртка: каждый запрос, поток WebSocket и lifespan приложения выполняются в контексте runtime.
+
+    Серверы веба и нод работают в своих потоках со своим циклом событий: контекст потока не
+    доходит до задач запросов надёжно (зависит от реализации цикла), а в строгом режиме службы
+    обращение к SSH, учётным данным и заданиям без него даёт `NoContextError`. Подключается
+    через `app.add_middleware(BindContextMiddleware, ctx=runtime.ctx)`.
+    """
+
+    def __init__(self, app: Any, ctx: RuntimeContext) -> None:
+        self.app = app
+        self.ctx = ctx
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        with bind(self.ctx):
+            await self.app(scope, receive, send)
+
+
 def run_in_context(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """Вызвать fn в копии текущего контекста (для задач, которые уходят в чужой пул)."""
     return contextvars.copy_context().run(fn, *args, **kwargs)

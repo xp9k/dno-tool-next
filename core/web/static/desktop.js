@@ -414,7 +414,7 @@
         bar.addEventListener('dblclick', e => { if (!e.target.closest('button')) maximize(win); });
         const body = element('div', 'window-body');
         body.id = `tool-${id}`;
-        if (id === 'devices') body.append(document.getElementById('drawerOverlay'), document.querySelector('.main-layout'));
+        if (id === 'devices') body.append(document.querySelector('.main-layout'));
         node.append(bar, body);
         for (const edge of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
             const handle = element('div', `window-resize resize-${edge}`);
@@ -454,7 +454,6 @@
         try { localStorage.setItem(themeKey, document.documentElement.dataset.desktopTheme); } catch {}
     }
     setTheme(theme);
-    document.getElementById('menuToggleBtn').addEventListener('click', () => open('devices'));
     function viewportChanged() {
         activeDrag?.();
         const viewport = window.visualViewport;

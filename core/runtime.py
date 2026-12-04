@@ -981,13 +981,16 @@ class CoreRuntime:
     def _sync_status(self) -> None:
         if self.status is None:
             return
-        # Для кого проверяется хост (подпись в мониторе ресурсов): программа или подключённые ноды
-        # (клиенты "node:<сессия>"); хост, нужный обоим, - программе.
+        # Для кого проверяется хост (подпись в мониторе ресурсов): программа, страницы веба
+        # (клиенты "web:<поток>") или подключённые ноды ("node:<сессия>"); хост, нужный нескольким,
+        # подписывается по старшему: программа, затем веб, затем ноды.
+        rank = {"application": 3, "web": 2, "nodes": 1}
         sources: dict[str, str] = {}
         with self._clients_lock:
             for client_id, iids in self._subscriptions.items():
-                source = "nodes" if client_id.startswith("node:") else "application"
+                source = ("nodes" if client_id.startswith("node:")
+                          else "web" if client_id.startswith("web:") else "application")
                 for iid in iids:
-                    if sources.get(iid) != "application":
+                    if rank[source] > rank.get(sources.get(iid, ""), 0):
                         sources[iid] = source
         self.status.sync([h for h in self.store.hosts() if h.get("iid") in sources], sources)

@@ -48,7 +48,7 @@ class _Target:
     pending: bool = False
     # Меняется при смене адреса: запоздалый результат прежнего адреса отбрасывается.
     generation: int = 0
-    # Для кого проверка (подпись в мониторе ресурсов): "application" или "nodes".
+    # Для кого проверка (подпись в мониторе ресурсов): "application", "web" или "nodes".
     source: str = "application"
 
     def entry(self) -> dict[str, Any]:
@@ -98,7 +98,7 @@ class StatusService:
     def sync(self, hosts: list[dict[str, Any]], sources: dict[str, str] | None = None) -> None:
         """Привести набор проверок к списку хостов (вызывается при каждом изменении).
 
-        sources - для кого проверяется хост (iid -> "application" или "nodes"), по умолчанию
+        sources - для кого проверяется хост (iid -> "application", "web" или "nodes"), по умолчанию
         для программы.
         """
         sources = sources or {}
@@ -162,6 +162,13 @@ class StatusService:
     def add_listener(self, listener: Callable[[str, bool | None], None]) -> None:
         self._listeners.append(listener)
 
+    def remove_listener(self, listener: Callable[[str, bool | None], None]) -> None:
+        """Снять подписчика (веб-сервер при остановке: его приложение создаётся заново)."""
+        try:
+            self._listeners.remove(listener)
+        except ValueError:
+            pass
+
     def add_result_listener(self, listener: Callable[[str, bool], None]) -> None:
         """Вызывается в потоке пробера после каждой проверки: только короткая работа."""
         self._result_listeners.append(listener)
@@ -173,8 +180,9 @@ class StatusService:
             return target.online if target is not None else None
 
     def _notify(self, changes: list[tuple[str, bool | None]]) -> None:
+        listeners = list(self._listeners)
         for iid, online in changes:
-            for listener in self._listeners:
+            for listener in listeners:
                 try:
                     listener(iid, online)
                 except Exception:  # noqa: BLE001 - подписчик не останавливает проверки
