@@ -437,8 +437,7 @@ void MainWindow::setupMenu()
             [this] { openDiagnostics(); });
     connect(add(helpTools, QStringLiteral("menu_video_editor"), QStringLiteral("FFmpeg")), &QAction::triggered, this,
             [this] { openFFmpeg(); });
-    connect(add(helpTools, QStringLiteral("menu_import"), QStringLiteral("Миграция…")), &QAction::triggered, this,
-            [this] { openMigration(false); });
+    // Окно «Миграция» в меню скрыто: перенос данных dno-tool - первый шаг мастера настройки.
     helpTools->addSeparator();
     connect(add(helpTools, QStringLiteral("menu_monitoring"), QStringLiteral("Мониторинг ресурсов")), &QAction::triggered,
             this, [this] { openResourceMonitor(); });

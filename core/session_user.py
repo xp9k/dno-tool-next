@@ -172,7 +172,8 @@ def legacy_data_dir(user: SessionUser | None, client_home: str | None = None) ->
     from protocol import paths
 
     override = os.environ.get(paths.DATA_DIR_ENV, "").strip()
-    if override:
+    # Папка переносной сборки в DNO_HOME - её данные, а не профиль с файлами dno-tool.
+    if override and Path(override).expanduser() != paths.portable_dir():
         return Path(override).expanduser()
     if user is not None and getattr(user, "home", ""):
         return Path(user.home) / paths.DEFAULT_DIR_NAME

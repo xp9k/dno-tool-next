@@ -89,7 +89,7 @@ public:
     void restartApplication();
     // Выбор системных данных не применён (нет прав): сообщение в строке состояния.
     void setStorageNotice(const QString &text);
-    // «Помощь > Инструменты > Миграция»: перенос данных dno-tool или другой копии программы.
+    // Окно «Миграция»: перенос данных dno-tool или другой копии программы (в меню скрыто).
     void openMigration(bool modal);
 
     DeviceTreeView *tree() const { return m_tree; }

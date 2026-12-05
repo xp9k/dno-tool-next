@@ -77,7 +77,7 @@ private:
     bool m_checkFound = true;
 };
 
-// «Помощь > Инструменты > Миграция».
+// Окно «Миграция» (в меню скрыто).
 class MigrationDialog : public QDialog
 {
     Q_OBJECT

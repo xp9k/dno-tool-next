@@ -105,7 +105,11 @@ bool CoreLauncher::spawn(QString *error) const
     process.setArguments(cmd << arguments());
     process.setWorkingDirectory(workingDirectory());
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert(QStringLiteral("DNO_HOME"), QDir::toNativeSeparators(system ? paths::userDir() : m_base));
+    // Переносной сборке DNO_HOME не передаётся: ядро той же сборки знает её папку само, а DNO_HOME
+    // для него - профиль пользователя (там же ищется каталог dno-tool для миграции). Заданный в окружении
+    // программы DNO_HOME (тесты, отдельный профиль) уходит ядру как есть.
+    if (!paths::isPortable())
+        env.insert(QStringLiteral("DNO_HOME"), QDir::toNativeSeparators(system ? paths::userDir() : m_base));
     env.insert(QStringLiteral("DNO_SYSTEM_HOME"), QDir::toNativeSeparators(paths::systemDir()));
     process.setProcessEnvironment(env);
     process.setStandardInputFile(QProcess::nullDevice());
