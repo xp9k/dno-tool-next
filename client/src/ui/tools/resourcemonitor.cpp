@@ -1,5 +1,6 @@
 #include "ui/tools/resourcemonitor.h"
 #include "core/coreconnection.h"
+#include "ui/common/progressdelegate.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -312,33 +313,6 @@ private:
     std::optional<int> m_lastX;
 };
 
-// Полоса с числовой загрузкой в строке списка пулов.
-class PoolLoadDelegate : public QStyledItemDelegate
-{
-public:
-    using QStyledItemDelegate::QStyledItemDelegate;
-
-    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
-    {
-        const QVariant values = index.data(LoadRole);
-        if (!values.isValid()) {
-            QStyledItemDelegate::paint(painter, option, index);
-            return;
-        }
-        const QPoint load = values.toPoint();  // x - занято, y - лимит
-        QStyleOptionProgressBar progress;
-        progress.rect = option.rect.adjusted(8, 5, -8, -5);
-        progress.palette = option.palette;
-        progress.minimum = 0;
-        progress.maximum = std::max(1, load.y());
-        progress.progress = load.x();
-        progress.text = index.data(Qt::DisplayRole).toString();
-        progress.textVisible = true;
-        progress.textAlignment = Qt::AlignCenter;
-        QStyle *style = option.widget ? option.widget->style() : QApplication::style();
-        style->drawControl(QStyle::CE_ProgressBar, &progress, painter);
-    }
-};
 
 } // namespace
 
@@ -535,7 +509,7 @@ void ResourceMonitorDialog::setupUi()
     poolHeading->addWidget(m_poolSummary);
     outer->addLayout(poolHeading);
     m_poolTable = makeTable({QStringLiteral("Пул"), QStringLiteral("Занято / лимит"), QStringLiteral("Очередь")});
-    m_poolTable->setItemDelegateForColumn(1, new PoolLoadDelegate(m_poolTable));
+    m_poolTable->setItemDelegateForColumn(1, new ProgressDelegate(LoadRole, m_poolTable, QMargins(8, 5, 8, 5)));
     m_poolTable->setColumnWidth(0, 350);
     m_poolTable->setColumnWidth(1, 140);
     m_poolTable->setShowGrid(false);

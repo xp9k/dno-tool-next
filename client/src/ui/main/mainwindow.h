@@ -48,6 +48,7 @@ class NodeSettingsDialog;
 class AboutDialog;
 class FFmpegDialog;
 class DiagnosticsDialog;
+class SnapshotsDialog;
 class DeviceTreeToolbar;
 class DeviceTreeView;
 class FeatureToolbar;
@@ -186,6 +187,8 @@ public:
     AboutDialog *openAbout(bool modal = true);
     FFmpegDialog *openFFmpeg(bool modal = true);
     DiagnosticsDialog *openDiagnostics(bool modal = true);
+    // «Снимки ФС»: снимки корня и /home отмеченных хостов.
+    SnapshotsDialog *openSnapshots(bool modal = false);
     // «Обмен файлами»: модальное окно SFTP-командера; события sftp.* и terminal.* - ему.
     // modal = false - окно без ожидания (снимок окна): удаляется при закрытии.
     void openSftp(const QString &iid, bool modal = true);
@@ -321,6 +324,7 @@ private:
     QSet<QString> m_portWarnings;
     QPointer<FFmpegDialog> m_ffmpeg;
     QPointer<DiagnosticsDialog> m_diagnostics;
+    QPointer<SnapshotsDialog> m_snapshots;
     bool m_veyonAvailable = false;
     QTimer m_veyonStatusTimer;
     QAction *m_customCommandAction = nullptr;

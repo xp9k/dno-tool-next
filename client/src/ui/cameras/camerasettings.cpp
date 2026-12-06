@@ -1,4 +1,5 @@
 #include "ui/cameras/camerasettings.h"
+#include "ui/common/combodelegate.h"
 #include "ui/common/clientsettings.h"
 #include "ui/cameras/camerapreview.h"
 
@@ -149,56 +150,6 @@ int fieldValue(QWidget *widget)
         return slider->value();
     return 0;
 }
-
-// Выбор данных для входа камеры в колонке «Авторизация» (iid в CredentialRole).
-class CameraCredentialDelegate : public QStyledItemDelegate
-{
-public:
-    CameraCredentialDelegate(CameraCredentialSource *source, std::function<void()> refresh, QObject *parent)
-        : QStyledItemDelegate(parent), m_source(source), m_refresh(std::move(refresh))
-    {
-    }
-
-    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &, const QModelIndex &index) const override
-    {
-        if (!index.parent().isValid() || !index.parent().parent().isValid())
-            return nullptr;
-        auto *combo = new QComboBox(parent);
-        combo->addItem(CredentialDefaultLabel, QString());
-        for (const QJsonValue &value : m_source->items())
-            combo->addItem(credentialLabel(value.toObject()), value.toObject().value(QStringLiteral("iid")).toString());
-        const QString current = index.data(CredentialRole).toString();
-        if (!current.isEmpty() && combo->findData(current) < 0)
-            combo->addItem(QStringLiteral("Данные не найдены"), current);
-        // Выбор сразу записывается в модель, без отдельного подтверждения.
-        QObject::connect(combo, &QComboBox::activated, combo, [this, combo] {
-            emit const_cast<CameraCredentialDelegate *>(this)->commitData(combo);
-            emit const_cast<CameraCredentialDelegate *>(this)->closeEditor(combo);
-        });
-        return combo;
-    }
-
-    void setEditorData(QWidget *editor, const QModelIndex &index) const override
-    {
-        auto *combo = static_cast<QComboBox *>(editor);
-        combo->setCurrentIndex(std::max(0, combo->findData(index.data(CredentialRole).toString())));
-    }
-
-    void setModelData(QWidget *editor, QAbstractItemModel *model, const QModelIndex &index) const override
-    {
-        model->setData(index, static_cast<QComboBox *>(editor)->currentData().toString(), CredentialRole);
-        m_refresh();
-    }
-
-    void updateEditorGeometry(QWidget *editor, const QStyleOptionViewItem &option, const QModelIndex &) const override
-    {
-        editor->setGeometry(option.rect);
-    }
-
-private:
-    CameraCredentialSource *m_source;
-    std::function<void()> m_refresh;
-};
 
 } // namespace
 
@@ -852,8 +803,26 @@ QWidget *CameraSettingsDialog::buildCamerasTab()
     m_camTree->setColumnCount(4);
     m_camTree->setHeaderLabels({QStringLiteral("Адрес"), QStringLiteral("Камера"), QStringLiteral("Адрес RTSP"),
                                 QStringLiteral("Авторизация")});
-    m_camTree->setItemDelegateForColumn(ColCredential,
-                                        new CameraCredentialDelegate(m_credentialSource, [this] { refreshCredentialLabels(); }, this));
+    // «Авторизация» камеры: данные для входа (iid в CredentialRole), выбор сразу записывается.
+    auto *credentials = new ComboBoxDelegate(CredentialRole, [this](const QModelIndex &index) {
+        QList<ComboBoxDelegate::Choice> choices{{QString(), CredentialDefaultLabel}};
+        for (const QJsonValue &value : m_credentialSource->items())
+            choices.append({value.toObject().value(QStringLiteral("iid")).toString(), credentialLabel(value.toObject())});
+        const QString current = index.data(CredentialRole).toString();
+        bool known = current.isEmpty();
+        for (const ComboBoxDelegate::Choice &choice : std::as_const(choices))
+            known = known || choice.value.toString() == current;
+        if (!known)
+            choices.append({current, QStringLiteral("Данные не найдены")});
+        return choices;
+    }, m_camTree);
+    // Выбор есть только у камер (третий уровень дерева: адрес, кабинет, камера).
+    credentials->setCellFilter([](const QModelIndex &index) {
+        return index.parent().isValid() && index.parent().parent().isValid();
+    });
+    credentials->setCommitted([this](const QModelIndex &) { refreshCredentialLabels(); });
+    credentials->openOnClick(m_camTree);
+    m_camTree->setItemDelegateForColumn(ColCredential, credentials);
     QTreeWidgetItem *header = m_camTree->headerItem();
     header->setToolTip(ColAddr, QStringLiteral("Группировка камер: адрес объекта, внутри него - кабинет. Это названия для "
                                                "организации списка и подстановки в путь записи."));

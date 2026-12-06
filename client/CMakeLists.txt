@@ -71,6 +71,9 @@ add_library(dnoclient STATIC
     src/ui/common/importwarnings.h
     src/ui/common/checkablecombo.h src/ui/common/checkablecombo.cpp
     src/ui/common/centeredcheck.h src/ui/common/centeredcheck.cpp
+    src/ui/common/combodelegate.h
+    src/ui/common/combodelegate.cpp
+    src/ui/common/progressdelegate.h src/ui/common/progressdelegate.cpp
     src/ui/common/coredata.h src/ui/common/coredata.cpp    src/ui/common/filterproxy.h src/ui/common/qtcompat.h
     src/ui/common/flowlayout.h src/ui/common/flowlayout.cpp
     src/ui/common/groupedheader.h src/ui/common/groupedheader.cpp
@@ -154,6 +157,7 @@ add_library(dnoclient STATIC
     src/ui/cameras/ffmpegdialog.h src/ui/cameras/ffmpegdialog.cpp
     # Инструменты: диагностика, пингер, карта сети, мониторинг
     src/ui/tools/diagnostics.h src/ui/tools/diagnostics.cpp
+    src/ui/tools/snapshots.h src/ui/tools/snapshots.cpp
     src/ui/tools/pinger.h src/ui/tools/pinger.cpp
     src/ui/tools/pingplot.h src/ui/tools/pingplot.cpp
     src/ui/tools/resourcemonitor.h src/ui/tools/resourcemonitor.cpp

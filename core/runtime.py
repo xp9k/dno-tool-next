@@ -50,6 +50,7 @@ from core.hosts.recording.local import LocalStreamRecorder
 from core.hosts.recording.service import RecordingService
 from core.net.pinger import PingerService
 from core.hosts.diagnostics.service import DiagnosticsService
+from core.hosts.snapshots.service import SnapshotService
 from core.cameras.recording import CameraRecordingService
 from core.cameras.store import CameraStore
 from core.media.diagnostics import MediaDiagnosticsService
@@ -222,6 +223,8 @@ class CoreRuntime:
                                        owner=self.ctx.id if self.tenant else None)
         self.diagnostics = DiagnosticsService(self.hub.publish, self.store.get, self.settings_store.document,
                                               self._diagnostics_veyon_key)
+        self.snapshots = SnapshotService(self.hub.publish, self.store.get, self.settings_store.document,
+                                         self._execution_threads)
         self.device_info = DeviceInfoService(self.hub.publish, self.store.get, self.settings_store.raw_document,
                                              lambda: self.credentials.signature("hosts"))
         from core.services.updater import UpdateService
@@ -560,6 +563,7 @@ class CoreRuntime:
         self.local_recording.shutdown()
         self.pinger.stop_all()
         self.diagnostics.stop()
+        self.snapshots.stop()
         self.cameras.shutdown()
         self.media_diagnostics.stop()
         self.topology.stop()
@@ -900,6 +904,7 @@ class CoreRuntime:
         self.recording.close_client(client_id)
         self.pinger.close_client(client_id)
         self.diagnostics.cancel_client(client_id)
+        self.snapshots.cancel_client(client_id)
         self.topology.cancel_client(client_id)
         self.updates.cancel_client(client_id)
 

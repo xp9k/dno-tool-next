@@ -132,6 +132,7 @@ if ($Dialogs) {
     $shots["-recording"] = "recording:Локальный"
     $shots["-pinger"] = "pinger"
     $shots["-diagnostics"] = "diagnostics"
+    $shots["-snapshots"] = "snapshots"
     $shots["-cameras"] = "cameras:0"
     $shots["-cameraswall"] = "cameras:61"
     $shots["-camerasettings"] = "camerasettings:0"

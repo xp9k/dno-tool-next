@@ -49,6 +49,12 @@ $hosts = @'
   ]},
   {"Серверы": [
     {"name": "Локальный", "host": "127.0.0.1", "port": 54151}
+  ]},
+  {"Лаборатория": [
+    {"name": "Лаб-01", "host": "127.0.0.1", "port": 54151},
+    {"name": "Лаб-02", "host": "127.0.0.1", "port": 54151},
+    {"name": "Лаб-03", "host": "127.0.0.1", "port": 54151},
+    {"name": "Лаб-04", "host": "127.0.0.1", "port": 54151}
   ]}
 ]
 '@
@@ -142,6 +148,7 @@ $shots = [ordered]@{
     "scannerports" = "scannerports"; "scannerdups" = "scannerdups"
     "pinger" = "pinger"; "pinger-run" = "pinger:run"; "topology" = "topology"
     "diagnostics" = "diagnostics"; "monitor" = "monitor"
+    "snapshots" = "snapshots:scan"; "snapshots-run" = "snapshots:run"; "snapshots-deploy" = "snapshots:deploy"
     "cameras" = "cameras:0"; "cameraswall" = "cameras:61"
     "camerasettings" = "camerasettings:0"; "camerasconn" = "camerasettings:1"; "camerasview" = "camerasettings:2"
     "camerasrecord" = "camerasettings:3"; "camerasenc" = "camerasettings:4"; "ffmpeg" = "ffmpeg"
@@ -176,6 +183,23 @@ def make(base, files):
 if sys.argv[1] == 'files':
     make(sys.argv[2], [('Документы/', 0), ('Загрузки/', 0), ('отчёт.txt', 1536), ('setup.sh', 420), ('архив.tar.gz', 2097152)])
     make(sys.argv[3], [('etc/', 0), ('home/', 0), ('notes.txt', 12), ('install.log', 70000), ('README', 5)])
+elif sys.argv[1] == 'archives':
+    # Архивы папок пользователей для окна «Развернуть папку пользователя» (Снимки ФС).
+    import io, json, tarfile
+    for host, user, stamp, created, size in (('Лаб-01', 'student', '20261204-153000', 1796398200, 48000000),
+                                             ('Лаб-01', 'teacher', '20261204-153010', 1796398210, 12500000),
+                                             ('Лаб-02', 'student', '20261205-090000', 1796450400, 51000000)):
+        folder = Path(sys.argv[2]) / host
+        folder.mkdir(parents=True, exist_ok=True)
+        archive = folder / ('%s_%s.tar.gz' % (user, stamp))
+        with tarfile.open(archive, 'w:gz') as tar:
+            data = os.urandom(size)
+            info = tarfile.TarInfo('./Документы/отчёт.odt')
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        meta = {'host': host, 'host_iid': '', 'user': user, 'created': created, 'source_bytes': size * 3,
+                'skip_cache': True, 'archive_bytes': archive.stat().st_size, 'file': archive.name}
+        archive.with_name(archive.name[:-len('.tar.gz')] + '.json').write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
 elif sys.argv[1] == 'listen':
     sockets = []
     for last in range(1, 6):
@@ -186,6 +210,8 @@ elif sys.argv[1] == 'listen':
     time.sleep(3600)
 '@, $utf8)
 & $python $helper files $sftpLocal $sftpRemote
+$archives = Join-Path $profileDir "Папки пользователей"
+& $python $helper archives $archives
 $polkitDir = Join-Path $sftpRemote "usr\share\polkit-1\actions"
 New-Item -ItemType Directory -Force $polkitDir | Out-Null
 Copy-Item (Join-Path $root "scripts\snapshot_data\org.mos.power.policy") $polkitDir
@@ -219,6 +245,7 @@ try {
         $env:DNO_POLICY_DIR = Join-Path $data "policy"
         $env:DNO_UPDATE_API = "http://127.0.0.1:9"
         $env:DNO_UPDATE_FALLBACK = "http://127.0.0.1:9/fallback"
+        $env:DNO_SNAPSHOT_ARCHIVES = $archives
         $saved = @{ USERPROFILE = $env:USERPROFILE; HOME = $env:HOME }
         if ($dialog -like "sftp*") { $env:USERPROFILE = $profileDir; $env:HOME = $profileDir }
         $clientArgs = @("--snapshot", "`"$(Join-Path $Out "$name.png")`"")

@@ -341,6 +341,10 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
 
     register_key_routes(app, runtime, auth)
 
+    from core.api.snapshot_routes import register_snapshot_routes
+
+    register_snapshot_routes(app, runtime, auth, lambda request: client_user(request))
+
     from core.api.daemon_routes import register_daemon_routes
 
     register_daemon_routes(app, runtime, auth)

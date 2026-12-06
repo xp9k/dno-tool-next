@@ -209,6 +209,7 @@ _TYPE_LABELS = {
     "node_thumbnail": "Миниатюра ноды",
     "command": "Команда",
     "diagnostics": "Диагностика",
+    "snapshots": "Снимки ФС",
     "key_install": "SSH-ключ",
     "vnc_install": "Установка VNC",
     "service_install": "Установка сервиса",

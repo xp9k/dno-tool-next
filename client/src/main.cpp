@@ -26,6 +26,7 @@
 #include "ui/cameras/cameras.h"
 #include "ui/cameras/camerasettings.h"
 #include "ui/cameras/ffmpegdialog.h"
+#include "ui/tools/snapshots.h"
 #include "ui/tools/topologymap.h"
 #include "ui/tools/resourcemonitor.h"
 #include "ui/settings/webserverdialog.h"
@@ -345,6 +346,51 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
         dno::TopologyMapDialog *map = window.openTopology();
         if (arg == QLatin1String("run"))
             QObject::connect(map, &dno::TopologyMapDialog::loaded, map, [map] { map->startScan(); });
+    } else if (name == QLatin1String("snapshots")) {
+        // «Снимки ФС» с деревом хостов снимка. arg: scan - поиск на хостах папки «Лаборатория» и выбор снимков,
+        // run - затем создание снимка (ход в строках), deploy - окно развёртывания папки пользователя
+        // (архивы - каталог DNO_SNAPSHOT_ARCHIVES).
+        dno::SnapshotsDialog *dialog = window.openSnapshots(false);
+        if (!dialog || arg.isEmpty())
+            return;
+        dialog->resize(1100, 620);
+        QStandardItem *root = dialog->tree()->treeModel()->invisibleRootItem();
+        for (int row = 0; row < root->rowCount(); ++row) {
+            if (root->child(row)->text() == QStringLiteral("Лаборатория")) {
+                root->child(row)->setCheckState(Qt::Checked);
+                dialog->tree()->expand(root->child(row)->index());
+            }
+        }
+        if (arg == QLatin1String("deploy")) {
+            dialog->setArchiveDirectory(qEnvironmentVariable("DNO_SNAPSHOT_ARCHIVES"));
+            dno::ProfileDeployDialog *deploy = dialog->createDeployDialog(nullptr);
+            deploy->setAttribute(Qt::WA_DeleteOnClose);
+            QObject::connect(deploy, &dno::ProfileDeployDialog::loaded, deploy, [deploy] {
+                if (deploy->archives()->topLevelItemCount() > 1)
+                    deploy->archives()->setCurrentItem(deploy->archives()->topLevelItem(1));
+            });
+            dialog->hide();
+            deploy->show();
+            return;
+        }
+        // Снимок «run» снимается посреди операции: выход после снимка не спрашивает, закрывать ли окно.
+        if (arg == QLatin1String("run"))
+            qApp->setProperty("dnoQuitting", true);
+        dialog->runAction(QStringLiteral("scan"));
+        QTimer::singleShot(1500, dialog, [dialog, arg] {
+            for (const dno::CheckedHost &host : dialog->tree()->checkedHosts()) {
+                const QStringList root = dialog->snapshotIds(host.iid, QStringLiteral("root"));
+                const QStringList home = dialog->snapshotIds(host.iid, QStringLiteral("home"));
+                if (!root.isEmpty())
+                    dialog->setChoice(host.iid, QStringLiteral("root"), root.first());
+                if (!home.isEmpty() && host.host.value(QStringLiteral("name")).toString().endsWith(QLatin1Char('1')))
+                    dialog->setChoice(host.iid, QStringLiteral("home"), home.first());
+            }
+            if (arg == QLatin1String("run"))
+                dialog->runAction(QStringLiteral("create"),
+                                  QJsonObject{{QStringLiteral("name"), QStringLiteral("Перед уроком")},
+                                              {QStringLiteral("targets"), QJsonArray{QStringLiteral("root"), QStringLiteral("home")}}});
+        });
     } else if (name == QLatin1String("diagnostics")) {
         // «Диагностика» с деревом хостов снимка.
         window.openDiagnostics(false);
@@ -684,7 +730,8 @@ static int runApp(int argc, char *argv[])
                     });
                 });
             }
-            const int grabDelay = topologyRun ? 600000 : 7000;
+            // Создание снимков в «Снимки ФС»: снимок окна посреди хода операции.
+            const int grabDelay = topologyRun ? 600000 : dialog == QLatin1String("snapshots:run") ? 14000 : 7000;
             QTimer::singleShot(grabDelay, &window, [path] {
                 // Окна верхнего уровня: окно результата и параметров - без родителя.
                 for (QWidget *top : QApplication::topLevelWidgets()) {

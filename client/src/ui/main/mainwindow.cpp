@@ -43,6 +43,7 @@
 #include "ui/cameras/ffmpegdialog.h"
 #include "ui/cameras/camerasettings.h"
 #include "ui/tools/diagnostics.h"
+#include "ui/tools/snapshots.h"
 #include "ui/main/hostinfo.h"
 #include "ui/settings/nodesettings.h"
 #include "ui/about/aboutdialog.h"
@@ -427,6 +428,8 @@ void MainWindow::setupMenu()
             [this] { openCameras(); });
     connect(add(tools, QStringLiteral("menu_topology"), QStringLiteral("Карта сети")), &QAction::triggered, this,
             [this] { openTopology(); });
+    connect(add(tools, QStringLiteral("menu_archive"), QStringLiteral("Снимки ФС")), &QAction::triggered, this,
+            [this] { openSnapshots(); });
 
     QMenu *help = m_menuBar->addMenu(QStringLiteral("❓ Помощь"));
     help->setToolTipsVisible(true);
@@ -1216,6 +1219,25 @@ RemoteRecordingDialog *MainWindow::openRemoteRecording(const QString &iid)
     return dialog;
 }
 
+SnapshotsDialog *MainWindow::openSnapshots(bool modal)
+{
+    // Окно одно: повторный вызов поднимает открытое.
+    if (m_snapshots) {
+        m_snapshots->raise();
+        m_snapshots->activateWindow();
+        return m_snapshots;
+    }
+    auto *dialog = new SnapshotsDialog(m_connection, m_tree->toApiTree(), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    m_snapshots = dialog;
+    if (modal) {
+        dialog->exec();
+        return nullptr;
+    }
+    dialog->show();
+    return dialog;
+}
+
 DiagnosticsDialog *MainWindow::openDiagnostics(bool modal)
 {
     // Хосты - текущее дерево главного окна.
@@ -1581,6 +1603,9 @@ void MainWindow::onEvent(const QJsonObject &event)
     } else if (type.startsWith(QLatin1String("diagnostics."))) {
         if (m_diagnostics)
             m_diagnostics->handleEvent(type, data);
+    } else if (type.startsWith(QLatin1String("snapshots."))) {
+        if (m_snapshots)
+            m_snapshots->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("pinger."))) {
         if (m_pinger)
             m_pinger->handleEvent(type, data);

@@ -1,4 +1,5 @@
 #include "ui/main/devicetree.h"
+#include "ui/common/combodelegate.h"
 
 #include "ui/common/coredata.h"
 #include "ui/hosts/hostparsing.h"
@@ -57,81 +58,6 @@ QJsonObject hostJson(const QStandardItem *item)
 
 const QString InheritLabel = QStringLiteral("(наследовать)");
 
-// Колонка «Sudo»: «Авто» - sudo при входе не под root, «Нет» - хост без повышения прав.
-class SudoDelegate : public QStyledItemDelegate
-{
-public:
-    using QStyledItemDelegate::QStyledItemDelegate;
-
-    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &, const QModelIndex &) const override
-    {
-        auto *combo = new QComboBox(parent);
-        combo->addItem(QStringLiteral("Авто"), QString());
-        combo->addItem(QStringLiteral("Нет"), QStringLiteral("no"));
-        combo->setToolTip(QStringLiteral("Авто - при входе не под root команды выполняются через sudo.\n"
-                                         "Нет - хост не повышает права (учётка без прав sudo)."));
-        combo->setAutoFillBackground(true);
-        return combo;
-    }
-    void setEditorData(QWidget *editor, const QModelIndex &index) const override
-    {
-        static_cast<QComboBox *>(editor)->setCurrentIndex(index.data(DeviceTreeView::SudoRole).toString() == QLatin1String("no") ? 1 : 0);
-    }
-    void updateEditorGeometry(QWidget *editor, const QStyleOptionViewItem &option, const QModelIndex &) const override
-    {
-        editor->setGeometry(option.rect);
-    }
-    void setModelData(QWidget *editor, QAbstractItemModel *model, const QModelIndex &index) const override
-    {
-        auto *combo = static_cast<QComboBox *>(editor);
-        model->setData(index, combo->currentData(), DeviceTreeView::SudoRole);
-        model->setData(index, combo->currentText(), Qt::EditRole);
-    }
-};
-
-// Колонка «Данные для входа»: выбор учётных данных; пусто - наследовать учётные данные по умолчанию.
-class CredentialDelegate : public QStyledItemDelegate
-{
-public:
-    CredentialDelegate(CoreData *data, QObject *parent) : QStyledItemDelegate(parent), m_data(data) {}
-
-    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &, const QModelIndex &) const override
-    {
-        auto *combo = new QComboBox(parent);
-        combo->addItem(InheritLabel, QString());
-        if (m_data) {
-            for (const QJsonValue &value : m_data->credentials()) {
-                const QJsonObject item = value.toObject();
-                combo->addItem(CoreData::credentialLabel(item, QStringLiteral("(без имени)")),
-                               item.value(QStringLiteral("iid")).toString());
-            }
-        }
-        combo->setAutoFillBackground(true);
-        return combo;
-    }
-    void setEditorData(QWidget *editor, const QModelIndex &index) const override
-    {
-        auto *combo = static_cast<QComboBox *>(editor);
-        const QString iid = index.data(DeviceTreeView::CredentialRole).toString();
-        const int found = iid.isEmpty() ? 0 : combo->findData(iid);
-        // Удалённые учётные данные показываются как «наследовать».
-        combo->setCurrentIndex(found < 0 ? 0 : found);
-    }
-    void updateEditorGeometry(QWidget *editor, const QStyleOptionViewItem &option, const QModelIndex &) const override
-    {
-        editor->setGeometry(option.rect);
-    }
-    void setModelData(QWidget *editor, QAbstractItemModel *model, const QModelIndex &index) const override
-    {
-        auto *combo = static_cast<QComboBox *>(editor);
-        model->setData(index, combo->currentData(), DeviceTreeView::CredentialRole);
-        model->setData(index, combo->currentText(), Qt::EditRole);
-    }
-
-private:
-    CoreData *m_data;
-};
-
 } // namespace
 
 QString nodeHostRef(const QString &nodeIid, const QString &hostIid)
@@ -188,8 +114,33 @@ void DeviceTreeView::setColumnsMode(CoreData *data)
     m_data = data;
     setHeaderHidden(false);
     setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
-    setItemDelegateForColumn(CredentialColumn, new CredentialDelegate(data, this));
-    setItemDelegateForColumn(SudoColumn, new SudoDelegate(this));
+    // «Данные для входа»: пусто - наследовать учётные данные по умолчанию (удалённые - тоже «наследовать»).
+    auto *credentials = new ComboBoxDelegate(CredentialRole, [data](const QModelIndex &) {
+        QList<ComboBoxDelegate::Choice> choices{{QString(), InheritLabel}};
+        if (data) {
+            for (const QJsonValue &value : data->credentials()) {
+                const QJsonObject item = value.toObject();
+                choices.append({item.value(QStringLiteral("iid")).toString(),
+                                CoreData::credentialLabel(item, QStringLiteral("(без имени)"))});
+            }
+        }
+        return choices;
+    }, this);
+    credentials->setWritesText(true);
+    // «Sudo»: «Авто» - sudo при входе не под root, «Нет» - хост без повышения прав.
+    auto *sudo = new ComboBoxDelegate(SudoRole, [](const QModelIndex &) {
+        return QList<ComboBoxDelegate::Choice>{{QString(), QStringLiteral("Авто")}, {QStringLiteral("no"), QStringLiteral("Нет")}};
+    }, this);
+    sudo->setWritesText(true);
+    sudo->setEditorToolTip(QStringLiteral("Авто - при входе не под root команды выполняются через sudo.\n"
+                                          "Нет - хост не повышает права (учётка без прав sudo)."));
+    for (ComboBoxDelegate *delegate : {credentials, sudo}) {
+        delegate->openOnClick(this, [this] { return !m_readOnly; });
+        // Ячейка выглядит полем со списком, только когда её можно править.
+        delegate->setCellFilter([this](const QModelIndex &index) { return !m_readOnly && (index.flags() & Qt::ItemIsEditable); });
+    }
+    setItemDelegateForColumn(CredentialColumn, credentials);
+    setItemDelegateForColumn(SudoColumn, sudo);
     applyColumnHeaders();
 }
 

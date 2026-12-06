@@ -31,6 +31,7 @@ WINDOWS = sys.platform == "win32"
 # Файлы, которые ядро читает с диска (не импортирует): пути внутри сборки повторяют пути в репозитории.
 DATA_FILES = [
     "core/hosts/remote_session_lock.py",
+    "core/hosts/snapshots/remote_snapshots.py",
     "core/hosts/recording/remote_runtime.py",
     "core/hosts/recording/gst_rtsp_server.py",
 ]

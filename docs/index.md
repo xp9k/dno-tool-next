@@ -34,6 +34,7 @@ DNO Tool помогает управлять компьютерами учебн
 | [![](guide/images/editor.png){: width="160" }](guide/tasks.md) | [Задачи и команды](guide/tasks.md) | Выполнение задач, параметры, результаты, редактор задач, свои панели кнопок |
 | [![](guide/images/vncviewer.png){: width="160" }](guide/screens.md) | [Экраны: миниатюры, VNC и Veyon](guide/screens.md) | Миниатюры экранов, окно удалённого экрана, функции Veyon |
 | [![](guide/images/deviceinfo.png){: width="160" }](guide/host-control.md) | [Управление хостами](guide/host-control.md) | Питание, сеансы, Wake-on-LAN, карточка устройства, KDE, политики, запись экрана |
+| [![](guide/images/snapshots.png){: width="160" }](guide/snapshots.md) | [Снимки ФС и папки пользователей](guide/snapshots.md) | Снимки btrfs и ext4 на компьютерах, восстановление, сохранение и развёртывание домашних папок |
 | [![](guide/images/sftp.png){: width="160" }](guide/files.md) | [Обмен файлами и терминал](guide/files.md) | Двухпанельный файловый менеджер, редактор файлов, терминал |
 | [![](guide/images/scannerres.png){: width="160" }](guide/network-tools.md) | [Сетевые инструменты](guide/network-tools.md) | Сканер, пингер, карта сети, диагностика, мониторинг ресурсов |
 | [![](guide/images/cameraswall.png){: width="160" }](guide/cameras.md) | [Камеры ЕЦХД](guide/cameras.md) | Просмотр и запись камер, видеостена, настройки |

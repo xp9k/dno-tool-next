@@ -220,6 +220,52 @@ waiting}` (при изменении), `diagnostics.message` `{host, component, 
 Порядок событий: номер события и постановка в очередь подписчика идут под одной блокировкой, поэтому события
 из разных потоков ядра приходят по возрастанию номеров (клиент отбрасывает меньший номер как повтор).
 
+## Снимки ФС и папки пользователей
+
+| Метод и путь | Тело | Ответ |
+|---|---|---|
+| `POST /snapshots/runs` | заголовок `X-Client-Id`; `{run_id, action, items, options}` | 202 `{"run_id", "hosts"}`; без потока событий - 409, хост уже в операции этого ядра - 409 (`busy`, имена хостов), неизвестный хост - 404, неверные данные - 422 |
+| `POST /snapshots/runs/{id}/cancel` | заголовок `X-Client-Id` | `{"cancelled"}` |
+| `GET /snapshots/archives?directory=` | | `{items: [{path, host, host_iid, user, created, archive_bytes, source_bytes, skip_cache}]}` - архивы папок каталога на компьютере ядра, новые первыми; нет каталога - пустой список, относительный путь - 422 |
+| `POST /snapshots/archives/delete` | `{paths}` | `{"deleted"}`; архив и его описание `.json`; не `.tar.gz` - 422 |
+
+Действия (`action`) и пункты (`items`):
+
+- `scan` - `[{iid}]`: тома, снимки и пользователи хоста;
+- `create` - `[{iid}]`, `options {targets: ["root", "home"], name (до 100), comment (до 500)}`;
+- `delete`, `restore` - `[{iid, root?: id, home?: id}]` (пункты без снимков пропускаются), у `restore` `options {reboot}`;
+- `backup` - `[{iid, users: ["*"] | [имя, ...]}]`, `options {directory (полный путь на компьютере ядра), skip_cache}`;
+- `deploy` - `[{iid}]`, `options {archive, user (по умолчанию из описания архива), mode: replace|merge, force}`;
+- `skel` - `[{iid}]`, `options {archive, mode}`: архив в `/etc/skel`.
+
+Хосты обрабатываются параллельно в пуле размера `execution.thread_count` (своём у каждого запуска). Номер
+запуска задаёт окно. События (у всех `client_id` и `run_id`): `snapshots.hosts` `{items: [{iid, state, phase,
+percent, cancellable, error, warnings, scan?, saved?}]}` (порции не чаще раза в 50 мс, поля только изменённые;
+state - queued, connecting, running, done, failed, cancelled, lost; `scan` - ответ поиска, `saved` - пути
+созданных архивов), `snapshots.log` `{entries: [{iid, host, message}]}`, `snapshots.finished` `{aborted, ok,
+failed}` (после последней порции).
+
+Ответ поиска `scan`: `{boot_id, active, users: [{name, uid, gid, home, logged_in}], targets: [{target (root, home),
+path, fstype, backend, method, store, device, subvol, separate, supported, reason, warnings, pending_reboot,
+last_restore, size, used, free, snapshots: [{id, name, comment, created, kind (manual, pre-restore), restored_from,
+mounted, bytes}]}]}`. `backend`: `btrfs` - именованный том (fstab `subvol=`, для корня `rootflags=subvol=`),
+восстановление подменой тома после перезагрузки; `btrfs-copy` - снимок тома, в котором лежит цель (верхний том,
+`/home` внутри тома `/`, монтирование по `subvolid=`), восстановление копированием rsync; `rsync` - ext4, ext3,
+ext2, xfs: копии с жёсткими ссылками на прошлый снимок. `method` - способ словами, `store` - где лежат снимки.
+
+Операция со снимками на хосте - временная служба systemd (`dno-snapshot-<op>`), ход - файл
+`/run/dno-tool/snapshots/<op>.json`, ядро читает его раз в секунду; обрыв связи - переподключение до 60 с.
+Отмена: поиск и передача архивов закрывают соединения, создание и удаление получают отмену на хосте,
+восстановление после начала изменений (`cancellable: false`) доводится до конца. С `reboot` ядро после
+восстановления ждёт хост до 10 минут (этапы «Перезагрузка хоста», «Ожидание хоста после перезагрузки»), по смене
+`boot_id` и `last_restore` целей подтверждает итог (`done`) или сообщает ошибку. Закрытие потока событий окна
+прекращает наблюдение без `snapshots.finished`, операции на хостах продолжаются.
+
+Папки пользователей передаются потоком по SSH (tar.gz, ход - строки скрипта в stderr или отправленные байты).
+Архив - `<directory>/<хост>/<пользователь>_<ГГГГММДД-ЧЧММСС>.tar.gz` и описание `.json` рядом, файлы создаются от
+имени пользователя программы (`X-Client-Uid`). `deploy` с `replace` распаковывает рядом и подменяет папку,
+`merge` - поверх; файлы получают владельца - пользователя хоста; вошедший пользователь без `force` - отказ хоста.
+
 ## Пингер (этап F)
 
 | Метод и путь | Тело | Ответ |
