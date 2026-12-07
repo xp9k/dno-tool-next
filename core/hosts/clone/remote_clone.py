@@ -9,10 +9,12 @@
 Команды:
 - inspect - диски, таблицы разделов, свободные области, разделы с занятостью и доступностью;
 - lease <op> <секунд> / unlease <op> - замок хоста на время операции;
-- prepare <json> - шаги цели: новая таблица GPT, сжатие btrfs на лету, создание и замена
-  разделов, файловые системы (dry_run - только список команд);
-- send <json> - поток tar раздела источника в stdout (со сжатием);
-- receive <json> - приём потока в новую ФС цели, правка fstab внутри копии;
+- prepare <json> - шаги цели: новая таблица GPT, сжатие btrfs на лету, сжатие ext2/3/4 без
+  перезагрузки, создание и замена разделов, файловые системы (dry_run - только список команд);
+- send <json> - поток tar раздела источника в stdout (со сжатием); раздел с ФС, которую скрипт
+  не разбирает (ntfs, LUKS, без ФС), идёт образом целиком;
+- receive <json> - приём потока в новую ФС цели (образ - прямо в раздел), правка fstab внутри
+  копии и UUID в настройках загрузчика копии раздела EFI;
 - finalize <json> - fstab самой цели (замены, новые точки, swap), снятие замка;
 - authorize-add/authorize-remove, direct-entry, send-direct - прямая передача источник -> цели
   по временному ключу root (принудительная команда, параметры приёма только из jobs.json цели);
@@ -23,11 +25,14 @@
   таймер-страховка, который всё возвращает, если операция не закончилась;
 - offline-restore <json> - после перезагрузки: прежние образы initramfs на место, итоги хука;
 - offline-abort <json> - вернуть всё, что сделала подготовка перезагрузки;
+- screen-on <json> / screen-off <json> - ход операции на экране цели: отдельная текстовая консоль
+  (этапы, приём, ошибки), в конце итог и возврат к прежней консоли через несколько секунд;
 - reboot - перезагрузить хост через несколько секунд (ответ уходит раньше);
 - boot-id - номер текущей загрузки.
 
-Смонтированные разделы не изменяются, кроме сжатия btrfs на лету и замены раздела, который
-отключается на лету (точки не из LIVE_BLOCKED, без процессов внутри).
+Смонтированные разделы не изменяются, кроме сжатия btrfs на лету и раздела, который отключается
+на лету (точки не из LIVE_BLOCKED): сеансы пользователей, их службы и программы, которые в нём
+работают, завершаются; сеанс самого скрипта (SSH ядра) и его предки не трогаются.
 """
 
 import base64
@@ -37,6 +42,7 @@ import posixpath
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -55,9 +61,9 @@ KEY_TAG = "dno-clone:"
 AUTHORIZED = "/root/.ssh/authorized_keys"
 SUPPORTED = ("ext2", "ext3", "ext4", "xfs", "btrfs", "vfat")
 # Точки, без которых работающая система не обходится: их не отключают на лету.
-LIVE_BLOCKED = ("/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/tmp")
+LIVE_BLOCKED = ("/", "/usr", "/var", "/tmp")
 # Точки, которые не заменяются и с перезагрузкой: корень, /usr (его монтирует initramfs), загрузчик.
-REBOOT_BLOCKED = ("/", "/boot", "/boot/efi", "/efi", "/usr")
+REBOOT_BLOCKED = ("/", "/usr")
 # Метка операции в параметрах строки fstab, отключённой на одну загрузку.
 HIDE_TAG = "x-dno-clone="
 INITRD_NAMES = ("/boot/initrd-{k}.img", "/boot/initramfs-{k}.img", "/boot/initrd.img-{k}")
@@ -81,8 +87,28 @@ GPT_TYPES = {
     "swap": "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F",
     "efi": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
     "fat": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+    "data": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
 }
-DOS_TYPES = {"linux": "83", "swap": "82", "efi": "ef", "fat": "c"}
+DOS_TYPES = {"linux": "83", "swap": "82", "efi": "ef", "fat": "c", "data": "7"}
+EXT = ("ext2", "ext3", "ext4")
+# Завершение того, что работает на отключаемой точке: ожидание сеансов и процессов, секунд.
+SESSION_WAIT = 10
+KILL_GRACE = 5
+USER_STOP_WAIT = 20
+# Резервная копия заменяемого раздела образом (раздел EFI, /boot и другие небольшие) до очистки:
+# при сбое до конца переноса раздел возвращается как был. Каталог - на корневой ФС (её не заменяют).
+BACKUP_DIR = "/root/.dno-clone-backup"
+BACKUP_MAX = 2 * 1024 * MIB
+BACKUP_RESERVE = 512 * MIB
+# Настройки загрузчика в копии раздела EFI, где UUID разделов источника меняются на разделы цели.
+BOOT_CONFIGS = (".cfg", ".conf")
+# Консоль для хода на экране цели: за пределами консолей входа logind (NAutoVTs=6) и обычных
+# мест графики (1, 2, 7), поэтому getty её не занимает; ioctl консолей Linux.
+SCREEN_VT = 9
+SCREEN_STEP = 5.0
+VT_GETSTATE = 0x5603
+VT_ACTIVATE = 0x5606
+VCONSOLE_SETUP = ("/usr/lib/systemd/systemd-vconsole-setup", "/lib/systemd/systemd-vconsole-setup")
 # Каталоги живого корня, содержимое которых не копируется.
 LIVE_EXCLUDES = ("./proc/*", "./sys/*", "./dev/*", "./run/*", "./tmp/*")
 ALWAYS_EXCLUDES = ("./.dno-clone-*", "./.dno-snapshots", "./lost+found/*")
@@ -90,7 +116,6 @@ SKIP_SUBVOLS = (".snapshots", ".dno-snapshots")
 REASONS = {
     "LVM2_member": "Физический том LVM",
     "linux_raid_member": "Участник программного RAID",
-    "crypto_LUKS": "Зашифрованный раздел LUKS",
 }
 
 
@@ -145,6 +170,188 @@ def run(command, timeout=600, check=True, stdin=None):
 def emit(mark, text):
     sys.stderr.write(mark + text.replace("\n", " ") + "\n")
     sys.stderr.flush()
+    if mark == PHASE_MARK:
+        screen_write(text)
+    elif mark == ERROR_MARK:
+        screen_write("Ошибка: " + text)
+
+
+# --- Ход на экране цели -----------------------------------------------------------------------
+
+# Консоль, куда пишется ход этой команды (screen-on операции был), иначе пусто.
+SCREEN = {"tty": "", "vt": 0}
+
+
+def screen_file(op):
+    return posixpath.join(RUN_DIR, "screen-%s.json" % check_op(op))
+
+
+def screen_attach(op):
+    """Если для операции включён показ на экране, этапы команды пишутся и туда."""
+    if not isinstance(op, str) or not OP_RE.match(op):
+        return
+    data = read_json(screen_file(op)) or {}
+    tty = data.get("tty")
+    if isinstance(tty, str) and re.match(r"^/dev/tty[0-9]+$", tty):
+        SCREEN["tty"] = tty
+        SCREEN["vt"] = as_int(data.get("vt"))
+
+
+def screen_write(text, stamp=True):
+    tty = SCREEN["tty"]
+    if not tty:
+        return
+    line = ("[%s] " % time.strftime("%H:%M:%S") if stamp else "") + text
+    number = SCREEN.get("vt") or 0
+    if number and vt_active() not in (0, number):
+        # Экран забрали (экран входа запустился заново после завершения сеанса): консоль хода снова впереди.
+        vt_switch(number, 0)
+    try:
+        with open(tty, "a", encoding="utf-8", errors="replace", newline="") as out:
+            out.write(line.replace("\n", "\r\n") + "\r\n")
+    except OSError:
+        pass
+
+
+class ScreenMeter:
+    """Принятый объём на экране цели не чаще раза в SCREEN_STEP секунд."""
+
+    def __init__(self, title, total=0):
+        self.title = title
+        self.total = total
+        self.started = time.time()
+        self.shown = self.started
+
+    def tick(self, done, final=False):
+        now = time.time()
+        if not SCREEN["tty"] or (not final and now - self.shown < SCREEN_STEP):
+            return
+        self.shown = now
+        rate = done / max(0.001, now - self.started) / MIB
+        text = "%s: %d МиБ" % (self.title, done // MIB)
+        if self.total:
+            text += " из %d МиБ (%d%%)" % (self.total // MIB, min(100, done * 100 // max(1, self.total)))
+        screen_write(text + ", %.1f МиБ/с" % rate)
+
+
+def vt_active():
+    import fcntl
+
+    try:
+        fd = os.open("/dev/tty0", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return 0
+    try:
+        data = fcntl.ioctl(fd, VT_GETSTATE, b"\0" * 6)
+        return struct.unpack("HHH", data)[0]
+    except OSError:
+        return 0
+    finally:
+        os.close(fd)
+
+
+def vt_switch(number, wait=5.0):
+    """Переключить экран на консоль number; ожидание без блокировки (графика может не отпустить)."""
+    import fcntl
+
+    try:
+        fd = os.open("/dev/tty0", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        fcntl.ioctl(fd, VT_ACTIVATE, number)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if vt_active() == number:
+            return True
+        time.sleep(0.2)
+    return vt_active() == number
+
+
+def graphic_vt(preferred=0):
+    """Консоль графического сеанса seat0: preferred, если он там жив, иначе сеанс пользователя или экран входа."""
+    found = []
+    for sid in session_ids() or []:
+        result = loginctl("show-session", sid, "--property=VTNr", "--property=Type", "--property=Class",
+                          "--property=State", "--property=Seat")
+        values = dict(line.split("=", 1) for line in (result.stdout or "").splitlines() if "=" in line)
+        number = as_int(values.get("VTNr"))
+        if number <= 0 or values.get("Seat") != "seat0" or values.get("Type") not in ("x11", "wayland", "mir"):
+            continue
+        if values.get("State") not in ("active", "online"):
+            continue
+        found.append((number != preferred, not values.get("Class", "").startswith("user"), number))
+    return min(found)[2] if found else 0
+
+
+def screen_on(params):
+    """Показ хода на экране: своя консоль, шапка, этапы команд операции пишутся туда."""
+    op = check_op(params.get("op"))
+    previous = vt_active()
+    if not previous:
+        return {"vt": 0, "note": "У цели нет текстовой консоли: ход на экране не показывается"}
+    number = SCREEN_VT + 1 if previous == SCREEN_VT else SCREEN_VT
+    tty = "/dev/tty%d" % number
+    if not vt_switch(number):
+        vt_switch(previous, 2.0)
+        return {"vt": 0, "note": "Экран цели не переключился на консоль %d: ход на экране не показывается" % number}
+    for path in VCONSOLE_SETUP:
+        if os.path.exists(path):
+            # Шрифт и раскладка системы (кириллица) для новой консоли.
+            run([path, tty], timeout=30, check=False)
+            break
+    write_json(screen_file(op), {"tty": tty, "vt": number, "previous": previous})
+    SCREEN["tty"] = tty
+    SCREEN["vt"] = number
+    source = str(params.get("source") or "")
+    try:
+        with open(tty, "w", encoding="utf-8", errors="replace") as out:
+            # Очистка, без гашения экрана, курсор в начало.
+            out.write("\033[2J\033[H\033[9;0]")
+    except OSError:
+        pass
+    screen_write("=" * 60, stamp=False)
+    screen_write("Клонирование разделов" + (" с %s" % source if source else ""), stamp=False)
+    screen_write("Не выключайте компьютер до конца операции", stamp=False)
+    screen_write("=" * 60, stamp=False)
+    return {"vt": number, "previous": previous}
+
+
+def screen_off(params):
+    """Итог на экране и возврат к прежней консоли через params["delay"] секунд."""
+    op = check_op(params.get("op"))
+    path = screen_file(op)
+    data = read_json(path) or {}
+    if not data:
+        return {"vt": 0}
+    screen_attach(op)
+    delay = max(0, min(600, as_int(params.get("delay"), 20)))
+    screen_write(str(params.get("text") or "Готово"))
+    SCREEN["vt"] = 0
+    # Прежний сеанс мог завершиться: возврат туда, где графика сейчас (сеанс или экран входа).
+    previous = graphic_vt(as_int(data.get("previous"))) or as_int(data.get("previous"))
+    if previous and previous != as_int(data.get("vt")):
+        screen_write("Экран вернётся через %d с" % delay)
+        switch = [sys.executable or "python3", "-I", "-c",
+                  "import fcntl,os;fd=os.open('/dev/tty0',os.O_RDWR|os.O_NOCTTY);fcntl.ioctl(fd,%d,%d)"
+                  % (VT_ACTIVATE, previous)]
+        unit = "dno-clone-screen-" + op
+        started = which("systemd-run") and run(
+            ["systemd-run", "--quiet", "--collect", "--unit=" + unit, "--on-active=%ds" % max(1, delay),
+             "--timer-property=AccuracySec=1s"] + switch, timeout=30, check=False).returncode == 0
+        if not started:
+            # Без systemd: отдельный сеанс, который переживёт эту команду.
+            subprocess.Popen(["sh", "-c", 'sleep "$0"; exec "$@"', str(delay)] + switch, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return {"vt": as_int(data.get("vt")), "previous": previous}
 
 
 def emit_progress(done, total):
@@ -168,6 +375,7 @@ def decode_arg(value):
         raise OpError("Неверные параметры команды")
     if not isinstance(data, dict):
         raise OpError("Неверные параметры команды")
+    screen_attach(data.get("op"))
     return data
 
 
@@ -417,10 +625,14 @@ def classify(part):
         return False, REASONS[fstype], "", warnings, False
     if fstype == "swap":
         return False, "Раздел подкачки: на цели можно создать такой же", "", warnings, True
-    if not fstype:
-        return False, "Файловая система не распознана", "", warnings, False
     if fstype not in SUPPORTED:
-        return False, "Неподдерживаемая ФС: %s" % fstype, "", warnings, False
+        # ФС, которую скрипт не разбирает, копируется образом раздела целиком.
+        if part["mountpoints"] and not part.get("mounted_ro"):
+            return False, "Смонтирован на запись: ФС %s копируется образом только отключённой" % (
+                fstype or "без имени"), "", warnings, False
+        warnings.append("Копируется образом целиком (%s): нужен раздел цели не меньше исходного"
+                        % ("файловая система не распознана" if not fstype else "ФС %s" % fstype))
+        return True, "", "image", warnings, False
     if fstype == "btrfs" and part.get("btrfs_devices", 1) > 1:
         return False, "btrfs на нескольких устройствах", "", warnings, False
     if part.get("mount_error"):
@@ -442,12 +654,13 @@ def shrink_reason(part):
     if fstype == "btrfs":
         if part.get("btrfs_devices", 1) > 1:
             return "btrfs на нескольких устройствах"
-        if not part["mountpoints"] or part.get("mounted_ro"):
-            return "btrfs уменьшается на лету только смонтированным на запись"
+        if part.get("mounted_ro"):
+            return "btrfs смонтирован только для чтения"
         return ""
-    if fstype in ("ext2", "ext3", "ext4"):
-        return "Сжатие ext4 смонтированного раздела - режим с перезагрузкой (этап 2)" if part["mountpoints"] \
-            else "Сжатие несмонтированного ext4 - режим с перезагрузкой (этап 2)"
+    if fstype in EXT:
+        if any(mount_blocked(t, LIVE_BLOCKED) for t in part["mountpoints"]):
+            return "Сжатие ext с точкой %s - только при перезагрузке" % ", ".join(part["mountpoints"])
+        return ""
     if fstype == "xfs":
         return "XFS нельзя уменьшить"
     return "Эту ФС нельзя уменьшить"
@@ -802,6 +1015,7 @@ def inspect():
     fstab = read_text("/etc/fstab")
     disks = build_inventory(nodes, tables, mountinfo, read_text("/proc/swaps"), fstab, holders)
     enrich(disks, mountinfo)
+    annotate_users(disks)
     return {
         "fstab_mounts": [entry["file"] for entry in parse_fstab(fstab)],
         "boot_id": read_text("/proc/sys/kernel/random/boot_id").strip(),
@@ -893,17 +1107,37 @@ def mount_blocked(target, blocked):
     return False
 
 
-def mount_users(target, limit=6):
-    """Процессы с открытыми файлами, рабочим каталогом или программой внутри target."""
+def process_status(pid, key):
+    for line in read_text("/proc/%d/status" % pid).splitlines():
+        if line.startswith(key + ":"):
+            parts = line.split()
+            return as_int(parts[1], -1) if len(parts) > 1 else -1
+    return -1
+
+
+def ancestors():
+    """Этот процесс, его предки (sudo, оболочка, sshd сеанса ядра) и init: их не завершать."""
+    found = {1}
+    pid = os.getpid()
+    while pid > 1 and pid not in found:
+        found.add(pid)
+        pid = process_status(pid, "PPid")
+    return found
+
+
+def mount_holders(targets, keep=None):
+    """Процессы с файлом, рабочим каталогом, программой или отображением в памяти внутри точек.
+
+    Ответ: [{"pid", "name", "uid", "targets"}]; процессы из keep не считаются."""
+    keep = keep if keep is not None else {os.getpid()}
+    prefixes = [(target, target.rstrip("/") + "/") for target in targets]
     found = []
-    prefix = target.rstrip("/") + "/"
-    me = os.getpid()
     try:
         names = os.listdir("/proc")
     except OSError:
         return found
     for name in names:
-        if not name.isdigit() or int(name) == me:
+        if not name.isdigit() or int(name) in keep:
             continue
         base = "/proc/" + name
         paths = []
@@ -920,50 +1154,282 @@ def mount_users(target, limit=6):
                     pass
         except OSError:
             pass
-        if any(p == target or p.startswith(prefix) for p in paths):
-            found.append("%s (%s)" % (read_text(base + "/comm").strip() or "?", name))
-            if len(found) >= limit:
-                break
+        for line in read_text(base + "/maps").splitlines():
+            fields = line.split(None, 5)
+            if len(fields) == 6 and fields[5].startswith("/"):
+                paths.append(fields[5].strip())
+        hit = sorted(set(target for target, prefix in prefixes for path in paths
+                         if path == target or path.startswith(prefix)))
+        if hit:
+            found.append({"pid": int(name), "name": read_text(base + "/comm").strip() or "?",
+                          "uid": process_status(int(name), "Uid"), "targets": hit})
     return found
 
 
-def unmount_live(device, planned, dry):
-    """Отключить смонтированный раздел цели перед заменой; ответ - команды.
+def mount_users(target, limit=6):
+    """Процессы внутри target словами: "имя (номер)"."""
+    return ["%s (%d)" % (item["name"], item["pid"]) for item in mount_holders([target])[:limit]]
 
-    Отказ, если точка нужна системе, монтирования не совпали с планом, внутри смонтировано
-    другое устройство или раздел занят процессами (их имена - в причине).
+
+def run_soft(command, timeout):
+    """Команда, чьё зависание или отсутствие не ошибка операции: код -1 вместо исключения."""
+    try:
+        return run(command, timeout=timeout, check=False)
+    except OpError as error:
+        return subprocess.CompletedProcess(command, -1, "", str(error))
+
+
+def loginctl(*args):
+    return run_soft(["loginctl"] + list(args) + ["--no-pager", "--no-ask-password"], 30)
+
+
+def unit_state(unit):
+    return (run_soft(["systemctl", "is-active", unit], 30).stdout or "").strip()
+
+
+def stop_user_managers(uids, notes):
+    """Остановить службы пользователей (user@uid) без блокировки: зависшее через USER_STOP_WAIT - SIGKILL.
+
+    Остановка user@ ждёт все службы пользователя, и одна зависшая держала бы операцию минутами;
+    оставшиеся процессы в точках потом всё равно завершает release_mounts.
     """
+    units = {}
+    for uid in uids:
+        unit = "user@%d.service" % uid
+        if unit_state(unit) in ("active", "activating", "reloading", "deactivating"):
+            units[unit] = uid
+            run_soft(["systemctl", "stop", "--no-block", unit], 30)
+    if not units:
+        return
+    phase("Остановка служб пользователей")
+    deadline = time.time() + USER_STOP_WAIT
+    pending = list(units)
+    while pending and time.time() < deadline:
+        time.sleep(0.5)
+        pending = [unit for unit in pending if unit_state(unit) in ("active", "activating", "reloading", "deactivating")]
+    for unit in pending:
+        run_soft(["systemctl", "kill", "--signal=SIGKILL", unit], 30)
+    if pending:
+        time.sleep(KILL_GRACE)
+    notes.append("Остановлены службы пользователей: " + ", ".join(user_name(units[u]) for u in units)
+                 + (" (принудительно: %s)" % ", ".join(user_name(units[u]) for u in pending) if pending else ""))
+
+
+def session_ids():
+    if not which("loginctl"):
+        return None
+    result = loginctl("list-sessions", "--no-legend")
+    if result.returncode != 0:
+        return None
+    return [line.split()[0] for line in (result.stdout or "").splitlines() if line.split()]
+
+
+def list_sessions():
+    """Сеансы пользователей: id, имя, uid. None - logind недоступен."""
+    ids = session_ids()
+    if ids is None:
+        return None
+    sessions = []
+    for sid in ids:
+        result = loginctl("show-session", sid, "--property=Name", "--property=User", "--property=Class")
+        if result.returncode != 0:
+            continue
+        values = dict(line.split("=", 1) for line in (result.stdout or "").splitlines() if "=" in line)
+        if not values.get("Class", "").startswith("user") or not values.get("User", "").isdigit():
+            continue
+        sessions.append({"id": sid, "name": values.get("Name", ""), "uid": int(values["User"])})
+    return sessions
+
+
+def own_session():
+    """Сеанс logind этого процесса (SSH ядра) или пустая строка."""
+    for line in read_text("/proc/self/cgroup").splitlines():
+        match = re.search(r"/session-([A-Za-z0-9_-]+)\.scope", line)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def uid_min():
+    for line in read_text("/etc/login.defs").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "UID_MIN" and parts[1].isdigit():
+            return int(parts[1])
+    return 1000
+
+
+def user_name(uid):
+    try:
+        import pwd
+
+        return pwd.getpwuid(uid).pw_name
+    except (ImportError, KeyError):
+        return str(uid)
+
+
+def wait_sessions(ids, seconds):
+    """Ждать закрытия сеансов; возвращает номера тех, что остались."""
+    deadline = time.time() + seconds
+    pending = list(ids)
+    while pending:
+        current = session_ids()
+        if current is not None:
+            pending = [sid for sid in pending if sid in current]
+        if not pending or time.time() >= deadline:
+            break
+        time.sleep(0.5)
+    return pending
+
+
+def annotate_users(disks):
+    """Кто работает на смонтированных разделах, которые можно отключить на лету (для плана)."""
+    targets = {}
+    for disk in disks:
+        for part in disk["partitions"]:
+            for target in part["mountpoints"]:
+                if target.startswith("/") and not mount_blocked(target, LIVE_BLOCKED):
+                    targets[target] = part
+    if not targets:
+        return
+    low = uid_min()
+    for holder in mount_holders(list(targets), ancestors()):
+        for target in holder["targets"]:
+            part = targets.get(target)
+            if part is None:
+                continue
+            users = part.setdefault("users", [])
+            if holder["name"] not in users:
+                users.append(holder["name"])
+            if holder["uid"] >= low:
+                name = user_name(holder["uid"])
+                sessions = part.setdefault("sessions", [])
+                if name not in sessions:
+                    sessions.append(name)
+    for part in targets.values():
+        part.get("users", []).sort()
+        part.get("sessions", []).sort()
+
+
+def signal_pids(pids, signum):
+    for pid in pids:
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+
+
+def release_mounts(targets, notes):
+    """Завершить всё, что работает внутри точек: сеансы пользователей, их службы, процессы.
+
+    Сеанс этого процесса (SSH ядра), его предки и init не трогаются. Ответ - процессы, которые
+    не завершились ("имя (номер)"); пусто - точки свободны.
+    """
+    keep = ancestors()
+    holders = mount_holders(targets, keep)
+    if not holders:
+        return []
+    low = uid_min()
+    uids = sorted(set(item["uid"] for item in holders if item["uid"] >= low))
+    own = own_session()
+    sessions = [item for item in list_sessions() or [] if item["uid"] in uids and item["id"] != own]
+    if sessions:
+        phase("Завершение сеансов пользователей")
+        for item in sessions:
+            loginctl("terminate-session", item["id"])
+        pending = wait_sessions([item["id"] for item in sessions], SESSION_WAIT)
+        for sid in pending:
+            loginctl("kill-session", sid, "--signal=SIGKILL")
+        if pending:
+            wait_sessions(pending, KILL_GRACE)
+        notes.append("Завершены сеансы пользователей: " + ", ".join(sorted(set(i["name"] for i in sessions))))
+    stop_user_managers(uids, notes)
+    holders = mount_holders(targets, keep)
+    if holders:
+        phase("Завершение программ на %s" % ", ".join(targets))
+        names = sorted(set(item["name"] for item in holders))
+        signal_pids([item["pid"] for item in holders], signal.SIGTERM)
+        deadline = time.time() + KILL_GRACE
+        while holders and time.time() < deadline:
+            time.sleep(0.5)
+            holders = mount_holders(targets, keep)
+        if holders:
+            signal_pids([item["pid"] for item in holders], signal.SIGKILL)
+            time.sleep(1.0)
+        notes.append("Завершены программы: " + ", ".join(names[:12]) + (" и другие" if len(names) > 12 else ""))
+    return ["%s (%d)" % (item["name"], item["pid"]) for item in mount_holders(targets, keep)[:6]]
+
+
+def unmount_live(device, planned, dry, ctx=None):
+    """Отключить смонтированный раздел цели; ответ - команды.
+
+    Отказ, если точка нужна системе или монтирования не совпали с планом. Всё, что работает
+    внутри точек (сеансы пользователей, их службы, программы), завершается. Вложенные монтирования
+    (например /boot/efi внутри /boot) отключаются первыми и попадают в ctx["remount"]: их
+    подключают обратно после переноса.
+    """
+    ctx = ctx if ctx is not None else {"notes": [], "remount": []}
     mounts = parse_mountinfo(read_text("/proc/self/mountinfo"))
     own = mounts_of(mounts, device, node_majmin(device))
     targets = sorted(set(m["target"] for m in own), key=lambda t: (-t.count("/"), t))
-    commands = ["umount %s" % t for t in targets]
+    inner = []
     for target in targets:
         if mount_blocked(target, LIVE_BLOCKED):
             raise OpError("%s смонтирован в %s: эту точку нельзя отключить на лету" % (device, target))
         if target not in planned:
             raise OpError("%s смонтирован в %s, а при анализе этого не было: повторите анализ" % (device, target))
-        inner = [m["target"] for m in mounts if m["target"].startswith(target.rstrip("/") + "/") and m not in own]
-        if inner:
-            raise OpError("Внутри %s смонтировано другое устройство (%s)" % (target, inner[0]))
+        for mount in mounts:
+            point = mount["target"]
+            if point.startswith(target.rstrip("/") + "/") and mount not in own and point not in inner:
+                if mount_blocked(point, LIVE_BLOCKED):
+                    raise OpError("Внутри %s смонтирован %s: эту точку нельзя отключить на лету" % (target, point))
+                inner.append(point)
+    every = sorted(inner, key=lambda t: (-t.count("/"), t)) + targets
+    commands = []
+    if targets:
+        commands.append("завершить сеансы, службы пользователей и программы в %s" % ", ".join(every))
+    commands += ["umount %s" % t for t in every]
     if dry or not targets:
         return commands
-    for target in targets:
-        users = mount_users(target)
-        if users:
-            raise OpError("Раздел %s (%s) занят: %s. Закройте эти программы или выберите замену с перезагрузкой"
-                          % (device, target, ", ".join(users)))
+    left = release_mounts(every, ctx["notes"])
+    if left:
+        raise OpError("Раздел %s (%s) занят, программы не завершились: %s" % (device, ", ".join(targets), ", ".join(left)))
     done = []
-    for target in targets:
+    for target in every:
         phase("Отключение %s" % target)
         result = run(["umount", target], timeout=120, check=False)
         if result.returncode != 0:
-            for back in reversed(done):
-                run(["mount", back], timeout=120, check=False)
+            # Пока завершались программы, точку могли занять снова (вход пользователя): ещё попытка.
+            release_mounts([target], ctx["notes"])
+            result = run(["umount", target], timeout=120, check=False)
+        if result.returncode != 0:
+            remount_points(list(reversed(done)), device)
             text = (result.stderr or result.stdout or "").strip().splitlines()
             raise OpError("Не удалось отключить %s: %s" % (target, text[-1] if text else "ошибка umount"))
         done.append(target)
+    for point in sorted(inner, key=lambda t: (t.count("/"), t)):
+        if point not in ctx["remount"]:
+            ctx["remount"].append(point)
+    ctx.setdefault("unmounted", []).append({"device": device, "points": targets, "inner": inner})
     settle()
     return commands
+
+
+def remount_points(points, device=""):
+    """Подключить точки обратно (по fstab, иначе устройство device); ответ - предупреждения."""
+    warnings = []
+    mounted = mounted_targets()
+    for point in points:
+        if point in mounted:
+            continue
+        result = run(["mount", point], timeout=300, check=False)
+        if result.returncode != 0 and device:
+            result = run(["mount", device, point], timeout=300, check=False)
+        if result.returncode != 0:
+            text = (result.stderr or result.stdout or "").strip().splitlines()
+            warnings.append("Не удалось подключить %s: %s" % (point, text[-1] if text else "ошибка mount"))
+        else:
+            mounted.add(point)
+    return warnings
 
 
 def mount_of_device(path):
@@ -978,7 +1444,7 @@ def safe_label(value, limit, upper=False):
     return text.upper() if upper else text
 
 
-def mkfs_command(device, fstype, label, size, swap=False):
+def mkfs_command(device, fstype, label, size, swap=False, uuid=""):
     if swap:
         return ["mkswap"] + (["-L", safe_label(label, 15)] if label else []) + [device]
     if fstype in ("ext2", "ext3", "ext4"):
@@ -990,7 +1456,9 @@ def mkfs_command(device, fstype, label, size, swap=False):
     if fstype == "vfat":
         bits = "32" if size >= 64 * MIB else "16"
         tool = "mkfs.fat" if which("mkfs.fat") and not which("mkfs.vfat") else "mkfs.vfat"
-        return [tool, "-F", bits] + (["-n", safe_label(label, 11, True)] if label else []) + [device]
+        # Номер тома прежнего раздела EFI: на него ссылаются fstab цели и настройки загрузчика.
+        serial = ["-i", uuid.replace("-", "")] if re.match(r"^[0-9A-Fa-f]{4}-?[0-9A-Fa-f]{4}$", uuid or "") else []
+        return [tool, "-F", bits] + serial + (["-n", safe_label(label, 11, True)] if label else []) + [device]
     raise OpError("Неподдерживаемая ФС: %s" % fstype)
 
 
@@ -1030,7 +1498,15 @@ def wait_node(path, timeout=20):
 
 
 def part_type(table, kind):
+    """Тип раздела: имя из GPT_TYPES/DOS_TYPES или "raw:<тип>" (тип раздела источника для копии образом)."""
     types = GPT_TYPES if table == "gpt" else DOS_TYPES
+    if str(kind).startswith("raw:"):
+        value = kind[4:]
+        if table == "gpt" and re.match(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$", value):
+            return value.upper()
+        if table != "gpt" and re.match(r"^(0x)?[0-9A-Fa-f]{1,2}$", value):
+            return value.lower().replace("0x", "")
+        return types["linux"]
     return types.get(kind, types["linux"])
 
 
@@ -1102,7 +1578,15 @@ def prepare(params):
     rows = {}
     created = []
     wiped = []
+    ctx = {"notes": [], "remount": [], "op": op}
     try:
+        if not dry:
+            # Сначала освобождаются все заменяемые смонтированные разделы и только потом что-то стирается:
+            # отказ освобождения (занятый /home) не должен застать уже очищенный раздел EFI.
+            for step in steps:
+                if step.get("do") == "replace" and step.get("unmount"):
+                    unmount_live(step["device"], step["unmount"], False, ctx)
+                    step["released"] = True
         for step in steps:
             kind = step.get("do")
             if kind == "newtable":
@@ -1116,13 +1600,25 @@ def prepare(params):
                         run(["sfdisk", "--quiet", disk], stdin="label: gpt\n", timeout=120)
                     settle()
             elif kind == "shrink_btrfs":
-                commands += shrink_btrfs(step, no_tell, dry)
+                commands += shrink_btrfs(step, no_tell, dry, ctx)
+            elif kind == "shrink_ext":
+                commands += shrink_ext(step, no_tell, dry, ctx)
             elif kind in ("create", "replace"):
-                device, cmds = make_partition(step, no_tell, dry, created, wiped)
+                device, cmds = make_partition(step, no_tell, dry, created, wiped, ctx)
                 commands += cmds
+                if is_true(step.get("image")):
+                    # Образ пишется в раздел при приёме: файловой системы здесь нет.
+                    commands.append("образ раздела источника -> %s" % (device or "<новый раздел>"))
+                    if not dry:
+                        info = blkid(device)
+                        info.update(created=kind == "create", disk=step.get("disk") or "", image=True,
+                                    number=next((n for d, n in created if partition_path(d, n) == device), 0))
+                        rows[step["key"]] = info
+                    continue
                 swap = is_true(step.get("swap"))
+                keep = (step.get("old_uuid") or "") if is_true(step.get("keep_uuid")) else ""
                 mk = mkfs_command(device or "<новый раздел>", step.get("fstype") or "", step.get("label") or "",
-                                  as_int(step.get("size")), swap)
+                                  as_int(step.get("size")), swap, keep)
                 commands.append(" ".join(mk))
                 if not dry:
                     phase("Файловая система на %s" % device)
@@ -1137,21 +1633,48 @@ def prepare(params):
     except Exception:
         if not dry:
             rollback(created, no_tell)
+            # Очищенные разделы с резервной копией возвращаются как были (и подключаются обратно).
+            restored = set()
+            for item in wiped:
+                try:
+                    if restore_partition(op, item["device"]):
+                        restored.add(item["device"])
+                        ctx["notes"].append("%s возвращён из резервной копии" % item["device"])
+                except (OSError, OpError) as error:
+                    screen_write("Ошибка возврата %s: %s" % (item["device"], error))
+            wiped = [item for item in wiped if item["device"] not in restored]
             if wiped:
                 # Очищенный раздел больше не смонтируется: без nofail загрузка цели ждала бы его.
                 mark_fstab_failed(op, wiped)
+            else:
+                drop_backups(op)
+            # Отключённые, но не тронутые разделы подключаются обратно.
+            gone = set(item["device"] for item in wiped) | restored
+            for item in reversed(ctx.get("unmounted") or []):
+                if item["device"] not in gone:
+                    remount_points(sorted(item["points"], key=lambda t: (t.count("/"), t)), item["device"])
+                remount_points(sorted(item["inner"], key=lambda t: (t.count("/"), t)))
         raise
-    return {"op": op, "rows": rows, "commands": commands, "dry_run": dry}
+    return {"op": op, "rows": rows, "commands": commands, "dry_run": dry, "notes": ctx["notes"],
+            "remount": ctx["remount"]}
 
 
-def make_partition(step, no_tell, dry, created, wiped):
+def size_small(device, dry):
+    """Раздел получит резервную копию перед очисткой (не больше BACKUP_MAX)."""
+    size = device_size(device) if os.path.exists(device) else 0
+    return 0 < size <= BACKUP_MAX
+
+
+def make_partition(step, no_tell, dry, created, wiped, ctx=None):
     """Создать раздел в свободном месте или очистить заменяемый; путь устройства и команды."""
     commands = []
     if step["do"] == "replace":
         device = step["device"]
         live = step.get("unmount") or []
-        if live:
-            commands += unmount_live(device, live, dry)
+        if live and not step.get("released"):
+            commands += unmount_live(device, live, dry, ctx)
+        if size_small(device, dry):
+            commands.append("резервная копия %s -> %s" % (device, backup_dir(ctx["op"]) if ctx else BACKUP_DIR))
         commands.append("wipefs -a %s" % device)
         # При проверке без изменений раздел ещё смонтирован: отключится на лету или после перезагрузки.
         if not ((live or is_true(step.get("after_reboot"))) and dry):
@@ -1159,7 +1682,11 @@ def make_partition(step, no_tell, dry, created, wiped):
             if reason:
                 raise OpError(reason)
         if dry:
+            if ctx is not None and boot_critical(device, live) and device_size(device) > BACKUP_MAX:
+                raise OpError("Раздел загрузки %s больше %d МиБ: без резервной копии он не заменяется"
+                              % (device, BACKUP_MAX // MIB))
             return device, commands
+        backup_partition(ctx["op"], device, live)
         phase("Очистка %s" % device)
         run(["wipefs", "-a", device], timeout=120)
         wiped.append({"device": device, "old_uuid": step.get("old_uuid") or ""})
@@ -1193,6 +1720,89 @@ def make_partition(step, no_tell, dry, created, wiped):
     return device, commands
 
 
+def backup_dir(op):
+    return posixpath.join(BACKUP_DIR, check_op(op))
+
+
+def backup_index(op):
+    return read_json(posixpath.join(backup_dir(op), "index.json")) or {}
+
+
+def boot_critical(device, points):
+    """Раздел загрузки: EFI (тип или vfat) или точка /boot... - без его копии очистка запрещена."""
+    info = blkid(device)
+    kind = (run(["blkid", "-p", "-s", "PART_ENTRY_TYPE", "-o", "value", device], timeout=30, check=False).stdout or "")
+    if kind.strip().lower() == ESP_GUID or info.get("fstype") == "vfat":
+        return True
+    return any(p == "/boot" or p.startswith("/boot/") or p == "/efi" for p in points)
+
+
+def backup_partition(op, device, points):
+    """Образ раздела device в BACKUP_DIR до очистки; ответ - путь файла или пустая строка (копия не нужна)."""
+    size = device_size(device)
+    critical = boot_critical(device, points)
+    if size > BACKUP_MAX:
+        if critical:
+            raise OpError("Раздел загрузки %s больше %d МиБ: резервная копия перед заменой не делается, "
+                          "замена отменена" % (device, BACKUP_MAX // MIB))
+        return ""
+    directory = backup_dir(op)
+    os.makedirs(directory, 0o700, exist_ok=True)
+    stat = os.statvfs(directory)
+    if stat.f_bavail * stat.f_frsize < size + BACKUP_RESERVE:
+        if critical:
+            raise OpError("На корневой ФС нет %d МиБ для резервной копии раздела загрузки %s: замена отменена"
+                          % ((size + BACKUP_RESERVE) // MIB, device))
+        return ""
+    phase("Резервная копия %s" % device)
+    path = posixpath.join(directory, re.sub(r"[^0-9A-Za-z]", "_", device) + ".img")
+    with open(device, "rb") as src, open(path, "wb") as dst:
+        while True:
+            data = src.read(CHUNK)
+            if not data:
+                break
+            dst.write(data)
+        dst.flush()
+        os.fsync(dst.fileno())
+    if os.path.getsize(path) != size:
+        raise OpError("Резервная копия %s неполная: замена отменена" % device)
+    index = backup_index(op)
+    index[device] = {"file": path, "size": size, "points": list(points)}
+    write_json(posixpath.join(directory, "index.json"), index)
+    return path
+
+
+def restore_partition(op, device):
+    """Вернуть раздел из резервной копии операции; True - вернули (точки подключены обратно)."""
+    item = backup_index(op).get(device)
+    if not isinstance(item, dict) or not os.path.isfile(str(item.get("file"))):
+        return False
+    if device_busy(device):
+        return False
+    phase("Возврат %s из резервной копии" % device)
+    with open(item["file"], "rb") as src:
+        fd = os.open(device, os.O_WRONLY)
+        try:
+            while True:
+                data = src.read(CHUNK)
+                if not data:
+                    break
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    settle()
+    points = [p for p in item.get("points") or [] if isinstance(p, str)]
+    remount_points(sorted(points, key=lambda t: (t.count("/"), t)), device)
+    return True
+
+
+def drop_backups(op):
+    shutil.rmtree(backup_dir(op), ignore_errors=True)
+
+
 def rollback(created, no_tell):
     for disk, number in reversed(created):
         with DiskLock(disk):
@@ -1205,42 +1815,28 @@ def rollback(created, no_tell):
 def undo(params):
     """Убрать разделы неудавшейся операции: созданные удаляются, заменённые очищаются."""
     check_op(params.get("op"))
+    screen_write("Удаление разделов неудавшегося переноса")
     no_tell = sfdisk_no_tell()
     done = []
     created = []
+    restored = []
     for item in params.get("items") or []:
         device = item.get("device") or ""
         if not device or device_busy(device):
+            continue
+        if not item.get("created") and restore_partition(params["op"], device):
+            restored.append(device)
             continue
         run(["wipefs", "-a", device], timeout=120, check=False)
         if item.get("created") and item.get("disk") and as_int(item.get("number")):
             created.append((item["disk"], as_int(item["number"])))
         done.append(device)
     rollback(created, no_tell)
-    return {"done": done}
+    return {"done": done, "restored": restored}
 
 
-def shrink_btrfs(step, no_tell, dry):
-    """Уменьшить смонтированный btrfs и его раздел до step["size"] байт."""
-    device, disk, number = step["device"], step["disk"], as_int(step.get("number"))
-    new_size = as_int(step.get("size"))
-    fs_size = new_size - 16 * MIB
-    commands = ["btrfs filesystem resize <devid>:%d <точка монтирования>" % fs_size,
-                "sfdisk -N %d %s <<< ', %dMiB'" % (number, disk, new_size // MIB),
-                "partx -u --nr %d %s" % (number, disk),
-                "btrfs filesystem resize <devid>:max <точка монтирования>"]
-    mount = mount_of_device(device)
-    if not mount:
-        raise OpError("%s не смонтирован на запись: сжатие на лету невозможно" % device)
-    if dry:
-        return commands
-    show = run(["btrfs", "filesystem", "show", mount], timeout=60).stdout
-    devids = re.findall(r"^\s*devid\s+(\d+)", show, re.M)
-    if len(devids) != 1:
-        raise OpError("btrfs на нескольких устройствах")
-    devid = devids[0]
-    phase("Сжатие %s" % device)
-    run(["btrfs", "filesystem", "resize", "%s:%d" % (devid, fs_size), mount], timeout=7200)
+def resize_partition(disk, number, device, new_size, no_tell):
+    """Новый конец раздела (начало то же) и проверка, что ядро его увидело."""
     with DiskLock(disk):
         sector, _table = sector_of(disk)
         run(sfdisk_base(no_tell) + ["--quiet", "-N", str(number), disk], stdin=", %d\n" % (new_size // sector),
@@ -1251,7 +1847,92 @@ def shrink_btrfs(step, no_tell, dry):
     actual = as_int(read_text("/sys/class/block/%s/size" % posixpath.basename(device)).strip()) * 512
     if actual != new_size:
         raise OpError("Ядро не применило новый размер %s" % device)
-    run(["btrfs", "filesystem", "resize", "%s:max" % devid, mount], timeout=600)
+
+
+def shrink_btrfs(step, no_tell, dry, ctx=None):
+    """Уменьшить btrfs и его раздел до step["size"] байт; несмонтированный монтируется на время."""
+    device, disk, number = step["device"], step["disk"], as_int(step.get("number"))
+    new_size = as_int(step.get("size"))
+    fs_size = new_size - 16 * MIB
+    commands = ["btrfs filesystem resize <devid>:%d <точка монтирования>" % fs_size,
+                "sfdisk -N %d %s <<< ', %dMiB'" % (number, disk, new_size // MIB),
+                "partx -u --nr %d %s" % (number, disk),
+                "btrfs filesystem resize <devid>:max <точка монтирования>"]
+    mount = mount_of_device(device)
+    any_mount = mounts_of(parse_mountinfo(read_text("/proc/self/mountinfo")), device, node_majmin(device))
+    if not mount and any_mount:
+        raise OpError("%s смонтирован только для чтения: сжатие невозможно" % device)
+    if not mount:
+        commands.insert(0, "mount -o subvolid=5 %s <временная точка>" % device)
+    if dry:
+        return commands
+    temp = None
+    try:
+        if not mount:
+            op = check_op((ctx or {}).get("op") or "")
+            temp = TempMount(device, posixpath.join(op_dir(op), "shrink-" + re.sub(r"[^0-9A-Za-z]", "_", device)),
+                             "rw,subvolid=5", "btrfs")
+            mount = temp.__enter__()
+        show = run(["btrfs", "filesystem", "show", mount], timeout=60).stdout
+        devids = re.findall(r"^\s*devid\s+(\d+)", show, re.M)
+        if len(devids) != 1:
+            raise OpError("btrfs на нескольких устройствах")
+        devid = devids[0]
+        phase("Сжатие %s" % device)
+        run(["btrfs", "filesystem", "resize", "%s:%d" % (devid, fs_size), mount], timeout=7200)
+        resize_partition(disk, number, device, new_size, no_tell)
+        run(["btrfs", "filesystem", "resize", "%s:max" % devid, mount], timeout=600)
+    finally:
+        if temp is not None:
+            temp.close()
+    return commands
+
+
+def shrink_ext(step, no_tell, dry, ctx):
+    """Уменьшить ext2/3/4 и его раздел до step["size"] байт без перезагрузки.
+
+    Смонтированный раздел (точки step["unmount"]) отключается на время сжатия: всё, что в нём
+    работает, завершается; после сжатия точки подключаются обратно.
+    """
+    device, disk, number = step["device"], step["disk"], as_int(step.get("number"))
+    new_size = as_int(step.get("size"))
+    fs_k = (new_size - 16 * MIB) // 1024
+    planned = [m for m in step.get("unmount") or [] if isinstance(m, str)]
+    local = {"notes": ctx["notes"], "remount": [], "op": ctx.get("op")}
+    commands = []
+    if planned:
+        commands += unmount_live(device, planned, dry, local)
+    commands += ["e2fsck -f -y %s" % device, "resize2fs %s %dK" % (device, fs_k),
+                 "sfdisk -N %d %s <<< ', %dMiB'" % (number, disk, new_size // MIB),
+                 "partx -u --nr %d %s" % (number, disk), "resize2fs %s" % device]
+    commands += ["mount %s" % point for point in planned]
+    if dry:
+        if not planned:
+            reason = device_busy(device)
+            if reason:
+                raise OpError(reason)
+        return commands
+    try:
+        reason = device_busy(device)
+        if reason:
+            raise OpError(reason)
+        if blkid(device).get("fstype") not in EXT:
+            raise OpError("%s - не ext2/3/4: сжатие невозможно" % device)
+        current = as_int(read_text("/sys/class/block/%s/size" % posixpath.basename(device)).strip()) * 512
+        if current and new_size >= current:
+            raise OpError("%s уже не больше %d МиБ: план устарел, повторите анализ" % (device, new_size // MIB))
+        phase("Проверка ФС %s" % device)
+        result = run(["e2fsck", "-f", "-y", device], timeout=7200, check=False)
+        if result.returncode >= 4:
+            tail = (result.stdout or result.stderr or "").strip().splitlines()
+            raise OpError("e2fsck %s: код %d %s" % (device, result.returncode, tail[-1] if tail else ""))
+        phase("Сжатие %s" % device)
+        run(["resize2fs", device, "%dK" % fs_k], timeout=7200)
+        resize_partition(disk, number, device, new_size, no_tell)
+        run(["resize2fs", device], timeout=3600)
+    finally:
+        if planned:
+            ctx["notes"].extend(remount_points(planned, device) + remount_points(local["remount"]))
     return commands
 
 
@@ -1433,40 +2114,110 @@ def read_chunk(stream):
     return stream.read1(CHUNK) if hasattr(stream, "read1") else stream.read(CHUNK)
 
 
+class Packer:
+    """Сжатие потока для sink: write(кусок), close(); без сжатия куски идут прямо в sink."""
+
+    def __init__(self, kind, sink, pids):
+        self.sink = sink
+        self.errors = []
+        self.comp = None
+        self.reader = None
+        command = compressor(kind)
+        if command:
+            self.comp = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            pids.add(self.comp)
+            self.reader = threading.Thread(target=self._pump, daemon=True)
+            self.reader.start()
+
+    def _pump(self):
+        try:
+            while True:
+                data = read_chunk(self.comp.stdout)
+                if not data:
+                    break
+                self.sink(data)
+        except Exception as error:  # noqa: BLE001 - ошибка приёмника завершает передачу
+            self.errors.append(error)
+            self.comp.kill()
+
+    def write(self, data):
+        if self.errors:
+            raise self.errors[0]
+        if self.comp is not None:
+            self.comp.stdin.write(data)
+        else:
+            self.sink(data)
+
+    def close(self):
+        if self.comp is None:
+            return
+        self.comp.stdin.close()
+        self.comp.wait()
+        self.reader.join()
+        if self.errors:
+            raise self.errors[0]
+        if self.comp.returncode != 0:
+            raise OpError("Сжатие завершилось с кодом %d" % self.comp.returncode)
+
+    def kill(self):
+        if self.comp is not None and self.comp.poll() is None:
+            self.comp.kill()
+
+
+def device_size(device):
+    return as_int(read_text("/sys/class/block/%s/size" % posixpath.basename(os.path.realpath(device))).strip()) * 512
+
+
+def produce_image(params, sink, pids):
+    """Раздел источника образом целиком -> (сжатие) -> sink; для ФС, которую скрипт не разбирает."""
+    device = params["device"]
+    if majmin_changed(device, params.get("majmin")):
+        raise OpError("Устройство %s изменилось после анализа" % device)
+    if mount_of_device(device):
+        raise OpError("%s смонтирован на запись: копия образом невозможна" % device)
+    total = device_size(device) or as_int(params.get("used"))
+    packer = Packer(params.get("compression") or "none", sink, pids)
+    done = 0
+    last = 0.0
+    phase("Передача образа")
+    emit_progress(0, total)
+    fd = os.open(device, os.O_RDONLY)
+    try:
+        while True:
+            data = os.read(fd, CHUNK)
+            if not data:
+                break
+            packer.write(data)
+            done += len(data)
+            if time.time() - last > 0.5:
+                emit_progress(done, max(total, done))
+                last = time.time()
+        packer.close()
+    except BaseException:
+        packer.kill()
+        raise
+    finally:
+        os.close(fd)
+    emit_progress(done, max(total, done))
+    return {"bytes": done, "warnings": []}
+
+
 def produce(params, sink, pids):
     """tar каталогов источника -> (сжатие) -> sink(кусок); ход по байтам tar от занятого."""
+    if params.get("method") == "image":
+        return produce_image(params, sink, pids)
     directory = op_dir(params["op"])
     total = as_int(params.get("used"))
-    kind = params.get("compression") or "none"
     help_text = run(["tar", "--help"], timeout=30, check=False).stdout
     xattrs = "--xattrs" in help_text
     acls = "--acls" in help_text
     source = Source(params, directory)
     warnings = []
+    packer = None
     try:
         phase("Подготовка источника")
         source.open()
-        comp_cmd = compressor(kind)
-        comp = None
-        reader = None
-        errors = []
-        if comp_cmd:
-            comp = subprocess.Popen(comp_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            pids.add(comp)
-
-            def pump():
-                try:
-                    while True:
-                        data = read_chunk(comp.stdout)
-                        if not data:
-                            break
-                        sink(data)
-                except Exception as error:  # noqa: BLE001 - ошибка приёмника завершает передачу
-                    errors.append(error)
-                    comp.kill()
-
-            reader = threading.Thread(target=pump, daemon=True)
-            reader.start()
+        packer = Packer(params.get("compression") or "none", sink, pids)
         done = 0
         last = 0.0
         phase("Передача")
@@ -1483,12 +2234,7 @@ def produce(params, sink, pids):
                     if not data:
                         break
                     done += len(data)
-                    if errors:
-                        raise errors[0]
-                    if comp is not None:
-                        comp.stdin.write(data)
-                    else:
-                        sink(data)
+                    packer.write(data)
                     if time.time() - last > 0.5:
                         emit_progress(done, max(total, done))
                         last = time.time()
@@ -1503,16 +2249,13 @@ def produce(params, sink, pids):
                 warnings.append("Часть файлов менялась во время копирования")
             elif code != 0:
                 raise OpError("tar: %s" % (" ".join(tail) or "код %d" % code))
-        if comp is not None:
-            comp.stdin.close()
-            comp.wait()
-            reader.join()
-            if errors:
-                raise errors[0]
-            if comp.returncode != 0:
-                raise OpError("Сжатие завершилось с кодом %d" % comp.returncode)
+        packer.close()
         emit_progress(done, max(total, done))
         return {"bytes": done, "warnings": warnings}
+    except BaseException:
+        if packer is not None:
+            packer.kill()
+        raise
     finally:
         source.close()
 
@@ -1599,8 +2342,139 @@ def fix_copied_fstab(root, subvols, mapping):
     return warnings
 
 
+def fix_boot_configs(root, mapping):
+    """UUID разделов источника в настройках загрузчика копии раздела EFI -> разделы цели.
+
+    Ответ - заметки (какие файлы изменены)."""
+    uuids = dict((k.lower(), v) for k, v in (mapping.get("uuid") or {}).items() if k and v and k.lower() != v.lower())
+    if not uuids:
+        return []
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(uuids, key=len, reverse=True)), re.I)
+    changed = []
+    for folder, _dirs, files in os.walk(root):
+        for name in files:
+            if not name.lower().endswith(BOOT_CONFIGS):
+                continue
+            path = posixpath.join(folder, name)
+            try:
+                if os.path.islink(path) or os.path.getsize(path) > MIB:
+                    continue
+                with open(path, "rb") as handle:
+                    text = handle.read().decode("utf-8", "surrogateescape")
+            except OSError:
+                continue
+            new = pattern.sub(lambda match: uuids[match.group(0).lower()], text)
+            if new != text:
+                with open(path, "wb") as handle:
+                    handle.write(new.encode("utf-8", "surrogateescape"))
+                changed.append(posixpath.relpath(path, root))
+    if not changed:
+        return []
+    return ["Загрузчик: ссылки на разделы источника заменены разделами цели в %s" % ", ".join(sorted(changed)[:6])]
+
+
+def receive_image(params, stdin_fd=0):
+    """Принять образ раздела источника прямо в раздел params["device"]."""
+    op = check_op(params.get("op"))
+    directory = op_dir(op)
+    device = params["device"]
+    reason = device_busy(device)
+    if reason:
+        raise OpError(reason)
+    size = as_int(params.get("size"))
+    capacity = device_size(device)
+    if size and capacity and capacity < size:
+        raise OpError("Раздел %s меньше образа (%d МиБ из %d МиБ)" % (device, capacity // MIB, size // MIB))
+    safe = re.sub(r"[^0-9A-Za-z]", "_", device)
+    pids = Pids(directory, "receive-" + safe)
+    ok = False
+    total = 0
+    written = [0]
+    errors = []
+    dec = None
+    fd = os.open(device, os.O_WRONLY | getattr(os, "O_EXCL", 0))
+    screen_write("Приём образа %s в %s" % (params.get("key") or "", device))
+    meter = ScreenMeter("Записано " + device, size)
+
+    def put(data):
+        if capacity and written[0] + len(data) > capacity:
+            raise OpError("Образ больше раздела %s" % device)
+        view = memoryview(data)
+        while view:
+            count = os.write(fd, view)
+            view = view[count:]
+        written[0] += len(data)
+        meter.tick(written[0])
+
+    try:
+        command = decompressor(params.get("compression") or "none")
+        if command:
+            dec = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            pids.add(dec)
+
+            def feed():
+                count = 0
+                try:
+                    while True:
+                        data = os.read(stdin_fd, CHUNK)
+                        if not data:
+                            break
+                        count += len(data)
+                        dec.stdin.write(data)
+                except Exception as error:  # noqa: BLE001 - причина уходит итогом приёма
+                    errors.append(error)
+                finally:
+                    errors.append(count)
+                    try:
+                        dec.stdin.close()
+                    except OSError:
+                        pass
+
+            feeder = threading.Thread(target=feed, daemon=True)
+            feeder.start()
+            while True:
+                data = read_chunk(dec.stdout)
+                if not data:
+                    break
+                put(data)
+            feeder.join()
+            if dec.wait() != 0:
+                raise OpError("Распаковка сжатого потока завершилась с кодом %d" % dec.returncode)
+            failures = [e for e in errors if isinstance(e, Exception)]
+            if failures:
+                raise OpError("Приём образа: %s" % failures[0])
+            total = sum(e for e in errors if isinstance(e, int))
+        else:
+            while True:
+                data = os.read(stdin_fd, CHUNK)
+                if not data:
+                    break
+                total += len(data)
+                put(data)
+        os.fsync(fd)
+        meter.tick(written[0], final=True)
+        if written[0] == 0:
+            raise OpError("Поток данных пуст: источник ничего не передал")
+        if size and written[0] != size:
+            raise OpError("Образ передан не полностью (%d МиБ из %d МиБ)" % (written[0] // MIB, size // MIB))
+        ok = True
+    finally:
+        if dec is not None and dec.poll() is None:
+            dec.kill()
+        os.close(fd)
+        pids.close()
+        if not ok:
+            run(["wipefs", "-a", device], timeout=120, check=False)
+    settle()
+    info = blkid(device)
+    return {"key": params.get("key"), "device": device, "bytes": total, "warnings": [], "uuid": info["uuid"],
+            "partuuid": info["partuuid"]}
+
+
 def receive_into(params, stdin_fd=0):
-    """Принять поток tar в раздел params["device"] (ФС уже создана)."""
+    """Принять поток tar в раздел params["device"] (ФС уже создана); образ - прямо в раздел."""
+    if is_true(params.get("image")):
+        return receive_image(params, stdin_fd)
     op = check_op(params.get("op"))
     directory = op_dir(op)
     device, fstype = params["device"], params["fstype"]
@@ -1612,6 +2486,8 @@ def receive_into(params, stdin_fd=0):
     dst = TempMount(device, posixpath.join(directory, "dst-" + safe), "rw", fstype)
     ok = False
     total = 0
+    screen_write("Приём раздела %s в %s" % (params.get("key") or "", device))
+    meter = ScreenMeter("Принято " + device)
     tar = dec = None
     try:
         dst.__enter__()
@@ -1641,7 +2517,9 @@ def receive_into(params, stdin_fd=0):
                 break
             total += len(data)
             feed.write(data)
+            meter.tick(total)
         feed.close()
+        meter.tick(total, final=True)
         if dec is not None and dec.wait() != 0:
             raise OpError("Распаковка сжатого потока завершилась с кодом %d" % dec.returncode)
         code = tar.wait()
@@ -1657,9 +2535,11 @@ def receive_into(params, stdin_fd=0):
         if fstype == "btrfs" and default and default in subvols:
             run(["btrfs", "subvolume", "set-default", posixpath.join(dst.path, default)], timeout=60)
         warnings += fix_copied_fstab(dst.path, subvols if fstype == "btrfs" else [], params.get("fstab_map") or {})
+        notes = fix_boot_configs(dst.path, params.get("fstab_map") or {}) if fstype == "vfat" else []
         run(["sync"], timeout=600, check=False)
         ok = True
-        return {"key": params.get("key"), "device": device, "bytes": total, "warnings": warnings}
+        screen_write("Раздел %s готов" % device)
+        return {"key": params.get("key"), "device": device, "bytes": total, "warnings": warnings, "notes": notes}
     finally:
         for proc in (tar, dec):
             if proc is not None and proc.poll() is None:
@@ -1860,6 +2740,7 @@ def mount_points(points, warnings):
 
 def finalize(params):
     op = check_op(params.get("op"))
+    screen_write("Настройка /etc/fstab и подключение разделов")
     original = read_text("/etc/fstab")
     text, warnings = update_target_fstab(original, params.get("replace"), params.get("append"), params.get("swaps"))
     for item in params.get("failed") or []:
@@ -1879,6 +2760,8 @@ def finalize(params):
     for item in params.get("swaps") or []:
         run(["swapon", "UUID=" + item["uuid"]], timeout=60, check=False)
     mount_points(params.get("mount"), warnings)
+    # Перенос закончен (удачные разделы на месте, неудачные возвращены): резервные копии не нужны.
+    drop_backups(op)
     if is_true(params.get("unlease", True)):
         unlease(op)
     return {"op": op, "warnings": warnings, "changed": text != original}
@@ -2236,6 +3119,7 @@ def direct_entry(op):
         params = jobs.get(command[1])
         if not isinstance(params, dict):
             return reply({"error": "Нет задания приёма %s" % command[1]}, 1)
+        screen_attach(op)
         return reply(receive_into(dict(params, op=op)))
     return reply({"error": "Команда не разрешена"}, 1)
 
@@ -2511,6 +3395,10 @@ def main(argv, source=""):
             return reply(offline_restore(decode_arg(argv[1])))
         if command == "offline-abort" and len(argv) == 2:
             return reply(offline_abort(decode_arg(argv[1])))
+        if command == "screen-on" and len(argv) == 2:
+            return reply(screen_on(decode_arg(argv[1])))
+        if command == "screen-off" and len(argv) == 2:
+            return reply(screen_off(decode_arg(argv[1])))
         if command == "reboot" and len(argv) == 1:
             return reply(reboot_host())
         if command == "boot-id" and len(argv) == 1:
@@ -2521,12 +3409,14 @@ def main(argv, source=""):
         if streaming:
             emit(ERROR_MARK, text)
             return 1
+        screen_write("Ошибка: " + text)
         return reply({"error": text}, 1)
     except Exception as error:  # noqa: BLE001 - причина уходит ядру одной строкой
         text = "%s: %s" % (type(error).__name__, error)
         if streaming:
             emit(ERROR_MARK, text)
             return 1
+        screen_write("Ошибка: " + text)
         return reply({"error": text}, 1)
 
 

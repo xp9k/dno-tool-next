@@ -11,8 +11,10 @@
 
 #include <QDialog>
 #include <QHash>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPair>
 #include <QSet>
 #include <QStringList>
 
@@ -24,6 +26,7 @@ class QPlainTextEdit;
 class QPushButton;
 class QRadioButton;
 class QSettings;
+class QSlider;
 class QSplitter;
 class QStackedWidget;
 class QStandardItem;
@@ -50,7 +53,15 @@ public:
     enum Page { SourcePage = 0, TargetsPage, OptionsPage, RunPage, PageCount };
     enum PartColumn { PartNameColumn = 0, PartFsColumn, PartLabelColumn, PartMountColumn, PartSizeColumn, PartUsedColumn,
                       PartMethodColumn, PartStateColumn, PartColumnCount };
-    enum TargetColumn { TargetHostColumn = 0, TargetInspectColumn, TargetPlanColumn, TargetColumnCount };
+    enum TargetColumn { TargetHostColumn = 0 };
+    // Части состояния цели в подсказке хоста дерева целей.
+    enum TargetStatusPart { InspectStatus = 0, PlanStatus };
+    // Отметка состояния цели на значке-мониторе: источник, нужен анализ, в очереди, идёт работа, ошибка
+    // анализа, всё размещается, размещается часть, перенос невозможен, ничего не переносится.
+    enum TargetBadge { NoBadge = 0, SourceBadge, QuestionBadge, QueuedBadge, BusyBadge, ErrorBadge, OkBadge, PartialBadge,
+                       BlockedBadge, SkippedBadge };
+    // Монитор темы (default, online, offline) с отметкой состояния.
+    static QIcon targetStatusIcon(const QString &monitor, int badge);
     enum PlanColumn { PlanSourceColumn = 0, PlanNeedColumn, PlanActionColumn, PlanDeviceColumn, PlanSizeColumn,
                       PlanMountColumn, PlanNoteColumn, PlanColumnCount };
     enum RunColumn { RunHostColumn = 0, RunPhaseColumn, RunProgressColumn, RunBytesColumn, RunRateColumn, RunEtaColumn,
@@ -59,7 +70,8 @@ public:
     static constexpr int KeyRole = Qt::UserRole + 71;
     static constexpr int ProgressRole = Qt::UserRole + 72;
     static constexpr int FlowRole = Qt::UserRole + 73;
-    static constexpr int ParallelValues[] = {1, 2, 4, 8, 16};
+    // Целей в волне: от 1 до ParallelMax (предел ядра).
+    static constexpr int ParallelMax = 32;
 
     CloneWizardDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
 
@@ -74,7 +86,10 @@ public:
     DeviceTreeView *targetTree() const { return m_targetTree; }
     QTreeWidget *partitionTable() const { return m_parts; }
     PartitionBarWidget *sourceBar() const { return m_sourceBar; }
+    // Полосы цели: как сейчас и после переноса по плану.
+    PartitionBarWidget *currentBar() const { return m_currentBar; }
     PartitionBarWidget *planBar() const { return m_planBar; }
+    QPushButton *closeButton() const { return m_close; }
     QTreeView *planView() const { return m_planView; }
     QStandardItemModel *planModel() const { return m_planModel; }
     QTreeWidget *runTree() const { return m_runTree; }
@@ -88,7 +103,8 @@ public:
     QCheckBox *confirmBox() const { return m_confirm; }
     QCheckBox *rebootBox() const { return m_reboot; }
     QCheckBox *compressBox() const { return m_compress; }
-    QComboBox *parallelCombo() const { return m_parallel; }
+    QSlider *parallelSlider() const { return m_parallel; }
+    QCheckBox *screenBox() const { return m_screen; }
     QRadioButton *relayRadio() const { return m_relay; }
     QRadioButton *directRadio() const { return m_direct; }
     QPlainTextEdit *log() const { return m_log; }
@@ -149,8 +165,13 @@ private:
     void updateSourceSelection();
     void refreshTargets();
     void refreshPlanView();
+    void refreshPlanBars(const QString &currentKey);
     void refreshSummary();
-    void setTargetCell(const QString &iid, int column, const QString &text, const QString &toolTip = {}, bool error = false);
+    void setTargetStatus(const QString &iid, int part, const QString &text, const QString &toolTip = {}, bool error = false);
+    // Состояние цели в дереве: монитор темы (default, online, offline), отметка и строки подсказки.
+    void describeTarget(const QString &iid, QString *monitor, int *badge, QStringList *lines, bool *error) const;
+    QPair<QString, QIcon> targetIcon(const QString &iid);
+    void updateTargetHost(const QString &iid, bool icons = true);
     void applyHostEvent(const QJsonObject &item);
     void applyRunItem(const QJsonObject &item);
     void onFinished(const QJsonObject &data);
@@ -161,7 +182,6 @@ private:
     void updateRunTotals();
     void showPlanMenu(const QPoint &pos);
     QString hostName(const QString &iid) const;
-    QStandardItem *targetCell(const QString &iid, int column) const;
 
     CoreConnection *m_connection;
     QSettings *m_settings = nullptr;
@@ -186,6 +206,7 @@ private:
     QLineEdit *m_targetSearch = nullptr;
     QPushButton *m_analyze = nullptr;
     QLabel *m_planTitle = nullptr;
+    PartitionBarWidget *m_currentBar = nullptr;
     PartitionBarWidget *m_planBar = nullptr;
     QTreeView *m_planView = nullptr;
     QStandardItemModel *m_planModel = nullptr;
@@ -194,7 +215,9 @@ private:
     QRadioButton *m_relay = nullptr;
     QRadioButton *m_direct = nullptr;
     QCheckBox *m_compress = nullptr;
-    QComboBox *m_parallel = nullptr;
+    QSlider *m_parallel = nullptr;
+    QLabel *m_parallelValue = nullptr;
+    QCheckBox *m_screen = nullptr;
     QTextBrowser *m_summary = nullptr;
     QCheckBox *m_confirm = nullptr;
     QCheckBox *m_reboot = nullptr;
@@ -208,6 +231,8 @@ private:
     QPlainTextEdit *m_log = nullptr;
     QPushButton *m_abort = nullptr;
 
+    QHash<QString, QString> m_targetPhase;  // ход анализа цели: «В очереди» или этап
+    QHash<QString, QIcon> m_badgeIcons;
     QHash<QString, CloneInspect> m_inspects;
     QHash<QString, QString> m_inspectErrors;
     QHash<QString, QString> m_names;

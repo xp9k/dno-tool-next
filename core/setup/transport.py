@@ -51,7 +51,8 @@ class SetupTransport:
                     channel.close()
 
     def run(
-        self, command, timeout=60, stdin_data=None, sensitive=False, ignore_abort=False
+        self, command, timeout=60, stdin_data=None, sensitive=False, ignore_abort=False,
+        cwd=None,
     ):
         deadline = time.monotonic() + timeout
         channel = None
@@ -77,6 +78,10 @@ class SetupTransport:
                 command = "sudo -S -p 'DNO_SETUP_SUDO:' -- bash -c " + shlex.quote(
                     "printf 'DNO_SETUP_READY\\n'; " + command
                 )
+            if cwd:
+                # Каталог всей цепочки (оболочка входа, sudo, команда): процессы сеанса не
+                # держат домашний каталог, и его раздел можно отключить.
+                command = "cd " + shlex.quote(cwd) + " && " + command
             channel = self.ssh.get_transport().open_session(timeout=remaining())
             with self._lock:
                 self._channels[channel] = ignore_abort

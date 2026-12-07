@@ -2,7 +2,9 @@
 
 Вход - ответы "inspect" скрипта хоста. Для каждой цели и каждого выбранного раздела
 источника считается действие: заменить раздел цели с той же меткой или точкой монтирования,
-занять свободную область, взять место у системного раздела (сжатие btrfs на лету) или ничего.
+занять свободную область, взять место у другого раздела цели (сжатие) или ничего. Сжатие:
+btrfs - на лету, ext2/3/4 - сразу (смонтированный отключается на время сжатия, программы на нём
+завершаются), ext с точкой, без которой система не работает, - при перезагрузке.
 Оператор может закрепить выбор ячейки (pins); закреплённые строки раскладываются первыми.
 """
 
@@ -21,9 +23,14 @@ MKFS_TOOL = {"ext2": "mkfs_ext2", "ext3": "mkfs_ext3", "ext4": "mkfs_ext4", "xfs
 # Точки монтирования, которые копия не занимает по умолчанию: они есть у самой цели.
 SYSTEM_MOUNTS = ("/", "/boot", "/boot/efi", "/efi")
 # Точки, без которых работающая система не обходится: на лету не отключаются (как в скрипте хоста).
-LIVE_BLOCKED = SYSTEM_MOUNTS + ("/usr", "/var", "/tmp")
-# Не заменяются и с перезагрузкой: корень, /usr (его монтирует initramfs) и загрузчик.
-REBOOT_BLOCKED = SYSTEM_MOUNTS + ("/usr",)
+# /boot и раздел EFI работающей системе не нужны: их можно отключить и заменить на лету.
+LIVE_BLOCKED = ("/", "/usr", "/var", "/tmp")
+# Не заменяются и с перезагрузкой: корень и /usr (его монтирует initramfs).
+REBOOT_BLOCKED = ("/", "/usr")
+EXT = ("ext2", "ext3", "ext4")
+ESP_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+# Типы разделов для копии образом, если таблицы источника и цели разные.
+DATA_FS = ("ntfs", "exfat", "vfat", "msdos")
 REBOOT_OFF = "Нужна перезагрузка цели: включите «Разрешить перезагрузку целей»"
 
 
@@ -46,7 +53,7 @@ def size_text(value: int | float | None) -> str:
 
 def min_size(part: dict[str, Any]) -> int:
     """Наименьший раздел цели, в который поместятся данные раздела источника."""
-    if part.get("kind") == "swap":
+    if part.get("kind") == "swap" or part.get("image") or part.get("method") == "image":
         return mib_up(part.get("size") or 0)
     used = int(part.get("used") or 0)
     fstype = part.get("fstype")
@@ -91,9 +98,12 @@ def source_rows(inspect: dict[str, Any], selection: list[dict[str, Any]]) -> lis
         for part in disk.get("partitions") or []:
             if part["key"] not in wanted:
                 continue
+            image = wanted[part["key"]] == "fs" and part.get("method") == "image"
+            size = int(part.get("size") or 0)
             rows.append({
                 "key": part["key"], "kind": wanted[part["key"]], "fstype": "swap" if wanted[part["key"]] == "swap" else part.get("fstype"),
-                "size": int(part.get("size") or 0), "used": int(part.get("used") or 0), "label": part.get("label") or "",
+                "size": size, "used": size if image else int(part.get("used") or 0), "label": part.get("label") or "",
+                "image": image, "parttype": part.get("type") or part.get("parttype") or "", "table": disk.get("table") or "",
                 "partlabel": part.get("partlabel") or "", "mount": source_mount(part), "role": part.get("role") or "data",
                 "uuid": part.get("uuid") or "", "partuuid": part.get("partuuid") or "", "path": part.get("path") or "",
                 "method": part.get("method") or "", "majmin": part.get("majmin") or "",
@@ -170,7 +180,7 @@ def _dos_full(disk: dict, state: _State) -> bool:
 
 
 def _shrink_room(part: dict) -> int:
-    """Сколько можно отдать у системного btrfs без перезагрузки (с запасом)."""
+    """Сколько раздел может отдать при сжатии (с запасом под данные и рост)."""
     size = int(part.get("size") or 0)
     used = int(part.get("used") or 0)
     allocated = int(part.get("allocated") or used)
@@ -178,12 +188,61 @@ def _shrink_room(part: dict) -> int:
     return max(0, mib_down(size - keep))
 
 
+def _users_text(part: dict) -> str:
+    """Кто работает на разделе цели (по анализу): программы и пользователи."""
+    bits = []
+    users = [str(u) for u in part.get("users") or []]
+    if users:
+        bits.append("программы " + ", ".join(users[:6]) + (" и другие" if len(users) > 6 else ""))
+    sessions = [str(u) for u in part.get("sessions") or []]
+    if sessions:
+        bits.append("сеансы " + ", ".join(sessions))
+    return "; ".join(bits)
+
+
+def _shrink_mode(disk: dict, part: dict) -> tuple[str, str | None]:
+    """Способ сжатия раздела цели и причина отказа.
+
+    online - btrfs (смонтированный - на лету, иначе через временное монтирование); now - ext2/3/4
+    сразу (смонтированный отключается на время сжатия); reboot - ext с точкой, без которой система
+    не работает, при загрузке. Пустой способ - нельзя: причина для пункта выбора или None, если
+    раздел в списке не показывается.
+    """
+    if disk.get("removable") or disk.get("ro") or not disk.get("usable", True):
+        return "", None
+    if part.get("extended") or part.get("logical") or part.get("holders") or part.get("swap_active"):
+        return "", None
+    fstype = part.get("fstype")
+    mounts = part.get("mountpoints") or []
+    if fstype == "btrfs":
+        if part.get("btrfs_devices", 1) > 1:
+            return "", "btrfs на нескольких устройствах"
+        if part.get("mounted_ro"):
+            return "", "btrfs смонтирован только для чтения"
+        if part.get("system") and part.get("shrink_reason") and not part.get("can_shrink_online", True):
+            return "", part["shrink_reason"]
+        return "online", ""
+    if fstype in EXT:
+        if part.get("system") or any(mount_blocked(m, LIVE_BLOCKED) for m in mounts):
+            return "reboot", ""
+        return "now", ""
+    if fstype == "xfs":
+        return "", "XFS нельзя уменьшить"
+    return "", None
+
+
+def _shrink_label(part: dict) -> str:
+    mounts = part.get("mountpoints") or []
+    bits = [part.get("fstype") or "?"] + mounts[:2]
+    return f"{'системного ' if part.get('system') else ''}{part['path']} ({', '.join(bits)})"
+
+
 def plan_target(sources: list[dict[str, Any]], target: dict[str, Any],
                 pins: dict[str, str] | None = None, allow_reboot: bool = False) -> list[dict[str, Any]]:
     """Строки плана одной цели в порядке разделов источника.
 
-    allow_reboot - можно предлагать действия с перезагрузкой цели (сжатие ext, замена занятых
-    и системных точек вроде /var); без него они видны выключенными с причиной.
+    allow_reboot - можно предлагать действия с перезагрузкой цели (сжатие ext с системной точкой,
+    замена занятых системных точек вроде /var); без него они видны выключенными с причиной.
     """
     pins = pins or {}
     tools = target.get("tools") or {}
@@ -194,51 +253,52 @@ def plan_target(sources: list[dict[str, Any]], target: dict[str, Any],
                             for disk in target.get("disks") or [] if disk.get("usable")
                             for r in disk.get("free") or []])
     parts = _target_parts(target)
-    system = next(((d, p) for d, p in parts if p.get("system")), None)
     rows: dict[str, dict[str, Any]] = {}
     order = sorted(sources, key=lambda s: (s["key"] not in pins, -min_size(s)))
     for source in order:
-        rows[source["key"]] = _plan_row(source, target, pins.get(source["key"]), state, parts, disks, system,
+        rows[source["key"]] = _plan_row(source, target, pins.get(source["key"]), state, parts, disks,
                                         tools, fstab_mounts, allow_reboot)
-    _place_shrunk(rows, system, state)
+    _place_shrunk(rows, parts, state)
     result = []
     for source in sources:
         row = rows[source["key"]]
         mount_pin = pins.get("mount:" + source["key"])
-        if row["action"] in ("free", "shrink") and mount_pin is not None:
+        if row["action"] in ("free", "shrink") and mount_pin is not None and not row["image"]:
             row["mount"] = mount_pin if isinstance(mount_pin, str) else ""
         result.append(row)
     return result
 
 
-def _plan_row(source, target, pin, state: _State, parts, disks, system, tools, fstab_mounts,
+def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mounts,
               allow_reboot=False) -> dict[str, Any]:
     need = min_size(source)
     desired = max(need, mib_up(source["size"]))
+    image = bool(source.get("image"))
     row: dict[str, Any] = {
         "key": source["key"], "kind": source["kind"], "fstype": source["fstype"], "label": source["label"],
         "name": source["partlabel"], "min_size": need, "desired": desired, "action": "none", "choice": "",
         "device": "", "disk": "", "start": 0, "size": 0, "number": 0, "mount": "", "target_mount": "",
         "old_uuid": "", "new_table": False, "warnings": [], "reason": "", "choices": [],
         "swap": source["kind"] == "swap", "role": source.get("role") or "data",
-        "unmount": [], "hide": [], "reboot": False, "offline": False,
+        "unmount": [], "hide": [], "reboot": False, "offline": False, "image": image, "part_type": "",
+        "keep_uuid": False, "shrink": "", "shrink_fstype": "", "shrink_unmount": [],
     }
     tool = MKFS_TOOL.get(source["fstype"] or "")
-    if tools and tool and not tools.get(tool):
+    if not image and tools and tool and not tools.get(tool):
         row["reason"] = f"На цели нет {tool.replace('_', '.')}"
         row["choices"] = [{"value": "skip", "text": "Не переносить", "enabled": True, "reason": ""}]
         row["action"] = "none"
         return row
     default_mount = source["mount"] if source["mount"] and source["mount"] not in SYSTEM_MOUNTS \
         and source["mount"] not in fstab_mounts else ""
-    if source["kind"] == "swap":
+    if source["kind"] == "swap" or image:
         default_mount = ""
     choices: list[dict[str, Any]] = []
     auto = None
     # 1. Замена раздела цели.
     for disk, part in parts:
         reason = _replaceable(disk, part)
-        if part["path"] in state.used_parts:
+        if part["path"] in state.used_parts or part["path"] in state.shrink:
             continue
         if reason == "mounted":
             if source["kind"] == "swap" or part.get("fstype") == "swap":
@@ -256,10 +316,12 @@ def _plan_row(source, target, pin, state: _State, parts, disks, system, tools, f
             live = not any(mount_blocked(m, LIVE_BLOCKED) for m in mounts)
             if live:
                 value = f"replace_live:{part['path']}"
-                choices.append({"value": value, "enabled": True, "reason": "",
-                                "text": f"Заменить {_part_text(part)}, отключив от {', '.join(mounts)}"})
+                choices.append({"value": value, "enabled": True, "reason": "", "text": f"Заменить {_part_text(part)}"})
                 if auto is None and matched:
                     auto = value
+            if live:
+                # Точка отключается на лету: перезагрузка нужна только системным точкам вроде /var.
+                continue
             entry = {"value": f"replace_reboot:{part['path']}", "enabled": allow_reboot,
                      "reason": "" if allow_reboot else REBOOT_OFF,
                      "text": f"Заменить {_part_text(part)} с перезагрузкой (не подключится при загрузке)"}
@@ -298,41 +360,50 @@ def _plan_row(source, target, pin, state: _State, parts, disks, system, tools, f
         elif fits:
             region = max(fits, key=lambda r: r.size)
             auto = f"free:{region.disk}:{region.origin}"
-    # 3. Место у системного раздела.
-    if system is not None:
-        sdisk, spart = system
-        room = _shrink_room(spart) - state.shrink.get(spart["path"], 0)
-        if spart.get("can_shrink_online") and not _dos_full(sdisk, state):
-            if room >= need:
-                choices.append({"value": f"shrink:{spart['path']}", "enabled": True, "reason": "",
-                                "text": f"Взять у системного {spart['path']} (btrfs, можно до {size_text(room)})"})
-                if auto is None:
-                    auto = f"shrink:{spart['path']}"
-            else:
-                choices.append({"value": f"shrink:{spart['path']}", "enabled": False,
-                                "text": f"Взять у системного {spart['path']}",
-                                "reason": f"У системного раздела можно взять только {size_text(max(0, room))}"})
-        elif spart.get("fstype") in ("ext2", "ext3", "ext4"):
-            offline = target.get("offline") or {}
-            entry = {"value": f"shrink_reboot:{spart['path']}", "enabled": False, "reason": "",
-                     "text": f"Взять у системного {spart['path']} ({spart.get('fstype')}) с перезагрузкой, "
-                             f"можно до {size_text(max(0, room))}"}
-            if _dos_full(sdisk, state):
-                entry["reason"] = "На диске MBR нет места для ещё одного основного раздела"
-            elif not offline.get("ok"):
-                entry["reason"] = offline.get("reason") or "Цель не умеет сжимать раздел при загрузке"
-            elif room < need:
-                entry["reason"] = f"У системного раздела можно взять только {size_text(max(0, room))}"
-            elif not allow_reboot:
-                entry["reason"] = REBOOT_OFF
-            else:
-                entry["enabled"] = True
-                if auto is None:
-                    auto = entry["value"]
+    # 3. Место у раздела цели (сжатие): сначала системный, затем по порядку дисков.
+    quiet: list[str] = []
+    rebooting: list[str] = []
+    offline = target.get("offline") or {}
+    for disk, part in sorted(parts, key=lambda item: not item[1].get("system")):
+        if part["path"] in state.used_parts:
+            continue
+        mode, why = _shrink_mode(disk, part)
+        if not mode and why is None:
+            continue
+        path = part["path"]
+        label = _shrink_label(part)
+        room = max(0, _shrink_room(part) - state.shrink.get(path, 0))
+        mounts = list(part.get("mountpoints") or [])
+        value = ("shrink_reboot:" if mode == "reboot" else "shrink:") + path
+        entry = {"value": value, "enabled": False, "reason": "", "text": f"Взять место у {label}"}
+        if not mode:
+            entry["reason"] = why
             choices.append(entry)
-        elif spart.get("shrink_reason"):
-            choices.append({"value": f"shrink:{spart['path']}", "enabled": False,
-                            "text": f"Взять у системного {spart['path']}", "reason": spart["shrink_reason"]})
+            continue
+        if mode == "reboot":
+            entry["text"] = f"Взять у {label} с перезагрузкой, можно до {size_text(room)}"
+        elif mode == "now" and mounts:
+            entry["text"] = f"Взять у {label}, можно до {size_text(room)}"
+        else:
+            entry["text"] = f"Взять у {label}, можно до {size_text(room)}"
+        if _dos_full(disk, state):
+            entry["reason"] = "На диске MBR нет места для ещё одного основного раздела"
+        elif mode == "reboot" and not offline.get("ok"):
+            entry["reason"] = offline.get("reason") or "Цель не умеет сжимать раздел при загрузке"
+        elif room < need:
+            entry["reason"] = f"У {path} можно взять только {size_text(room)}"
+        elif mode == "reboot" and not allow_reboot:
+            entry["reason"] = REBOOT_OFF
+        else:
+            entry["enabled"] = True
+            if mode == "reboot":
+                rebooting.append(value)
+            elif mode == "online" or not mounts:
+                quiet.append(value)
+        choices.append(entry)
+    if auto is None:
+        # Сам по себе план не отключает занятые точки: это выбирает оператор в ячейке.
+        auto = (quiet or rebooting or [None])[0]
     choices.append({"value": "skip", "text": "Не переносить", "enabled": True, "reason": ""})
     row["choices"] = choices
     enabled = {c["value"] for c in choices if c["enabled"]}
@@ -360,12 +431,25 @@ def _plan_row(source, target, pin, state: _State, parts, disks, system, tools, f
                    target_mount=part.get("fstab_mount") or (mounts[0] if mounts else ""))
         if part.get("fstype"):
             row["warnings"].append(f"Данные {part['path']} ({part.get('fstype')}) будут уничтожены")
+        points = set(mounts) | ({part["fstab_mount"]} if part.get("fstab_mount") else set())
+        efi = part.get("role") == "efi" or str(part.get("parttype") or "").lower() == ESP_GUID
+        if efi and source["fstype"] == "vfat" and not image:
+            row["keep_uuid"] = True
+            row["warnings"].append("Загрузчик цели в разделе EFI заменится содержимым источника "
+                                   "(номер тома и записи загрузки прошивки сохранятся)")
+        elif "/boot" in points:
+            row["warnings"].append("Ядра и загрузчик цели в /boot заменятся содержимым источника")
         if action == "replace_live":
             row["unmount"] = mounts
             row["warnings"].append(f"{part['path']} отключится от {', '.join(mounts)} на время переноса")
+            users = _users_text(part)
+            if users:
+                row["warnings"].append(f"На {', '.join(mounts)} сейчас работают {users}: они будут завершены")
         elif action == "replace_reboot":
             row.update(reboot=True, hide=mounts)
             row["warnings"].append(f"Цель перезагрузится до переноса ({', '.join(mounts)} не подключится) и после него")
+        if image and int(part.get("size") or 0) > desired:
+            row["warnings"].append(f"Образ меньше раздела {part['path']}: остаток раздела не используется")
         return row
     if action == "free":
         disk_path, _, origin = ref.rpartition(":")
@@ -384,22 +468,34 @@ def _plan_row(source, target, pin, state: _State, parts, disks, system, tools, f
                     other.new_table = False
             row["new_table"] = True
         disk = disks.get(disk_path) or {}
+        row["part_type"] = _image_type(source, disk) if image else ""
         if disk.get("table") == "dos":
             state.primary[disk_path] = state.primary.get(disk_path, disk.get("primary", 0)) + 1
         return row
     if action in ("shrink", "shrink_reboot"):
-        sdisk, spart = system
-        room = _shrink_room(spart) - state.shrink.get(spart["path"], 0)
+        sdisk, spart = next((d, p) for d, p in parts if p["path"] == ref)
+        mode = _shrink_mode(sdisk, spart)[0]
+        room = _shrink_room(spart) - state.shrink.get(ref, 0)
         size = desired if room >= desired else mib_down(room)
         if size < desired:
             row["warnings"].append(f"Раздел меньше исходного ({size_text(size)} из {size_text(source['size'])}): "
                                    "данные помещаются")
-        state.shrink[spart["path"]] = state.shrink.get(spart["path"], 0) + size
-        row.update(action="shrink", disk=sdisk["path"], size=size, mount=default_mount, shrink=spart["path"])
-        row["warnings"].append(f"Системный раздел {spart['path']} уменьшится на {size_text(size)}")
+        state.shrink[ref] = state.shrink.get(ref, 0) + size
+        row.update(action="shrink", disk=sdisk["path"], size=size, mount=default_mount, shrink=ref,
+                   shrink_fstype=spart.get("fstype") or "")
+        row["part_type"] = _image_type(source, sdisk) if image else ""
+        title = "Системный раздел" if spart.get("system") else "Раздел"
+        row["warnings"].append(f"{title} {ref} уменьшится на {size_text(size)}")
+        mounts = list(spart.get("mountpoints") or [])
+        if mode == "now" and mounts:
+            row["shrink_unmount"] = mounts
+            row["warnings"].append(f"{ref} отключится от {', '.join(mounts)} на время сжатия")
+            users = _users_text(spart)
+            if users:
+                row["warnings"].append(f"На {', '.join(mounts)} сейчас работают {users}: они будут завершены")
         if action == "shrink_reboot":
             row.update(reboot=True, offline=True)
-            row["warnings"].append(f"Цель перезагрузится: {spart['path']} уменьшится до загрузки системы")
+            row["warnings"].append(f"Цель перезагрузится: {ref} уменьшится до загрузки системы")
         if sdisk.get("table") == "dos":
             state.primary[sdisk["path"]] = state.primary.get(sdisk["path"], sdisk.get("primary", 0)) + 1
         return row
@@ -407,22 +503,31 @@ def _plan_row(source, target, pin, state: _State, parts, disks, system, tools, f
     return row
 
 
-def _place_shrunk(rows: dict[str, dict], system, state: _State) -> None:
-    """Новые разделы на месте, освобождённом сжатием системного раздела, по порядку строк."""
-    if system is None:
-        return
-    _sdisk, spart = system
-    total = state.shrink.get(spart["path"], 0)
-    if not total:
-        return
-    new_size = mib_down(int(spart.get("size") or 0) - total)
-    cursor = int(spart.get("start") or 0) + new_size
-    for row in rows.values():
-        if row["action"] == "shrink":
-            row["start"] = cursor
-            row["shrink_to"] = new_size
-            row["shrink_number"] = int(spart.get("number") or 0)
-            cursor += row["size"]
+def _image_type(source: dict, disk: dict) -> str:
+    """Тип нового раздела для копии образом: тип источника, если таблицы одного вида."""
+    table = disk.get("table") or ("gpt" if disk.get("new_table") else "")
+    if disk.get("new_table"):
+        table = "gpt"
+    if source.get("parttype") and source.get("table") == table:
+        return "raw:" + str(source["parttype"])
+    return "data" if (source.get("fstype") or "") in DATA_FS else "linux"
+
+
+def _place_shrunk(rows: dict[str, dict], parts, state: _State) -> None:
+    """Новые разделы на месте, освобождённом сжатием раздела цели, по порядку строк."""
+    by_path = {p["path"]: p for _d, p in parts}
+    for path, total in state.shrink.items():
+        spart = by_path.get(path)
+        if not total or spart is None:
+            continue
+        new_size = mib_down(int(spart.get("size") or 0) - total)
+        cursor = int(spart.get("start") or 0) + new_size
+        for row in rows.values():
+            if row["action"] == "shrink" and row["shrink"] == path:
+                row["start"] = cursor
+                row["shrink_to"] = new_size
+                row["shrink_number"] = int(spart.get("number") or 0)
+                cursor += row["size"]
 
 
 def plan_all(sources: list[dict[str, Any]], targets: dict[str, dict[str, Any]],
@@ -478,17 +583,21 @@ def steps_for(rows: list[dict[str, Any]], kinds: dict[str, str] | None = None) -
             steps.append({"do": "newtable", "disk": row["disk"]})
         if row["action"] == "shrink" and not row.get("offline") and row["shrink"] not in shrunk:
             shrunk.add(row["shrink"])
-            steps.append({"do": "shrink_btrfs", "device": row["shrink"], "disk": row["disk"],
-                          "number": row["shrink_number"], "size": row["shrink_to"]})
+            step = {"device": row["shrink"], "disk": row["disk"], "number": row["shrink_number"],
+                    "size": row["shrink_to"]}
+            if (row.get("shrink_fstype") or "btrfs") == "btrfs":
+                steps.append({"do": "shrink_btrfs", **step})
+            else:
+                steps.append({"do": "shrink_ext", "unmount": list(row.get("shrink_unmount") or []), **step})
     for row in rows:
         if row["action"] not in ("replace", "free", "shrink"):
             continue
         common = {"key": row["key"], "fstype": "" if row["swap"] else row["fstype"], "label": row["label"],
-                  "size": row["size"], "swap": row["swap"]}
+                  "size": row["size"], "swap": row["swap"], "image": bool(row.get("image"))}
         if row["action"] == "replace":
             steps.append({"do": "replace", "device": row["device"], "old_uuid": row.get("old_uuid") or "",
                           "unmount": list(row.get("unmount") or []), "after_reboot": bool(row.get("reboot")),
-                          **common})
+                          "keep_uuid": bool(row.get("keep_uuid")), **common})
         else:
             steps.append({"do": "create", "disk": row["disk"], "start": row["start"], "name": row["name"],
                           "kind": kinds.get(row["key"]) or part_kind(row), **common})
@@ -510,6 +619,8 @@ def offline_for(rows: list[dict[str, Any]], inspect: dict[str, Any]) -> dict[str
 
 
 def part_kind(row: dict[str, Any]) -> str:
+    if row.get("image"):
+        return row.get("part_type") or "linux"
     if row["swap"]:
         return "swap"
     if row["fstype"] == "vfat":

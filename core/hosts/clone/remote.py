@@ -50,7 +50,7 @@ class CloneConnection(HostConnection):
 
     def run_script(self, args: list[str], timeout: float = 600) -> dict[str, Any]:
         assert self.root is not None
-        code, out, err = self.root.run(script_command(*args), timeout=timeout, stdin_data=script_text())
+        code, out, err = self.root.run(script_command(*args), timeout=timeout, stdin_data=script_text(), cwd="/")
         return parse_reply(code, out, err, mark=MARK)
 
     def run_quiet(self, args: list[str], timeout: float = 120) -> dict[str, Any] | None:
@@ -59,7 +59,7 @@ class CloneConnection(HostConnection):
         if not self.alive():
             return None
         code, out, err = self.root.run(script_command(*args), timeout=timeout, stdin_data=script_text(),
-                                       ignore_abort=True)
+                                       ignore_abort=True, cwd="/")
         try:
             return parse_reply(code, out, err, mark=MARK)
         except (RemoteError, Aborted):
@@ -132,7 +132,8 @@ class ScriptChannel:
         connection.install()
         inner = "printf 'DNO_SETUP_READY\\n'; exec " + " ".join(
             ["python3", "-I", INSTALLED, *(shlex.quote(arg) for arg in self.args)])
-        command = ("sudo -S -p 'DNO_SETUP_SUDO:' -- bash -c " if connection.root.use_sudo else "bash -c ") \
+        # Из корня: процессы сеанса ядра не держат раздел, который разметка отключает (например /home).
+        command = "cd / && " + ("sudo -S -p 'DNO_SETUP_SUDO:' -- bash -c " if connection.root.use_sudo else "bash -c ") \
             + shlex.quote(inner)
         if connection.abort.is_set():
             raise Aborted()

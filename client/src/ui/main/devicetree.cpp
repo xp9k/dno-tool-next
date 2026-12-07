@@ -671,9 +671,17 @@ void DeviceTreeView::refreshHostIcon(QStandardItem *item)
 {
     if (item->column() != NameColumn)
         return;
-    // Снятая отметка - иконка default; отмеченный - online/offline.
+    // Снятая отметка - иконка default; отмеченный - online/offline. Свой значок окна - важнее.
     QString key = QStringLiteral("default");
-    if (item->checkState() == Qt::Checked) {
+    QIcon custom;
+    if (m_iconProvider) {
+        const QPair<QString, QIcon> own = m_iconProvider(item->data(IidRole).toString(), item->checkState() == Qt::Checked);
+        if (!own.first.isEmpty()) {
+            key = QStringLiteral("custom:") + own.first;
+            custom = own.second;
+        }
+    }
+    if (custom.isNull() && item->checkState() == Qt::Checked) {
         const auto it = m_statuses.constFind(item->data(IidRole).toString());
         if (it != m_statuses.cend())
             key = *it ? QStringLiteral("online") : QStringLiteral("offline");
@@ -682,7 +690,7 @@ void DeviceTreeView::refreshHostIcon(QStandardItem *item)
         return;
     const bool wasCascading = m_cascading;
     m_cascading = true;
-    item->setIcon(icons::icon(key));
+    item->setIcon(custom.isNull() ? icons::icon(key) : custom);
     item->setData(key, Qt::UserRole + 100);
     m_cascading = wasCascading;
 }
@@ -961,6 +969,26 @@ void DeviceTreeView::sortRecursive(QStandardItem *group)
         if (isFolder(row.first()))
             sortRecursive(row.first());
     }
+}
+
+void DeviceTreeView::setHostIconProvider(HostIconProvider provider)
+{
+    m_iconProvider = std::move(provider);
+    updateHostIcons();
+}
+
+void DeviceTreeView::updateHostIcons()
+{
+    std::function<void(QStandardItem *)> walk = [&](QStandardItem *parent) {
+        for (int row = 0; row < parent->rowCount(); ++row) {
+            QStandardItem *child = parent->child(row);
+            if (isFolder(child) || isSection(child))
+                walk(child);
+            else
+                refreshHostIcon(child);
+        }
+    };
+    walk(m_model->invisibleRootItem());
 }
 
 void DeviceTreeView::refreshIcons()

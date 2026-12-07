@@ -1,12 +1,16 @@
 #pragma once
 
 #include <QHash>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPair>
 #include <QSet>
 #include <QStandardItemModel>
 #include <QStringList>
 #include <QTreeView>
+
+#include <functional>
 
 #include <optional>
 
@@ -112,6 +116,11 @@ public:
     // Есть хосты, которым ядро ещё не назначило iid (добавлены в окне, дерево не перечитано).
     bool hasHostsWithoutIid() const;
     void refreshIcons();
+    // Свой значок хоста (окна со своими состояниями хостов): ключ для кэша и значок; пустой ключ -
+    // обычный значок (default, online/offline). После смены состояний - updateHostIcons().
+    using HostIconProvider = std::function<QPair<QString, QIcon>(const QString &iid, bool checked)>;
+    void setHostIconProvider(HostIconProvider provider);
+    void updateHostIcons();
     QStandardItem *targetGroupAt(const QPoint &pos) const;
 
     QStandardItem *folderByPath(const QStringList &path) const;
@@ -176,6 +185,7 @@ private:
 
     QStandardItemModel *m_model;
     QHash<QString, bool> m_statuses;
+    HostIconProvider m_iconProvider;
     bool m_cascading = false;
     // Идёт перенос перетаскиванием (сброс и удаление исходных строк): строки модели ещё не
     // согласованы, отметки и сохранение - после него (m_moved: сброс состоялся).

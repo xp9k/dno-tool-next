@@ -39,7 +39,10 @@ from core.services.pools import TrackedThreadPoolExecutor
 
 ACTIONS = ("inspect", "dry_run", "clone")
 TRANSPORTS = ("relay", "direct")
-PARALLEL = (1, 2, 4, 8, 16)
+# Целей в волне: от 1 до PARALLEL_MAX.
+PARALLEL_MAX = 32
+# Через сколько секунд после итога экран цели возвращается к прежней консоли.
+SCREEN_DELAY = 20
 COMPRESSION = ("auto", "off")
 FLUSH_INTERVAL = 0.05
 INSPECT_TTL = 600.0
@@ -94,6 +97,14 @@ class _Host:
     parts: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Подготовка перезагрузки сделана (initramfs, fstab, таймер), а уборки ещё не было.
     offline_pending: bool = False
+    # Вложенные точки, которые разметка отключила (например /boot/efi внутри /boot): подключить в конце.
+    remount: list[str] = field(default_factory=list)
+    leased: bool = False
+    # Ход показывается на экране цели (screen-on выполнен), последняя ошибка - для итога на экране.
+    screen: bool = False
+    error: str = ""
+    # Заменяемые разделы, которые цель вернула из резервной копии после сбоя (их fstab не трогается).
+    restored: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -276,11 +287,14 @@ class CloneService:
         compression = options.get("compression", "auto")
         if transport not in TRANSPORTS:
             raise Invalid("transport: relay или direct")
-        if type(parallel) is not int or parallel not in PARALLEL:
-            raise Invalid("parallel: 1, 2, 4, 8 или 16")
+        screen = options.get("screen", False)
+        if type(parallel) is not int or not 1 <= parallel <= PARALLEL_MAX:
+            raise Invalid(f"parallel: от 1 до {PARALLEL_MAX}")
         if compression not in COMPRESSION:
             raise Invalid("compression: auto или off")
-        return {"transport": transport, "parallel": parallel, "compression": compression,
+        if type(screen) is not bool:
+            raise Invalid("screen: true или false")
+        return {"transport": transport, "parallel": parallel, "compression": compression, "screen": screen,
                 "confirm": options.get("confirm") is True, "plan_hash": options.get("plan_hash")}
 
     def _connect_settings(self) -> ConnectSettings:
@@ -354,10 +368,12 @@ class CloneService:
             ok = failed = 0
             for host in run.hosts:
                 state = run.states.get(host.iid, {}).get("state")
+                # Итог переноса считается по целям: источник виден своей строкой.
+                counted = run.action == "inspect" or host.role != "source"
                 if state == "done":
-                    ok += 1
+                    ok += 1 if counted else 0
                 else:
-                    failed += 1
+                    failed += 1 if counted else 0
                     if state not in ("failed", "cancelled"):
                         self._emit(run, host, state="cancelled" if run.cancel.is_set() else "failed",
                                    phase="Отменено" if run.cancel.is_set() else "Не выполнено")
@@ -402,6 +418,7 @@ class CloneService:
 
     def _fail(self, run: _Run, host: _Host, error: str, phase: str = "Ошибка") -> None:
         host.failed = True
+        host.error = error
         self._emit(run, host, state="failed", phase=phase, error=error)
         self._log(run, host, f"ошибка: {error}")
 
@@ -531,6 +548,9 @@ class CloneService:
         if not dry:
             connection.install()
             connection.run_script(["lease", run.op, str(LEASE_TTL)], timeout=60)
+            host.leased = True
+            if run.options.get("screen"):
+                self._screen_on(run, host, connection)
         fresh = connection.run_script(["inspect"], timeout=300)
         self.remember(host.iid, fresh)
         problem = planner.validate_against(host.inspect, fresh)
@@ -538,6 +558,7 @@ class CloneService:
             self._fail(run, host, problem)
             if not dry:
                 connection.run_quiet(["unlease", run.op])
+                host.leased = False
             return
         offline = planner.offline_for(host.rows, fresh)
         if offline["shrink"] or offline["hide"]:
@@ -554,6 +575,9 @@ class CloneService:
         self._emit(run, host, state="preparing", phase="Разметка диска")
         reply = connection.run_script(["prepare", _encode({"op": run.op, "steps": steps, "dry_run": dry})],
                                       timeout=7200)
+        for text in reply.get("notes") or []:
+            self._log(run, host, str(text))
+        host.remount = [p for p in reply.get("remount") or [] if isinstance(p, str)]
         if dry:
             for command in reply.get("commands") or []:
                 self._log(run, host, command)
@@ -644,6 +668,22 @@ class CloneService:
                 mapping["partuuid"][source["partuuid"]] = info["partuuid"]
             if source.get("path"):
                 mapping["device"][source["path"]] = "UUID=" + info["uuid"]
+        # Разделы источника, которые не переносятся (EFI, /boot, корень, swap), - на разделы цели той же
+        # роли: так копия fstab и настройки загрузчика в копии раздела EFI ведут на систему цели.
+        replaced = {r["device"]: (host.prepared.get(r["key"]) or {}).get("uuid") or ""
+                    for r in host.rows if r["action"] == "replace"}
+        by_role: dict[str, str] = {}
+        for disk in host.inspect.get("disks") or []:
+            for part in disk.get("partitions") or []:
+                role = part.get("role")
+                if role in ("efi", "boot", "system", "swap") and role not in by_role:
+                    path = part.get("path")
+                    by_role[role] = replaced[path] if path in replaced else part.get("uuid") or ""
+        for disk in (run.source.inspect if run.source else {}).get("disks") or []:
+            for part in disk.get("partitions") or []:
+                uuid, role = part.get("uuid") or "", part.get("role")
+                if uuid and uuid not in mapping["uuid"] and by_role.get(role):
+                    mapping["uuid"][uuid] = by_role[role]
         return mapping
 
     def _compression(self, run: _Run, hosts: list[_Host]) -> str:
@@ -659,7 +699,8 @@ class CloneService:
     def _send_params(self, run: _Run, source: dict[str, Any], compression: str) -> dict[str, Any]:
         btrfs = source.get("btrfs") or {}
         return {"op": run.op, "key": source["key"], "device": source["path"], "fstype": source["fstype"],
-                "method": source["method"], "mountpoint": (source.get("mountpoints") or [""])[0],
+                "method": "image" if source.get("image") else source["method"],
+                "mountpoint": (source.get("mountpoints") or [""])[0],
                 "majmin": source.get("majmin") or "", "used": source["used"], "compression": compression,
                 "subvolumes": btrfs.get("subvolumes") or [], "system": source.get("system")}
 
@@ -667,6 +708,7 @@ class CloneService:
         btrfs = source.get("btrfs") or {}
         info = host.prepared[source["key"]]
         return {"op": run.op, "key": source["key"], "device": info["device"], "fstype": source["fstype"],
+                "image": bool(source.get("image")), "size": source["size"] if source.get("image") else 0,
                 "compression": compression, "subvolumes": btrfs.get("subvolumes") or [],
                 "default_subvol": btrfs.get("default") or "", "fstab_map": self._fstab_map(run, host)}
 
@@ -854,8 +896,13 @@ class CloneService:
     def _part_done(self, run: _Run, host: _Host, key: str, reply: dict[str, Any]) -> None:
         host.done_keys.append(key)
         host.parts[key].update(state="done", percent=100.0)
+        if reply.get("uuid") and key in host.prepared:
+            # Образ раздела: UUID появился только после приёма.
+            host.prepared[key].update(uuid=reply["uuid"], partuuid=reply.get("partuuid") or "")
         for text in reply.get("warnings") or []:
             host.warnings.append(str(text))
+            self._log(run, host, str(text))
+        for text in reply.get("notes") or []:
             self._log(run, host, str(text))
         finished = sum(next((s["used"] for s in run.sources if s["key"] == k), 0) for k in host.done_keys)
         host.bytes_done = finished
@@ -870,13 +917,48 @@ class CloneService:
         self._log(run, host, f"{key}: {error}")
         self._emit(run, host, partitions=list(host.parts.values()), error="; ".join(host.errors))
 
+    def _screen_on(self, run: _Run, host: _Host, connection: CloneConnection) -> None:
+        """Ход операции на экране цели: текстовая консоль с этапами (по выбору в окне)."""
+        source = (run.source.device.name or run.source.device.host) if run.source is not None else ""
+        reply = connection.run_quiet(["screen-on", _encode({"op": run.op, "source": source})])
+        if reply and reply.get("vt"):
+            host.screen = True
+            self._log(run, host, f"ход показывается на экране цели (консоль {reply['vt']})")
+        elif reply and reply.get("note"):
+            self._log(run, host, str(reply["note"]))
+
+    def _screen_off(self, run: _Run, host: _Host) -> None:
+        """Итог на экране цели; через SCREEN_DELAY секунд экран возвращается к прежней консоли."""
+        if not host.screen or host.connection is None:
+            return
+        host.screen = False
+        if run.cancel.is_set() or run.hard.is_set():
+            text = "Клонирование прервано"
+        elif host.errors or host.failed:
+            text = "Клонирование завершилось с ошибкой: " + ("; ".join(host.errors) or host.error or "см. журнал программы")
+        else:
+            text = f"Клонирование завершено, перенесено разделов: {len(host.done_keys)}"
+        host.connection.run_quiet(["screen-off", _encode({"op": run.op, "text": text, "delay": SCREEN_DELAY})])
+
     def _finish_target(self, run: _Run, host: _Host) -> None:
+        try:
+            self._finish_target_work(run, host)
+        finally:
+            self._screen_off(run, host)
+
+    def _finish_target_work(self, run: _Run, host: _Host) -> None:
         connection = host.connection
         if connection is None:
             if host.offline_pending:
                 self._log(run, host, "нет связи с целью: " + GUARD_NOTE)
             return
         if not host.prepared and not host.offline_pending:
+            # Разметка не дошла до разделов (например, раздел не отключился): замок цели снимается,
+            # иначе следующий запуск увидел бы «Хост занят другой операцией клонирования».
+            if host.leased:
+                connection.run_quiet(["unlease", run.op])
+                connection.run_quiet(["cleanup", run.op])
+                host.leased = False
             return
         cancelled = run.cancel.is_set() or run.hard.is_set()
         undo_keys = list(host.prepared) if cancelled else [k for k in host.prepared if k not in host.done_keys]
@@ -899,17 +981,21 @@ class CloneService:
         for row in host.rows:
             if row["action"] != "replace" or row["key"] in done:
                 continue
+            if row["key"] in host.prepared and row["device"] in host.restored:
+                continue
             if row["key"] in host.prepared:
                 # Раздел очищен, копии нет: строки fstab получат nofail.
                 failed.append({"old_uuid": row.get("old_uuid"), "device": row["device"]})
             elif row.get("hide"):
                 mounts += list(row["hide"])
+        mounts += host.remount
         self._emit(run, host, state="finalizing", phase="fstab цели")
         try:
             reply = connection.run_script(["finalize", _encode({
                 "op": run.op, "replace": replace, "append": append, "swaps": swaps, "failed": failed,
                 "unhide": True, "mount": list(dict.fromkeys(mounts)), "unlease": True})], timeout=600)
             host.offline_pending = False
+            host.leased = False
             for text in reply.get("warnings") or []:
                 host.warnings.append(str(text))
                 self._log(run, host, str(text))
@@ -942,6 +1028,9 @@ class CloneService:
             reply = host.connection.run_quiet(["undo", _encode({"op": run.op, "items": items})])
             if reply and reply.get("done"):
                 self._log(run, host, "убраны разделы неудавшегося переноса: " + ", ".join(reply["done"]))
+            if reply and reply.get("restored"):
+                host.restored += [str(d) for d in reply["restored"]]
+                self._log(run, host, "возвращены из резервной копии: " + ", ".join(host.restored))
 
     # ------------------------------------------------------------------ отмена
 

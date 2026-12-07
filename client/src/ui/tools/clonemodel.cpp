@@ -60,9 +60,42 @@ QString partitionTip(const ClonePartition &part)
         lines.append(QStringLiteral("Занято: %1").arg(cloneSizeText(part.used)));
     if (!part.mountpoints.isEmpty())
         lines.append(QStringLiteral("Смонтирован: %1").arg(part.mountpoints.join(QStringLiteral(", "))));
+    else if (!part.fstabMount.isEmpty())
+        lines.append(QStringLiteral("В fstab: %1").arg(part.fstabMount));
+    if (!part.users.isEmpty())
+        lines.append(QStringLiteral("Работают: %1").arg(part.users.join(QStringLiteral(", "))));
+    if (!part.sessions.isEmpty())
+        lines.append(QStringLiteral("Пользователи: %1").arg(part.sessions.join(QStringLiteral(", "))));
     if (!part.reason.isEmpty())
         lines.append(part.reason);
     return lines.join(QLatin1Char('\n'));
+}
+
+// Подпись раздела на полосе: имя, ФС и точка монтирования.
+QString partitionText(const ClonePartition &part)
+{
+    QStringList bits{cloneShortName(part.path)};
+    if (part.swap)
+        bits.append(QStringLiteral("swap"));
+    else if (!part.fstype.isEmpty())
+        bits.append(part.fstype);
+    const QString mount = part.mountpoints.isEmpty() ? part.fstabMount : part.mountpoints.first();
+    if (!mount.isEmpty())
+        bits.append(mount);
+    return bits.join(QLatin1Char(' '));
+}
+
+PartitionSegment partitionSegment(const ClonePartition &part)
+{
+    PartitionSegment segment;
+    segment.key = part.key;
+    segment.fstype = part.swap ? QStringLiteral("swap") : part.fstype;
+    segment.start = part.start;
+    segment.size = part.size;
+    segment.used = part.used;
+    segment.text = partitionText(part);
+    segment.toolTip = partitionTip(part);
+    return segment;
 }
 
 PartitionSegment freeSegment(qint64 start, qint64 size, PartitionSegment::Kind kind = PartitionSegment::Free)
@@ -168,6 +201,8 @@ CloneInspect parseCloneInspect(const QJsonObject &data)
             part.fstabMount = str(p, "fstab_mount");
             part.mountpoints = strings(p.value(QStringLiteral("mountpoints")));
             part.warnings = strings(p.value(QStringLiteral("warnings")));
+            part.users = strings(p.value(QStringLiteral("users")));
+            part.sessions = strings(p.value(QStringLiteral("sessions")));
             part.start = num(p, "start");
             part.size = num(p, "size");
             part.used = num(p, "used", -1);
@@ -206,8 +241,11 @@ ClonePlan parseClonePlan(const QJsonObject &data)
             row.device = str(r, "device");
             row.disk = str(r, "disk");
             row.mount = str(r, "mount");
+            row.targetMount = str(r, "target_mount");
             row.reason = str(r, "reason");
             row.shrink = str(r, "shrink");
+            row.shrinkUnmount = strings(r.value(QStringLiteral("shrink_unmount")));
+            row.image = r.value(QStringLiteral("image")).toBool();
             row.warnings = strings(r.value(QStringLiteral("warnings")));
             row.minSize = num(r, "min_size");
             row.desired = num(r, "desired");
@@ -245,6 +283,8 @@ QString cloneMethodText(const QString &method)
         return QStringLiteral("Смонтирован для чтения");
     if (method == QLatin1String("ro-mount"))
         return QStringLiteral("Монтирование для чтения");
+    if (method == QLatin1String("image"))
+        return QStringLiteral("Образ раздела целиком");
     return method;
 }
 
@@ -297,16 +337,9 @@ QList<PartitionDisk> cloneSourceBars(const CloneInspect &inspect, const QSet<QSt
             // Расширенный раздел - контейнер: рисуются логические разделы внутри него.
             if (part.extended)
                 continue;
-            PartitionSegment segment;
-            segment.key = part.key;
-            segment.fstype = part.swap ? QStringLiteral("swap") : part.fstype;
-            segment.start = part.start;
-            segment.size = part.size;
-            segment.used = part.used;
+            PartitionSegment segment = partitionSegment(part);
             segment.unavailable = !part.available && !part.swap;
             segment.selected = selected.contains(part.key);
-            segment.text = cloneShortName(part.path) + (part.fstype.isEmpty() ? QString() : QStringLiteral(" ") + part.fstype);
-            segment.toolTip = partitionTip(part);
             bar.segments.append(segment);
         }
         for (const auto &region : disk.free)
@@ -347,20 +380,18 @@ QList<PartitionDisk> clonePlanBars(const CloneInspect &inspect, const ClonePlanT
         for (const ClonePartition &part : disk.partitions) {
             if (part.extended)
                 continue;
-            PartitionSegment segment;
-            segment.key = part.key;
-            segment.fstype = part.swap ? QStringLiteral("swap") : part.fstype;
-            segment.start = part.start;
-            segment.size = part.size;
-            segment.used = part.used;
-            segment.text = cloneShortName(part.path) + (part.fstype.isEmpty() ? QString() : QStringLiteral(" ") + part.fstype);
-            segment.toolTip = partitionTip(part);
+            PartitionSegment segment = partitionSegment(part);
             if (const ClonePlanRow *row = replaced.value(part.path)) {
                 segment.replaced = true;
                 segment.used = -1;
                 segment.fstype = row->swap ? QStringLiteral("swap") : row->fstype;
                 segment.text = QStringLiteral("%1 <- %2").arg(cloneShortName(part.path), cloneShortName(row->key));
-                segment.toolTip = QStringLiteral("%1\nБудет заменён разделом %2: данные уничтожаются").arg(part.path, row->key);
+                if (!row->targetMount.isEmpty())
+                    segment.text += QStringLiteral(" ") + row->targetMount;
+                segment.toolTip = QStringLiteral("%1\nБудет заменён разделом %2%3: прежние данные уничтожаются")
+                                      .arg(part.path, row->key, row->image ? QStringLiteral(" (образом)") : QString());
+                for (const QString &warning : row->warnings)
+                    segment.toolTip += QLatin1Char('\n') + warning;
                 segment.selected = row->key == currentKey;
             }
             if (shrunk.contains(part.path)) {
@@ -387,7 +418,13 @@ QList<PartitionDisk> clonePlanBars(const CloneInspect &inspect, const ClonePlanT
             segment.size = row->size;
             segment.selected = row->key == currentKey;
             segment.text = QStringLiteral("новый <- %1").arg(cloneShortName(row->key));
+            if (!row->mount.isEmpty())
+                segment.text += QStringLiteral(" ") + row->mount;
             segment.toolTip = QStringLiteral("Новый раздел для %1\nРазмер: %2").arg(row->key, cloneSizeText(row->size));
+            if (!row->mount.isEmpty())
+                segment.toolTip += QStringLiteral("\nПодключение: %1").arg(row->mount);
+            for (const QString &warning : row->warnings)
+                segment.toolTip += QLatin1Char('\n') + warning;
             bar.segments.append(segment);
             const Range used{row->start, row->start + row->size};
             freeRanges = subtract(freeRanges, used);
@@ -403,6 +440,49 @@ QList<PartitionDisk> clonePlanBars(const CloneInspect &inspect, const ClonePlanT
             if (range.second - range.first >= 8 * 1024 * 1024)
                 bar.segments.append(freeSegment(range.first, range.second - range.first, PartitionSegment::Released));
         }
+        std::sort(bar.segments.begin(), bar.segments.end(),
+                  [](const PartitionSegment &a, const PartitionSegment &b) { return a.start < b.start; });
+        out.append(bar);
+    }
+    return out;
+}
+
+QList<PartitionDisk> cloneCurrentBars(const CloneInspect &inspect, const ClonePlanTarget *plan, const QString &currentKey)
+{
+    QHash<QString, const ClonePlanRow *> replaced;
+    QHash<QString, QList<const ClonePlanRow *>> shrunk;
+    if (plan) {
+        for (const ClonePlanRow &row : plan->rows) {
+            if (row.action == QLatin1String("replace"))
+                replaced.insert(row.device, &row);
+            else if (row.action == QLatin1String("shrink"))
+                shrunk[row.shrink].append(&row);
+        }
+    }
+    QList<PartitionDisk> out;
+    for (const CloneDisk &disk : inspect.disks) {
+        PartitionDisk bar;
+        bar.title = diskTitle(disk);
+        bar.size = disk.size;
+        for (const ClonePartition &part : disk.partitions) {
+            if (part.extended)
+                continue;
+            PartitionSegment segment = partitionSegment(part);
+            if (const ClonePlanRow *row = replaced.value(part.path)) {
+                segment.replaced = true;
+                segment.selected = row->key == currentKey;
+                segment.toolTip += QStringLiteral("\nБудет заменён разделом %1").arg(row->key);
+            }
+            for (const ClonePlanRow *row : shrunk.value(part.path)) {
+                segment.selected = segment.selected || row->key == currentKey;
+                segment.toolTip += QStringLiteral("\nУменьшится до %1 ради %2").arg(cloneSizeText(row->shrinkTo), row->key);
+                if (!row->shrinkUnmount.isEmpty())
+                    segment.toolTip += QStringLiteral(" (отключится от %1 на время сжатия)").arg(row->shrinkUnmount.join(QStringLiteral(", ")));
+            }
+            bar.segments.append(segment);
+        }
+        for (const auto &region : disk.free)
+            bar.segments.append(freeSegment(region.first, region.second));
         std::sort(bar.segments.begin(), bar.segments.end(),
                   [](const PartitionSegment &a, const PartitionSegment &b) { return a.start < b.start; });
         out.append(bar);

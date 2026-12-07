@@ -22,10 +22,15 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPixmap>
 #include <QPlainTextEdit>
+#include <QPolygonF>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSettings>
+#include <QSlider>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardItemModel>
@@ -104,6 +109,122 @@ QString inspectSummary(const CloneInspect &inspect)
         .arg(cloneSizeText(inspect.freeBytes()));
 }
 
+using TargetBadge = CloneWizardDialog::TargetBadge;
+constexpr auto NoBadge = CloneWizardDialog::NoBadge, SourceBadge = CloneWizardDialog::SourceBadge,
+               QuestionBadge = CloneWizardDialog::QuestionBadge, QueuedBadge = CloneWizardDialog::QueuedBadge,
+               BusyBadge = CloneWizardDialog::BusyBadge, ErrorBadge = CloneWizardDialog::ErrorBadge,
+               OkBadge = CloneWizardDialog::OkBadge, PartialBadge = CloneWizardDialog::PartialBadge,
+               BlockedBadge = CloneWizardDialog::BlockedBadge, SkippedBadge = CloneWizardDialog::SkippedBadge;
+
+// Значок состояния цели поверх монитора темы: цветной круг справа внизу с рисунком.
+void paintBadge(QPainter &painter, const QRectF &rect, int badge)
+{
+    static const QHash<int, QColor> colors{
+        {SourceBadge, QColor(0x2f, 0x80, 0xed)}, {QuestionBadge, QColor(0x8a, 0x8a, 0x8a)},
+        {QueuedBadge, QColor(0x8a, 0x8a, 0x8a)}, {BusyBadge, QColor(0x2f, 0x80, 0xed)},
+        {ErrorBadge, ErrorColor}, {OkBadge, QColor(0x2e, 0x9d, 0x4f)}, {PartialBadge, QColor(0xe0, 0x9b, 0x10)},
+        {BlockedBadge, ErrorColor}, {SkippedBadge, QColor(0x8a, 0x8a, 0x8a)}};
+    painter.setRenderHint(QPainter::Antialiasing);
+    const qreal d = rect.width();
+    painter.setPen(QPen(QColor(255, 255, 255), std::max<qreal>(1.0, d * 0.08)));
+    painter.setBrush(colors.value(badge, QColor(0x8a, 0x8a, 0x8a)));
+    painter.drawEllipse(rect.adjusted(d * 0.04, d * 0.04, -d * 0.04, -d * 0.04));
+    QPen glyph(QColor(255, 255, 255), std::max<qreal>(1.2, d * 0.13), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    painter.setPen(glyph);
+    painter.setBrush(Qt::NoBrush);
+    const auto at = [&](qreal x, qreal y) { return QPointF(rect.left() + x * d, rect.top() + y * d); };
+    switch (badge) {
+    case OkBadge:
+        painter.drawPolyline(QPolygonF({at(0.27, 0.52), at(0.44, 0.68), at(0.73, 0.35)}));
+        break;
+    case ErrorBadge:
+        painter.drawLine(at(0.33, 0.33), at(0.67, 0.67));
+        painter.drawLine(at(0.67, 0.33), at(0.33, 0.67));
+        break;
+    case PartialBadge:
+    case BlockedBadge:
+        painter.drawLine(at(0.5, 0.25), at(0.5, 0.56));
+        painter.drawPoint(at(0.5, 0.74));
+        break;
+    case SkippedBadge:
+        painter.drawLine(at(0.3, 0.5), at(0.7, 0.5));
+        break;
+    case BusyBadge:
+        for (qreal x : {0.3, 0.5, 0.7})
+            painter.drawPoint(at(x, 0.5));
+        break;
+    case QueuedBadge:
+        painter.drawPolyline(QPolygonF({at(0.5, 0.27), at(0.5, 0.5), at(0.67, 0.6)}));
+        break;
+    case SourceBadge:
+        painter.drawLine(at(0.5, 0.72), at(0.5, 0.3));
+        painter.drawPolyline(QPolygonF({at(0.32, 0.46), at(0.5, 0.28), at(0.68, 0.46)}));
+        break;
+    case QuestionBadge: {
+        QPainterPath path;
+        path.moveTo(at(0.36, 0.38));
+        path.cubicTo(at(0.36, 0.2), at(0.66, 0.2), at(0.64, 0.38));
+        path.cubicTo(at(0.62, 0.5), at(0.5, 0.48), at(0.5, 0.6));
+        painter.drawPath(path);
+        painter.drawPoint(at(0.5, 0.76));
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+QIcon badgedIcon(const QString &monitor, int badge)
+{
+    const QIcon base = icons::icon(monitor);
+    if (badge == NoBadge)
+        return base;
+    QIcon out;
+    for (int size : {16, 20, 24, 32, 40, 48, 64}) {
+        QPixmap pixmap = base.pixmap(QSize(size, size), 1.0);
+        if (pixmap.isNull())
+            continue;
+        pixmap.setDevicePixelRatio(1.0);
+        QPainter painter(&pixmap);
+        const qreal d = std::max<qreal>(9.0, size * 0.58);
+        paintBadge(painter, QRectF(size - d, size - d, d, d), badge);
+        painter.end();
+        out.addPixmap(pixmap);
+    }
+    return out;
+}
+
+// Строка плана для подсказки цели: что будет с разделом источника.
+QString planRowText(const ClonePlanRow &row)
+{
+    QString head = cloneShortName(row.key);
+    if (!row.fstype.isEmpty() || row.swap)
+        head += QStringLiteral(" (%1)").arg(row.swap ? QStringLiteral("swap") : row.fstype);
+    QString text;
+    if (row.action == QLatin1String("replace")) {
+        text = QStringLiteral("заменит %1%2, прежние данные будут уничтожены")
+                   .arg(row.device, row.targetMount.isEmpty() ? QString() : QStringLiteral(" (") + row.targetMount + QLatin1Char(')'));
+    } else if (row.action == QLatin1String("free")) {
+        text = QStringLiteral("новый раздел %1 на %2").arg(cloneSizeText(row.size), row.disk);
+    } else if (row.action == QLatin1String("shrink")) {
+        text = QStringLiteral("новый раздел %1, %2 уменьшится до %3").arg(cloneSizeText(row.size), row.shrink,
+                                                                          cloneSizeText(row.shrinkTo));
+        if (!row.shrinkUnmount.isEmpty())
+            text += QStringLiteral(", на время сжатия отключится от %1").arg(row.shrinkUnmount.join(QStringLiteral(", ")));
+    } else if (row.action == QLatin1String("skip")) {
+        return QStringLiteral("%1: не переносится (выбрано в плане)").arg(head);
+    } else {
+        return QStringLiteral("%1: нет места%2").arg(head, row.reason.isEmpty() ? QString() : QStringLiteral(": ") + row.reason);
+    }
+    if (row.image)
+        text += QStringLiteral(", образом");
+    if (row.choice.contains(QLatin1String("_reboot")))
+        text += QStringLiteral(", с перезагрузкой цели");
+    if (!row.mount.isEmpty() && row.action != QLatin1String("replace"))
+        text += QStringLiteral(", подключение %1").arg(row.mount);
+    return QStringLiteral("%1: %2").arg(head, text);
+}
+
 } // namespace
 
 CloneWizardDialog::CloneWizardDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent)
@@ -143,6 +264,7 @@ CloneWizardDialog::CloneWizardDialog(CoreConnection *connection, const QJsonArra
     m_sourceTree->loadSnapshot(tree);
     m_targetTree->loadSnapshot(tree);
     buildTargetColumns();
+    m_targetTree->setHostIconProvider([this](const QString &iid, bool) { return targetIcon(iid); });
     connect(m_sourceTree, &DeviceTreeView::checkedChanged, this, [this] {
         if (sourceIid() != m_shownSource)
             m_sourceTimer->start();
@@ -298,7 +420,14 @@ QWidget *CloneWizardDialog::buildTargetsPage()
     bold.setBold(true);
     m_planTitle->setFont(bold);
     rightLayout->addWidget(m_planTitle);
+    // Две полосы: разметка цели сейчас и после переноса по плану.
+    auto *nowLabel = new QLabel(QStringLiteral("Сейчас:"));
+    auto *afterLabel = new QLabel(QStringLiteral("После переноса:"));
+    m_currentBar = new PartitionBarWidget;
     m_planBar = new PartitionBarWidget;
+    rightLayout->addWidget(nowLabel);
+    rightLayout->addWidget(m_currentBar);
+    rightLayout->addWidget(afterLabel);
     rightLayout->addWidget(m_planBar);
     m_planModel = new QStandardItemModel(this);
     m_planModel->setHorizontalHeaderLabels({QStringLiteral("Раздел источника"), QStringLiteral("Нужно"),
@@ -349,16 +478,26 @@ QWidget *CloneWizardDialog::buildTargetsPage()
             setPin(m_planIid, QStringLiteral("mount:") + key, item->text().trimmed());
     });
     connect(m_planView, &QWidget::customContextMenuRequested, this, &CloneWizardDialog::showPlanMenu);
-    connect(m_planBar, &PartitionBarWidget::segmentClicked, this, [this](const QString &key) {
+    const auto selectRow = [this](const QString &key) {
+        // Щелчок по разделу цели выбирает строку плана, которая его касается.
+        const ClonePlanTarget *target = m_plan.target(m_planIid);
+        QString wanted = key;
+        if (target) {
+            for (const ClonePlanRow &row : target->rows) {
+                if (row.key != key && (row.device == key || row.shrink == key) && row.active())
+                    wanted = row.key;
+            }
+        }
         for (int row = 0; row < m_planModel->rowCount(); ++row) {
-            if (m_planModel->item(row)->data(KeyRole).toString() == key)
+            if (m_planModel->item(row)->data(KeyRole).toString() == wanted)
                 m_planView->setCurrentIndex(m_planModel->index(row, PlanActionColumn));
         }
-    });
+    };
+    connect(m_planBar, &PartitionBarWidget::segmentClicked, this, selectRow);
+    connect(m_currentBar, &PartitionBarWidget::segmentClicked, this, selectRow);
     connect(m_planView->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex &index) {
-        const ClonePlanTarget *target = m_plan.target(m_planIid);
-        if (target && m_inspects.contains(m_planIid))
-            m_planBar->setDisks(clonePlanBars(m_inspects.value(m_planIid), target, index.siblingAtColumn(0).data(KeyRole).toString()));
+        if (m_plan.target(m_planIid) && m_inspects.contains(m_planIid))
+            refreshPlanBars(index.siblingAtColumn(0).data(KeyRole).toString());
     });
 
     m_planTimer = new QTimer(this);
@@ -396,11 +535,22 @@ QWidget *CloneWizardDialog::buildOptionsPage()
     layout->addWidget(path);
 
     auto *form = new QFormLayout;
-    m_parallel = new QComboBox;
-    for (int value : ParallelValues)
-        m_parallel->addItem(QString::number(value), value);
-    m_parallel->setCurrentIndex(2);
-    form->addRow(QStringLiteral("Одновременно целей:"), m_parallel);
+    // Ползунок числа целей волны и его значение справа.
+    auto *parallelRow = new QHBoxLayout;
+    m_parallel = new QSlider(Qt::Horizontal);
+    m_parallel->setRange(1, ParallelMax);
+    m_parallel->setPageStep(4);
+    m_parallel->setTickPosition(QSlider::TicksBelow);
+    m_parallel->setTickInterval(4);
+    m_parallelValue = new QLabel;
+    m_parallelValue->setMinimumWidth(fontMetrics().horizontalAdvance(QStringLiteral("888")));
+    m_parallelValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    connect(m_parallel, &QSlider::valueChanged, this, [this](int value) { m_parallelValue->setNum(value); });
+    m_parallel->setValue(4);
+    m_parallelValue->setNum(4);
+    parallelRow->addWidget(m_parallel, 1);
+    parallelRow->addWidget(m_parallelValue);
+    form->addRow(QStringLiteral("Одновременно целей:"), parallelRow);
     auto *parallelHint = new HintLabel(QStringLiteral("Цели идут волнами: источник читается один раз на волну, поток "
                                                       "раздаётся всем целям волны. Меньше целей - меньше нагрузка на сеть."));
     parallelHint->setWordWrap(true);
@@ -408,6 +558,13 @@ QWidget *CloneWizardDialog::buildOptionsPage()
     m_compress = new QCheckBox(QStringLiteral("Сжимать поток (zstd или gzip, если они есть на всех хостах волны)"));
     m_compress->setChecked(true);
     form->addRow(QString(), m_compress);
+    m_screen = new QCheckBox(QStringLiteral("Показывать ход на экране целей"));
+    form->addRow(QString(), m_screen);
+    auto *screenHint = new HintLabel(QStringLiteral("Экран каждой цели переключается на текстовую консоль с этапами "
+                                                    "и объёмом принятого; через 20 с после итога возвращается прежний "
+                                                    "экран. Работающие за целью на время переноса видят консоль."));
+    screenHint->setWordWrap(true);
+    form->addRow(QString(), screenHint);
     layout->addLayout(form);
 
     m_summary = new QTextBrowser;
@@ -457,7 +614,7 @@ QWidget *CloneWizardDialog::buildRunPage()
                                 QStringLiteral("Итог")});
     m_runTree->setUniformRowHeights(true);
     m_runTree->setItemDelegateForColumn(RunProgressColumn,
-                                        new FlowProgressDelegate(ProgressRole, FlowRole, m_animator, m_runTree, QMargins(2, 3, 2, 3)));
+                                        new FlowProgressDelegate(ProgressRole, FlowRole, m_animator, m_runTree));
     m_runSplitter->addWidget(m_runTree);
     m_log = new QPlainTextEdit;
     m_log->setReadOnly(true);
@@ -474,21 +631,9 @@ QWidget *CloneWizardDialog::buildRunPage()
 void CloneWizardDialog::buildTargetColumns()
 {
     QStandardItemModel *model = m_targetTree->treeModel();
-    model->setColumnCount(TargetColumnCount);
+    // Одна колонка: состояние анализа и плана цели - в подсказке хоста (ошибка - цветом) и в заголовке плана.
+    model->setColumnCount(1);
     model->setHorizontalHeaderItem(TargetHostColumn, new QStandardItem(QStringLiteral("Хосты")));
-    model->setHorizontalHeaderItem(TargetInspectColumn, new QStandardItem(QStringLiteral("Анализ")));
-    model->setHorizontalHeaderItem(TargetPlanColumn, new QStandardItem(QStringLiteral("План")));
-    walkItems(model->invisibleRootItem(), [](QStandardItem *item, QStandardItem *parent, int row) {
-        if (item->column() != TargetHostColumn || item->data(DeviceTreeView::IidRole).toString().isEmpty())
-            return;
-        for (int column = 1; column < TargetColumnCount; ++column) {
-            if (parent->child(row, column))
-                continue;
-            auto *cell = new QStandardItem;
-            cell->setEditable(false);
-            parent->setChild(row, column, cell);
-        }
-    });
 }
 
 // --- Состояние окна -----------------------------------------------------------------------------
@@ -510,8 +655,6 @@ void CloneWizardDialog::restoreState()
     m_parts->header()->resizeSection(PartMountColumn, 150);
     m_planView->header()->resizeSection(PlanSourceColumn, 190);
     m_planView->header()->resizeSection(PlanActionColumn, 250);
-    m_targetTree->header()->resizeSection(TargetHostColumn, 200);
-    m_targetTree->header()->resizeSection(TargetInspectColumn, 180);
     m_runTree->header()->resizeSection(RunHostColumn, 220);
     m_runTree->header()->resizeSection(RunPhaseColumn, 200);
     m_runTree->header()->resizeSection(RunProgressColumn, 160);
@@ -520,10 +663,8 @@ void CloneWizardDialog::restoreState()
         m_planView->header()->restoreState(plan);
     if (m_settings->value(QStringLiteral("transport")).toString() == QLatin1String("direct"))
         m_direct->setChecked(true);
-    const int parallel = m_settings->value(QStringLiteral("parallel"), 4).toInt();
-    const int index = m_parallel->findData(parallel);
-    if (index >= 0)
-        m_parallel->setCurrentIndex(index);
+    m_parallel->setValue(std::clamp(m_settings->value(QStringLiteral("parallel"), 4).toInt(), 1, int(ParallelMax)));
+    m_screen->setChecked(m_settings->value(QStringLiteral("screen"), false).toBool());
     m_compress->setChecked(m_settings->value(QStringLiteral("compression"), QStringLiteral("auto")).toString() != QLatin1String("off"));
 }
 
@@ -535,7 +676,8 @@ void CloneWizardDialog::saveState()
     m_settings->setValue(QStringLiteral("run_splitter"), m_runSplitter->saveState());
     m_settings->setValue(QStringLiteral("plan_header"), m_planView->header()->saveState());
     m_settings->setValue(QStringLiteral("transport"), m_direct->isChecked() ? QStringLiteral("direct") : QStringLiteral("relay"));
-    m_settings->setValue(QStringLiteral("parallel"), m_parallel->currentData().toInt());
+    m_settings->setValue(QStringLiteral("parallel"), m_parallel->value());
+    m_settings->setValue(QStringLiteral("screen"), m_screen->isChecked());
     m_settings->setValue(QStringLiteral("compression"), m_compress->isChecked() ? QStringLiteral("auto") : QStringLiteral("off"));
 }
 
@@ -831,35 +973,164 @@ QStringList CloneWizardDialog::targetIids() const
     return out;
 }
 
-QStandardItem *CloneWizardDialog::targetCell(const QString &iid, int column) const
+void CloneWizardDialog::setTargetStatus(const QString &iid, int part, const QString &text, const QString &, bool)
+{
+    // Ход анализа (очередь, этап) - временный текст; ошибки, итоги анализа и плана берутся из данных окна.
+    if (part == InspectStatus)
+        m_targetPhase.insert(iid, text);
+    updateTargetHost(iid);
+}
+
+QIcon CloneWizardDialog::targetStatusIcon(const QString &monitor, int badge)
+{
+    return badgedIcon(monitor, badge);
+}
+
+QPair<QString, QIcon> CloneWizardDialog::targetIcon(const QString &iid)
+{
+    QString monitor;
+    int badge = NoBadge;
+    QStringList lines;
+    bool error = false;
+    describeTarget(iid, &monitor, &badge, &lines, &error);
+    const QString key = QStringLiteral("%1|%2").arg(monitor).arg(badge);
+    auto it = m_badgeIcons.find(key);
+    if (it == m_badgeIcons.end())
+        it = m_badgeIcons.insert(key, badgedIcon(monitor, badge));
+    return {key, *it};
+}
+
+void CloneWizardDialog::describeTarget(const QString &iid, QString *monitor, int *badge, QStringList *lines, bool *error) const
+{
+    *monitor = QStringLiteral("default");
+    *badge = NoBadge;
+    *error = false;
+    if (iid == sourceIid()) {
+        *badge = SourceBadge;
+        lines->append(QStringLiteral("Источник: с него копируются разделы"));
+        lines->append(QStringLiteral("Источник не может быть целью"));
+        return;
+    }
+    const bool checked = targetIids().contains(iid);
+    const bool inspecting = m_running && m_runAction == QLatin1String("inspect") && m_inspectRole == QLatin1String("targets")
+                            && !m_inspects.contains(iid) && !m_inspectErrors.contains(iid)
+                            && !m_targetPhase.value(iid).isEmpty();
+    const QString analysis = m_inspects.contains(iid) ? inspectSummary(m_inspects.value(iid)) : QString();
+    if (!checked) {
+        lines->append(QStringLiteral("Не выбрана целью: отметьте флажок, чтобы проанализировать её и включить в план"));
+        if (!analysis.isEmpty())
+            lines->append(QStringLiteral("Последний анализ: %1").arg(analysis));
+        else if (m_inspectErrors.contains(iid))
+            lines->append(QStringLiteral("Последний анализ не удался: %1").arg(m_inspectErrors.value(iid)));
+        return;
+    }
+    if (inspecting) {
+        const QString phase = m_targetPhase.value(iid);
+        const bool queued = phase == QStringLiteral("В очереди");
+        *badge = queued ? QueuedBadge : BusyBadge;
+        lines->append(queued ? QStringLiteral("В очереди на анализ разметки")
+                             : QStringLiteral("Анализ разметки: %1").arg(phase));
+        return;
+    }
+    if (m_inspectErrors.contains(iid)) {
+        *monitor = QStringLiteral("offline");
+        *badge = ErrorBadge;
+        *error = true;
+        lines->append(QStringLiteral("Анализ не удался: %1").arg(m_inspectErrors.value(iid)));
+        lines->append(QStringLiteral("Проверьте, что хост включён, вход по SSH и права root или sudo, затем нажмите "
+                                     "«Анализировать отмеченные»"));
+        return;
+    }
+    if (analysis.isEmpty()) {
+        *badge = QuestionBadge;
+        lines->append(QStringLiteral("Нужен анализ разметки: нажмите «Анализировать отмеченные»"));
+        return;
+    }
+    *monitor = QStringLiteral("online");
+    lines->append(QStringLiteral("Разметка получена: %1").arg(analysis));
+    const ClonePlanTarget *target = m_plan.target(iid);
+    if (!target) {
+        if (!m_planError.isEmpty()) {
+            *badge = BlockedBadge;
+            *error = true;
+            lines->prepend(QStringLiteral("План не построен: %1").arg(m_planError));
+        } else {
+            *badge = BusyBadge;
+            lines->prepend(QStringLiteral("Строится план раскладки разделов"));
+        }
+        return;
+    }
+    int active = 0, skipped = 0, missing = 0;
+    QStringList rows;
+    QStringList warnings;
+    bool reboot = false;
+    for (const ClonePlanRow &row : target->rows) {
+        rows.append(QStringLiteral("  ") + planRowText(row));
+        if (row.active())
+            ++active;
+        else if (row.action == QLatin1String("skip"))
+            ++skipped;
+        else
+            ++missing;
+        reboot = reboot || (row.active() && row.choice.contains(QLatin1String("_reboot")));
+        if (row.active()) {
+            for (const QString &warning : row.warnings) {
+                if (!warnings.contains(warning))
+                    warnings.append(warning);
+            }
+        }
+    }
+    const int total = int(target->rows.size());
+    QString head;
+    if (active == total && total > 0) {
+        *badge = OkBadge;
+        head = QStringLiteral("Готова к переносу: разместятся все разделы (%1)").arg(total);
+    } else if (active > 0) {
+        *badge = PartialBadge;
+        head = QStringLiteral("Разместятся %1 из %2 разделов").arg(active).arg(total);
+    } else if (missing == 0 && skipped > 0) {
+        *badge = SkippedBadge;
+        head = QStringLiteral("Ничего не переносится: все разделы отмечены «Не переносить»");
+    } else {
+        *badge = BlockedBadge;
+        *error = true;
+        head = QStringLiteral("Перенос невозможен%1").arg(target->reason.isEmpty() ? QString() : QStringLiteral(": ") + target->reason);
+    }
+    lines->prepend(head);
+    lines->append(QStringLiteral("План:"));
+    *lines += rows;
+    if (reboot)
+        lines->append(QStringLiteral("Цель будет перезагружена во время переноса"));
+    for (const QString &warning : std::as_const(warnings))
+        lines->append(QStringLiteral("Внимание: %1").arg(warning));
+}
+
+void CloneWizardDialog::updateTargetHost(const QString &iid, bool icons)
 {
     QStandardItem *item = m_targetTree->hostItem(iid);
     if (!item)
-        return nullptr;
-    QStandardItem *parent = item->parent() ? item->parent() : m_targetTree->treeModel()->invisibleRootItem();
-    return parent->child(item->row(), column);
-}
-
-void CloneWizardDialog::setTargetCell(const QString &iid, int column, const QString &text, const QString &toolTip, bool error)
-{
-    QStandardItem *cell = targetCell(iid, column);
-    if (!cell)
         return;
+    QString monitor;
+    int badge = NoBadge;
+    QStringList lines;
+    bool error = false;
+    describeTarget(iid, &monitor, &badge, &lines, &error);
     const bool syncing = m_planSyncing;
     m_planSyncing = true;
-    cell->setText(text);
-    cell->setToolTip(toolTip.isEmpty() ? text : toolTip);
+    item->setToolTip(lines.join(QLatin1Char('\n')));
     // Пустая кисть в ForegroundRole нарисовала бы текст чёрным: без ошибки роль очищается.
-    cell->setData(error ? QVariant(QBrush(ErrorColor)) : QVariant(), Qt::ForegroundRole);
+    item->setData(error ? QVariant(QBrush(ErrorColor)) : QVariant(), Qt::ForegroundRole);
+    if (icons)
+        m_targetTree->updateHostIcons();
     m_planSyncing = syncing;
 }
 
 void CloneWizardDialog::refreshTargets()
 {
     const QString source = sourceIid();
-    const QStringList checked = targetIids();
     const bool syncing = m_planSyncing;
     m_planSyncing = true;
+    QStringList hosts;
     walkItems(m_targetTree->treeModel()->invisibleRootItem(), [&](QStandardItem *item, QStandardItem *, int) {
         const QString iid = item->data(DeviceTreeView::IidRole).toString();
         if (item->column() != TargetHostColumn || iid.isEmpty())
@@ -868,32 +1139,13 @@ void CloneWizardDialog::refreshTargets()
         if (isSource && item->checkState() != Qt::Unchecked)
             item->setCheckState(Qt::Unchecked);
         item->setEnabled(!isSource);
-        item->setToolTip(isSource ? QStringLiteral("Источник не может быть целью") : QString());
+        hosts.append(iid);
     });
     m_planSyncing = syncing;
-    walkItems(m_targetTree->treeModel()->invisibleRootItem(), [&](QStandardItem *item, QStandardItem *, int) {
-        const QString iid = item->data(DeviceTreeView::IidRole).toString();
-        if (item->column() != TargetHostColumn || iid.isEmpty())
-            return;
-        if (iid == source) {
-            setTargetCell(iid, TargetInspectColumn, QStringLiteral("Источник"));
-            setTargetCell(iid, TargetPlanColumn, QString());
-            return;
-        }
-        if (m_inspectErrors.contains(iid))
-            setTargetCell(iid, TargetInspectColumn, QStringLiteral("Ошибка"), m_inspectErrors.value(iid), true);
-        else if (m_inspects.contains(iid))
-            setTargetCell(iid, TargetInspectColumn, inspectSummary(m_inspects.value(iid)));
-        else if (!(m_running && m_runAction == QLatin1String("inspect")))
-            setTargetCell(iid, TargetInspectColumn, checked.contains(iid) ? QStringLiteral("Нужен анализ") : QString());
-        const ClonePlanTarget *target = checked.contains(iid) ? m_plan.target(iid) : nullptr;
-        if (!target)
-            setTargetCell(iid, TargetPlanColumn, QString());
-        else if (target->okRows > 0)
-            setTargetCell(iid, TargetPlanColumn, QStringLiteral("Разделов: %1 из %2").arg(target->okRows).arg(target->rows.size()));
-        else
-            setTargetCell(iid, TargetPlanColumn, target->reason, target->reason, true);
-    });
+    // Значок-монитор с отметкой состояния и подсказка: анализ, план, что будет с разделами.
+    for (const QString &iid : std::as_const(hosts))
+        updateTargetHost(iid, false);
+    m_targetTree->updateHostIcons();
     updateNavigation();
 }
 
@@ -927,7 +1179,8 @@ QJsonObject CloneWizardDialog::selectionBody() const
 QJsonObject CloneWizardDialog::optionsBody() const
 {
     return {{QStringLiteral("transport"), m_direct->isChecked() ? QStringLiteral("direct") : QStringLiteral("relay")},
-            {QStringLiteral("parallel"), m_parallel->currentData().toInt()},
+            {QStringLiteral("parallel"), m_parallel->value()},
+            {QStringLiteral("screen"), m_screen->isChecked()},
             {QStringLiteral("compression"), m_compress->isChecked() ? QStringLiteral("auto") : QStringLiteral("off")},
             {QStringLiteral("confirm"), m_confirm->isChecked()},
             {QStringLiteral("plan_hash"), m_plan.hash}};
@@ -1093,20 +1346,26 @@ void CloneWizardDialog::refreshPlanView()
         m_planTitle->setText(QStringLiteral("Выберите цель в дереве"));
     } else {
         QString title = QStringLiteral("План для %1").arg(hostName(m_planIid));
-        if (target && !target->reason.isEmpty())
+        if (m_inspectErrors.contains(m_planIid))
+            title += QStringLiteral(": ошибка анализа: %1").arg(m_inspectErrors.value(m_planIid));
+        else if (target && !target->reason.isEmpty())
             title += QStringLiteral(": %1").arg(target->reason);
+        else if (inspected)
+            title += QStringLiteral(" (%1)").arg(inspectSummary(m_inspects.value(m_planIid)));
         m_planTitle->setText(title);
     }
     if (!target) {
-        m_planBar->setDisks(inspected ? clonePlanBars(m_inspects.value(m_planIid), nullptr) : QList<PartitionDisk>());
+        m_currentBar->setDisks(inspected ? cloneCurrentBars(m_inspects.value(m_planIid), nullptr) : QList<PartitionDisk>());
+        m_currentBar->setPlaceholder(inspected ? QString() : QStringLiteral("Цель ещё не проанализирована"));
+        m_planBar->setDisks({});
         m_planBar->setPlaceholder(!m_planError.isEmpty() ? m_planError
                                   : inspected ? QStringLiteral("Отметьте цель, чтобы построить план")
-                                              : QStringLiteral("Цель ещё не проанализирована"));
+                                              : QStringLiteral("План появится после анализа цели"));
         m_planSyncing = false;
         updateNavigation();
         return;
     }
-    m_planBar->setDisks(clonePlanBars(m_inspects.value(m_planIid), target));
+    refreshPlanBars(QString());
     for (const ClonePlanRow &row : target->rows) {
         QList<QStandardItem *> cells;
         for (int column = 0; column < PlanColumnCount; ++column) {
@@ -1139,12 +1398,17 @@ void CloneWizardDialog::refreshPlanView()
         else if (row.active())
             cells[PlanDeviceColumn]->setText(row.newTable ? QStringLiteral("%1 (новая таблица GPT)").arg(row.disk) : row.disk);
         cells[PlanSizeColumn]->setText(row.active() ? cloneSizeText(row.size) : QString());
-        cells[PlanMountColumn]->setText(row.mount);
-        cells[PlanMountColumn]->setEditable(!m_running && row.active() && !row.swap);
-        cells[PlanMountColumn]->setToolTip(QStringLiteral("Куда подключить раздел на цели (fstab). Пусто - не подключать"));
+        const bool replace = row.action == QLatin1String("replace");
+        cells[PlanMountColumn]->setText(replace && row.mount.isEmpty() ? row.targetMount : row.mount);
+        cells[PlanMountColumn]->setEditable(!m_running && row.active() && !row.swap && !row.image && !replace);
+        cells[PlanMountColumn]->setToolTip(row.image ? QStringLiteral("Копия образом в fstab цели не добавляется")
+                                           : replace ? QStringLiteral("Заменённый раздел подключается туда же, куда прежний")
+                                                     : QStringLiteral("Куда подключить раздел на цели (fstab). Пусто - не подключать"));
         QStringList notes;
         if (row.action == QLatin1String("shrink"))
             notes.append(QStringLiteral("%1 уменьшится до %2").arg(row.shrink, cloneSizeText(row.shrinkTo)));
+        if (row.image)
+            notes.append(QStringLiteral("копия образом"));
         if (!row.reason.isEmpty())
             notes.append(row.reason);
         notes += row.warnings;
@@ -1156,6 +1420,14 @@ void CloneWizardDialog::refreshPlanView()
     }
     m_planSyncing = false;
     updateNavigation();
+}
+
+void CloneWizardDialog::refreshPlanBars(const QString &currentKey)
+{
+    const ClonePlanTarget *target = m_plan.target(m_planIid);
+    const CloneInspect inspect = m_inspects.value(m_planIid);
+    m_currentBar->setDisks(cloneCurrentBars(inspect, target, currentKey));
+    m_planBar->setDisks(clonePlanBars(inspect, target, currentKey));
 }
 
 // --- Параметры -------------------------------------------------------------------------------------
@@ -1182,10 +1454,15 @@ void CloneWizardDialog::refreshSummary()
             } else if (row.action == QLatin1String("shrink")) {
                 line += QStringLiteral("новый раздел %1; %2 уменьшится до %3")
                             .arg(cloneSizeText(row.size), row.shrink.toHtmlEscaped(), cloneSizeText(row.shrinkTo));
+                if (!row.shrinkUnmount.isEmpty())
+                    line += QStringLiteral(" <span style='color:#d93025'>(отключится от %1, программы на нём завершатся)</span>")
+                                .arg(row.shrinkUnmount.join(QStringLiteral(", ")).toHtmlEscaped());
             } else {
                 line += QStringLiteral("<span style='color:gray'>%1</span>")
                             .arg((row.reason.isEmpty() ? cloneActionText(row) : row.reason).toHtmlEscaped());
             }
+            if (row.image && row.active())
+                line += QStringLiteral(", образом");
             if (!row.mount.isEmpty() && row.active())
                 line += QStringLiteral(", подключение %1").arg(row.mount.toHtmlEscaped());
             html += QStringLiteral("<li>%1</li>").arg(line);
@@ -1219,6 +1496,8 @@ void CloneWizardDialog::setRunning(bool running)
     m_animator->setActive(transfer);
     m_runProgress->setFlowing(transfer);
     m_abort->setEnabled(transfer);
+    // Во время проверки и переноса окно закрывается только через «Прервать».
+    m_close->setVisible(!transfer);
     updateNavigation();
 }
 
@@ -1232,7 +1511,7 @@ bool CloneWizardDialog::startInspect(const QStringList &iids, const QString &rol
         m_inspectErrors.remove(iid);
         if (role == QLatin1String("targets")) {
             m_inspects.remove(iid);
-            setTargetCell(iid, TargetInspectColumn, QStringLiteral("В очереди"));
+            setTargetStatus(iid, InspectStatus, QStringLiteral("В очереди"));
         }
     }
     if (role == QLatin1String("source"))
@@ -1403,11 +1682,11 @@ void CloneWizardDialog::applyHostEvent(const QJsonObject &item)
         return;
     }
     if (m_inspectErrors.contains(iid))
-        setTargetCell(iid, TargetInspectColumn, QStringLiteral("Ошибка"), m_inspectErrors.value(iid), true);
+        setTargetStatus(iid, InspectStatus, QStringLiteral("Ошибка"), m_inspectErrors.value(iid), true);
     else if (m_inspects.contains(iid))
-        setTargetCell(iid, TargetInspectColumn, inspectSummary(m_inspects.value(iid)));
+        setTargetStatus(iid, InspectStatus, inspectSummary(m_inspects.value(iid)));
     else if (item.contains(QStringLiteral("phase")))
-        setTargetCell(iid, TargetInspectColumn, str(item, "phase"));
+        setTargetStatus(iid, InspectStatus, str(item, "phase"));
     if (iid == m_planIid)
         refreshPlanView();
 }

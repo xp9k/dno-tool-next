@@ -21,11 +21,13 @@ struct ClonePartition {
     QString fstype;
     QString label;
     QString partlabel;
-    QString method;  // snapshot, live, mounted-ro, ro-mount
+    QString method;  // snapshot, live, mounted-ro, ro-mount, image
     QString reason;
     QString role;    // system, efi, data
     QStringList mountpoints;
     QStringList warnings;
+    QStringList users;     // программы, которые работают на разделе (отключаемом на лету)
+    QStringList sessions;  // их пользователи
     QString fstabMount;
     qint64 start = 0;
     qint64 size = 0;
@@ -78,8 +80,10 @@ struct ClonePlanRow {
     QString device;
     QString disk;
     QString mount;
+    QString targetMount;  // точка заменяемого раздела цели
     QString reason;
     QString shrink;
+    QStringList shrinkUnmount;  // точки, от которых сжимаемый раздел отключится
     QStringList warnings;
     qint64 minSize = 0;
     qint64 desired = 0;
@@ -88,6 +92,7 @@ struct ClonePlanRow {
     qint64 shrinkTo = 0;
     bool swap = false;
     bool newTable = false;
+    bool image = false;  // копия образом раздела целиком
     QList<CloneChoice> choices;
 
     bool active() const;
@@ -122,7 +127,9 @@ QString cloneShortName(const QString &path);
 
 // Полосы источника: selected - ключи выбранных разделов.
 QList<PartitionDisk> cloneSourceBars(const CloneInspect &inspect, const QSet<QString> &selected);
-// Полосы цели с планом: новые разделы, заменяемые, освобождаемое сжатием место.
+// Полосы цели с планом (что будет после переноса): новые разделы, заменяемые, освобождаемое сжатием место.
 QList<PartitionDisk> clonePlanBars(const CloneInspect &inspect, const ClonePlanTarget *plan, const QString &currentKey = {});
+// Полосы цели как сейчас; разделы, которые план заменит или уменьшит, отмечены.
+QList<PartitionDisk> cloneCurrentBars(const CloneInspect &inspect, const ClonePlanTarget *plan, const QString &currentKey = {});
 
 } // namespace dno
