@@ -1,0 +1,1021 @@
+"""Запуски инструмента «Клонирование разделов» для окон.
+
+Действия:
+- inspect - анализ разметки хостов (источник или цели), результат хранится в ядре INSPECT_TTL секунд;
+- dry_run - проверка без изменений: свежий анализ целей, сверка с планом, команды разметки в журнал;
+- clone - перенос: цели волнами по options.parallel (1, 2, 4, 8, 16), в волне разметка целей,
+  затем поток каждого раздела источника сразу на все цели волны, затем fstab целей.
+
+Путь данных (options.transport): relay - поток источника идёт через ядро и раздаётся целям
+(pump.py), direct - источник сам передаёт целям по SSH с временным ключом root, который ядро
+кладёт в authorized_keys цели на время операции (принудительная команда, срок, адреса источника)
+и убирает в конце; цель, к которой источник не подключился, получает поток через ядро.
+
+События (у всех client_id и run_id):
+- clone.hosts {items: [{iid, role, state, phase, percent, bytes_done, bytes_total, rate, error,
+  warnings, inspect?, partitions?, transport?}]} - порции не чаще раза в 50 мс;
+- clone.log {entries: [{iid, host, message}]};
+- clone.finished {action, aborted, ok, failed} - после последней порции.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from core.commands.device import Device
+from core.context import CtxThread, CtxTimer
+from core.errors import Busy, CoreError, Invalid, NotFound
+from core.hosts.clone import keys, plan as planner
+from core.hosts.clone.pump import relay
+from core.hosts.clone.remote import Aborted, CloneConnection, ConnectSettings, RemoteError
+from core.services.pools import TrackedThreadPoolExecutor
+
+ACTIONS = ("inspect", "dry_run", "clone")
+TRANSPORTS = ("relay", "direct")
+PARALLEL = (1, 2, 4, 8, 16)
+COMPRESSION = ("auto", "off")
+FLUSH_INTERVAL = 0.05
+INSPECT_TTL = 600.0
+LEASE_TTL = 7200
+KEY_HOURS = 3
+CLIENT_GRACE = 60.0
+# Ожидание цели после перезагрузки (сжатие ext в initramfs идёт до загрузки системы).
+REBOOT_WINDOW = 1200.0
+REBOOT_POLL = 5.0
+GUARD_NOTE = "страховка на цели вернёт fstab и initramfs через 30 минут после загрузки"
+RUN_ID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
+class Stale(CoreError):
+    """Анализ или план устарел: окно должно повторить анализ или пересчитать план."""
+
+    code = "stale"
+    status = 409
+
+
+LABELS = {"inspect": "Анализ разметки", "dry_run": "Проверка клонирования", "clone": "Клонирование разделов"}
+
+
+def _encode(data: dict[str, Any]) -> str:
+    return base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+
+def _is_node_ref(iid: str) -> bool:
+    from protocol.hosts import split_host_ref
+
+    return split_host_ref(iid)[0] is not None
+
+
+@dataclass(eq=False)
+class _Host:
+    iid: str
+    device: Device
+    role: str
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    inspect: dict[str, Any] = field(default_factory=dict)
+    connection: CloneConnection | None = None
+    prepared: dict[str, dict[str, Any]] = field(default_factory=dict)
+    done_keys: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    failed: bool = False
+    relay_only: bool = False
+    authorized: bool = False
+    bytes_total: int = 0
+    bytes_done: int = 0
+    rate: float = 0.0
+    rate_at: float = 0.0
+    rate_bytes: int = 0
+    parts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Подготовка перезагрузки сделана (initramfs, fstab, таймер), а уборки ещё не было.
+    offline_pending: bool = False
+
+
+@dataclass
+class _Run:
+    client_id: str
+    run_id: str
+    action: str
+    hosts: list[_Host]
+    options: dict[str, Any]
+    source: _Host | None = None
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    op: str = ""
+    cancel: threading.Event = field(default_factory=threading.Event)
+    hard: threading.Event = field(default_factory=threading.Event)
+    detach: threading.Event = field(default_factory=threading.Event)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    pending: dict[str, dict[str, Any]] = field(default_factory=dict)
+    states: dict[str, dict[str, Any]] = field(default_factory=dict)
+    logs: list[dict[str, str]] = field(default_factory=list)
+    connections: set = field(default_factory=set)
+    ok: int = 0
+    failed: int = 0
+    thread: threading.Thread | None = None
+    pool: TrackedThreadPoolExecutor | None = None
+    finished: bool = False
+
+
+class CloneService:
+    def __init__(self, publish: Callable[[str, dict], Any], hosts: Callable[[str], dict],
+                 settings: Callable[[], dict[str, Any]], threads: Callable[[], int],
+                 has_stream: Callable[[str], bool] | None = None) -> None:
+        self._publish = publish
+        self._hosts = hosts
+        self._settings = settings
+        self._threads = threads
+        self._has_stream = has_stream or (lambda _client: False)
+        self._lock = threading.Lock()
+        self._runs: dict[str, _Run] = {}
+        self._busy: dict[str, str] = {}
+        self._inspections: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._timers: dict[str, threading.Timer] = {}
+
+    # ------------------------------------------------------------------ анализ в памяти
+
+    def remember(self, iid: str, data: dict[str, Any]) -> None:
+        with self._lock:
+            self._inspections[iid] = (time.monotonic(), data)
+
+    def inspection(self, iid: str) -> dict[str, Any]:
+        with self._lock:
+            entry = self._inspections.get(iid)
+        if entry is None or time.monotonic() - entry[0] > INSPECT_TTL:
+            raise Stale("Анализ разметки устарел или не выполнялся: повторите анализ")
+        return entry[1]
+
+    def _device(self, iid: str) -> Device:
+        if not isinstance(iid, str) or not iid:
+            raise Invalid("Нужен iid хоста")
+        if _is_node_ref(iid):
+            raise Invalid("Хосты нод не поддерживаются")
+        try:
+            return Device.from_host(self._hosts(iid))
+        except Exception:  # noqa: BLE001 - хоста нет в списке
+            raise NotFound(f"Хост не найден: {iid}") from None
+
+    # ------------------------------------------------------------------ план
+
+    def _selection(self, body: dict[str, Any]) -> tuple[str, list[dict[str, Any]], list[str], dict[str, Any], bool]:
+        source = body.get("source")
+        partitions = body.get("partitions")
+        targets = body.get("targets")
+        pins = body.get("pins") or {}
+        if not isinstance(source, str) or not source:
+            raise Invalid("Не выбран источник")
+        if not isinstance(partitions, list) or not partitions:
+            raise Invalid("Не выбраны разделы")
+        if any(not isinstance(p, dict) or not isinstance(p.get("key"), str) for p in partitions):
+            raise Invalid("partitions - список объектов с key")
+        if not isinstance(targets, list) or any(not isinstance(t, str) or not t for t in targets):
+            raise Invalid("targets - список iid")
+        targets = list(dict.fromkeys(targets))
+        if source in targets:
+            raise Invalid("Источник не может быть целью")
+        if not isinstance(pins, dict) or any(not isinstance(v, dict) for v in pins.values()):
+            raise Invalid("pins - объект {iid: {ключ: выбор}}")
+        allow_reboot = body.get("allow_reboot", False)
+        if not isinstance(allow_reboot, bool):
+            raise Invalid("allow_reboot - true или false")
+        return source, partitions, targets, pins, allow_reboot
+
+    def plan(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self._compute(*self._selection(body))[0]
+
+    def _compute(self, source: str, partitions, targets, pins, allow_reboot: bool = False):
+        source_inspect = self.inspection(source)
+        try:
+            sources = planner.source_rows(source_inspect, partitions)
+        except ValueError as error:
+            raise Invalid(str(error)) from None
+        if not sources:
+            raise Invalid("Не выбраны разделы")
+        inspects = {iid: self.inspection(iid) for iid in targets}
+        plans = planner.plan_all(sources, inspects, pins, allow_reboot)
+        digest = planner.plan_hash(source, sources, source_inspect, plans, inspects)
+        items = []
+        for iid in targets:
+            rows = plans[iid]
+            active = [r for r in rows if r["action"] in ("replace", "free", "shrink")]
+            reason = "" if active else "Ни один раздел не помещается на цель" if any(
+                r["action"] == "none" for r in rows) else "Ничего не переносится"
+            items.append({"iid": iid, "rows": rows, "ok_rows": len(active), "reason": reason})
+        return {"targets": items, "plan_hash": digest}, sources, plans, inspects, source_inspect
+
+    # ------------------------------------------------------------------ запуск
+
+    def start(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(body.get("run_id") or "")
+        action = str(body.get("action") or "")
+        if not RUN_ID_RE.match(run_id):
+            raise Invalid("Неверный номер запуска")
+        if action not in ACTIONS:
+            raise Invalid(f"Неизвестное действие: {action}")
+        options = self._options(action, body.get("options") or {})
+        if action == "inspect":
+            items = body.get("items")
+            if not isinstance(items, list) or not items:
+                raise Invalid("Не выбраны хосты")
+            hosts = []
+            for item in items:
+                iid = item.get("iid") if isinstance(item, dict) else None
+                if iid in (h.iid for h in hosts):
+                    continue
+                hosts.append(_Host(iid, self._device(iid), "inspect"))
+            run = _Run(client_id, run_id, action, hosts, options)
+        else:
+            source_iid, partitions, targets, pins, allow_reboot = self._selection(body)
+            if not targets:
+                raise Invalid("Не выбраны цели")
+            source_host = _Host(source_iid, self._device(source_iid), "source")
+            target_hosts = [_Host(iid, self._device(iid), "target") for iid in targets]
+            result, sources, plans, inspects, source_inspect = self._compute(source_iid, partitions, targets, pins,
+                                                                             allow_reboot)
+            if action == "clone":
+                if options.get("confirm") is not True:
+                    raise Invalid("Клонирование нужно подтвердить")
+                if options.get("plan_hash") != result["plan_hash"]:
+                    raise Stale("План устарел: обновите его")
+            for host in target_hosts:
+                host.rows = plans[host.iid]
+                host.inspect = inspects[host.iid]
+            source_host.inspect = source_inspect
+            hosts = target_hosts if action == "dry_run" else [source_host] + target_hosts
+            run = _Run(client_id, run_id, action, hosts, options, source=source_host, sources=sources)
+            run.op = uuid.uuid4().hex[:16]
+        with self._lock:
+            if run_id in self._runs:
+                raise Invalid("Запуск с таким номером уже идёт")
+            if action != "inspect":
+                taken = [h.device.name or h.iid for h in run.hosts if h.iid in self._busy]
+                if taken:
+                    raise Busy("Хосты заняты другой операцией клонирования: " + ", ".join(taken))
+                for host in run.hosts:
+                    self._busy[host.iid] = run_id
+            self._runs[run_id] = run
+        for host in run.hosts:
+            self._emit(run, host, state="queued", phase="В очереди", percent=None, error="", warnings=[],
+                       role=host.role)
+        run.thread = CtxThread(target=self._work, args=(run,), name="clone", daemon=True)
+        run.thread.start()
+        return {"run_id": run_id, "hosts": len(run.hosts), "op": run.op}
+
+    @staticmethod
+    def _options(action: str, options: Any) -> dict[str, Any]:
+        if not isinstance(options, dict):
+            raise Invalid("options - объект")
+        if action == "inspect":
+            return {}
+        transport = options.get("transport", "relay")
+        parallel = options.get("parallel", 4)
+        compression = options.get("compression", "auto")
+        if transport not in TRANSPORTS:
+            raise Invalid("transport: relay или direct")
+        if type(parallel) is not int or parallel not in PARALLEL:
+            raise Invalid("parallel: 1, 2, 4, 8 или 16")
+        if compression not in COMPRESSION:
+            raise Invalid("compression: auto или off")
+        return {"transport": transport, "parallel": parallel, "compression": compression,
+                "confirm": options.get("confirm") is True, "plan_hash": options.get("plan_hash")}
+
+    def _connect_settings(self) -> ConnectSettings:
+        settings = self._settings().get("ssh") or {}
+
+        def number(key: str, default: int, low: int, high: int) -> int:
+            value = settings.get(key, default)
+            return value if type(value) is int and low <= value <= high else default
+
+        return ConnectSettings(ssh_port=number("port", 22, 1, 65535),
+                               connect_timeout=number("connect_timeout", 5, 1, 600),
+                               auth_timeout=number("ssh_connect_timeout", 10, 1, 600))
+
+    # ------------------------------------------------------------------ события
+
+    def _event(self, run: _Run, kind: str, data: dict[str, Any]) -> None:
+        self._publish(kind, {"client_id": run.client_id, "run_id": run.run_id, **data})
+
+    def _emit(self, run: _Run, host: _Host, **values: Any) -> None:
+        with run.lock:
+            run.pending.setdefault(host.iid, {"iid": host.iid}).update(values)
+            run.states.setdefault(host.iid, {"iid": host.iid}).update(
+                {k: v for k, v in values.items() if k != "inspect"})
+
+    def _log(self, run: _Run, host: _Host, message: str) -> None:
+        with run.lock:
+            run.logs.append({"iid": host.iid, "host": host.device.name or host.device.host, "message": message})
+
+    def _flush(self, run: _Run) -> None:
+        with run.lock:
+            items, run.pending = list(run.pending.values()), {}
+            logs, run.logs = run.logs, []
+            if items:
+                self._event(run, "clone.hosts", {"items": items})
+            if logs:
+                self._event(run, "clone.log", {"entries": logs})
+
+    def run_state(self, run_id: str, client_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            run = self._runs.get(run_id)
+        if run is None or (client_id and run.client_id != client_id):
+            raise NotFound("Запуск не найден")
+        with run.lock:
+            return {"run_id": run_id, "action": run.action, "items": [dict(v) for v in run.states.values()]}
+
+    # ------------------------------------------------------------------ работа
+
+    def _work(self, run: _Run) -> None:
+        stop = threading.Event()
+
+        def flusher() -> None:
+            while not stop.wait(FLUSH_INTERVAL):
+                self._flush(run)
+
+        flushing = CtxThread(target=flusher, name="clone-flush", daemon=True)
+        flushing.start()
+        try:
+            if run.action == "inspect":
+                self._inspect_all(run)
+            else:
+                self._clone(run)
+        except Exception as error:  # noqa: BLE001 - запуск не роняет ядро
+            for host in run.hosts:
+                state = run.states.get(host.iid, {}).get("state")
+                if state not in ("done", "failed", "cancelled"):
+                    self._emit(run, host, state="failed", phase="Ошибка",
+                               error=f"Ошибка запуска: {type(error).__name__}: {error}")
+        finally:
+            for host in run.hosts:
+                self._release(run, host)
+            ok = failed = 0
+            for host in run.hosts:
+                state = run.states.get(host.iid, {}).get("state")
+                if state == "done":
+                    ok += 1
+                else:
+                    failed += 1
+                    if state not in ("failed", "cancelled"):
+                        self._emit(run, host, state="cancelled" if run.cancel.is_set() else "failed",
+                                   phase="Отменено" if run.cancel.is_set() else "Не выполнено")
+            run.ok, run.failed = ok, failed
+            stop.set()
+            flushing.join(1)
+            self._flush(run)
+            aborted = run.cancel.is_set() or run.hard.is_set()
+            if not run.detach.is_set():
+                self._event(run, "clone.finished", {"action": run.action, "aborted": aborted,
+                                                    "ok": ok, "failed": failed})
+            with self._lock:
+                self._runs.pop(run.run_id, None)
+                for host in run.hosts:
+                    if self._busy.get(host.iid) == run.run_id:
+                        self._busy.pop(host.iid, None)
+
+    def _connect(self, run: _Run, host: _Host, quiet: bool = False) -> CloneConnection:
+        if host.connection is not None and host.connection.alive():
+            return host.connection
+        if not quiet:
+            self._emit(run, host, state="connecting", phase="Подключение", percent=None)
+        connection = CloneConnection(host.device, self._connect_settings(), run.hard)
+        with run.lock:
+            run.connections.add(connection)
+        try:
+            connection.open()
+        except BaseException:
+            with run.lock:
+                run.connections.discard(connection)
+            raise
+        host.connection = connection
+        return connection
+
+    def _release(self, run: _Run, host: _Host) -> None:
+        connection, host.connection = host.connection, None
+        if connection is None:
+            return
+        with run.lock:
+            run.connections.discard(connection)
+        connection.close()
+
+    def _fail(self, run: _Run, host: _Host, error: str, phase: str = "Ошибка") -> None:
+        host.failed = True
+        self._emit(run, host, state="failed", phase=phase, error=error)
+        self._log(run, host, f"ошибка: {error}")
+
+    def _pool(self, run: _Run, size: int) -> TrackedThreadPoolExecutor:
+        return TrackedThreadPoolExecutor(max_workers=max(1, min(256, size)), thread_name_prefix="clone",
+                                         label="Клонирование разделов", ephemeral=True)
+
+    def _each(self, run: _Run, hosts: list[_Host], work: Callable[[_Host], None], size: int,
+              always: bool = False) -> None:
+        """Работа по хостам в пуле; отмена до начала - хост отменён (always - уборка, идёт и после отмены)."""
+        if not hosts:
+            return
+        pool = self._pool(run, size)
+        if not always:
+            run.pool = pool
+        try:
+            for host in hosts:
+                pool.submit(self._guard, run, host, work, always, metadata={
+                    "type": "clone", "action": LABELS[run.action], "host": host.device.host,
+                    "device": host.device.name})
+        finally:
+            pool.shutdown(wait=True)
+
+    def _guard(self, run: _Run, host: _Host, work: Callable[[_Host], None], always: bool = False) -> None:
+        if not always and (run.cancel.is_set() or run.hard.is_set()):
+            self._emit(run, host, state="cancelled", phase="Отменено", percent=None)
+            host.failed = True
+            return
+        try:
+            work(host)
+        except Aborted:
+            host.failed = True
+            self._emit(run, host, state="cancelled", phase="Отменено", percent=None)
+        except RemoteError as error:
+            self._fail(run, host, str(error))
+        except Exception as error:  # noqa: BLE001 - ошибка хоста видна в его строке
+            self._fail(run, host, f"{type(error).__name__}: {error}")
+
+    # ------------------------------------------------------------------ анализ
+
+    def _inspect_all(self, run: _Run) -> None:
+        self._each(run, run.hosts, lambda host: self._inspect_one(run, host), int(self._threads() or 4))
+
+    def _inspect_one(self, run: _Run, host: _Host) -> None:
+        try:
+            connection = self._connect(run, host)
+        except RemoteError as error:
+            self._fail(run, host, str(error), "Нет связи")
+            return
+        self._emit(run, host, state="inspecting", phase="Анализ разметки")
+        data = connection.run_script(["inspect"], timeout=300)
+        self.remember(host.iid, data)
+        disks = data.get("disks") or []
+        parts = sum(len(d.get("partitions") or []) for d in disks)
+        self._emit(run, host, state="done", phase=f"Дисков: {len(disks)}, разделов: {parts}", inspect=data)
+        if data.get("stale_keys"):
+            self._log(run, host, "убраны забытые временные ключи: " + ", ".join(data["stale_keys"]))
+        self._log(run, host, f"дисков: {len(disks)}, разделов: {parts}")
+        self._release(run, host)
+
+    # ------------------------------------------------------------------ клонирование
+
+    def _targets(self, run: _Run) -> list[_Host]:
+        return [h for h in run.hosts if h.role == "target"]
+
+    def _clone(self, run: _Run) -> None:
+        targets = self._targets(run)
+        parallel = run.options["parallel"]
+        dry = run.action == "dry_run"
+        source = run.source
+        for host in targets:
+            used = {s["key"]: s["used"] if s["kind"] == "fs" else 0 for s in run.sources}
+            host.bytes_total = sum(used.get(r["key"], 0) for r in host.rows if r["action"] in ("replace", "free", "shrink"))
+            host.parts = {r["key"]: {"key": r["key"], "state": "queued" if r["action"] in ("replace", "free", "shrink")
+                                     else "skipped", "percent": None, "device": r["device"]} for r in host.rows}
+            self._emit(run, host, bytes_total=host.bytes_total, bytes_done=0, partitions=list(host.parts.values()),
+                       transport=run.options["transport"])
+        if not dry:
+            try:
+                connection = self._connect(run, source)
+                self._emit(run, source, state="preparing", phase="Подготовка источника")
+                connection.install()
+                connection.run_script(["lease", run.op, str(LEASE_TTL)], timeout=60)
+                self._emit(run, source, state="waiting", phase="Ожидание целей")
+            except (RemoteError, Aborted) as error:
+                self._fail(run, source, str(error) or "Отменено", "Источник недоступен")
+                for host in targets:
+                    self._fail(run, host, "Источник недоступен")
+                return
+        try:
+            for start in range(0, len(targets), parallel):
+                if run.cancel.is_set() or run.hard.is_set():
+                    break
+                wave = targets[start:start + parallel]
+                self._each(run, wave, lambda host: self._prepare_target(run, host, dry), parallel)
+                if dry:
+                    continue
+                ready = [h for h in wave if not h.failed]
+                if ready:
+                    self._transfer_wave(run, ready)
+                self._each(run, wave, lambda host: self._finish_target(run, host), parallel, always=True)
+                for host in wave:
+                    self._release(run, host)
+        finally:
+            if not dry and source.connection is not None:
+                source.connection.run_quiet(["cleanup", run.op])
+                source.connection.run_quiet(["unlease", run.op])
+            if not dry and not source.failed:
+                if run.cancel.is_set() or run.hard.is_set():
+                    self._emit(run, source, state="cancelled", phase="Отменено")
+                else:
+                    sent = sum(1 for h in targets if h.done_keys)
+                    self._emit(run, source, state="done", phase=f"Передано на целей: {sent}", percent=100.0)
+
+    def _prepare_target(self, run: _Run, host: _Host, dry: bool) -> None:
+        rows = [r for r in host.rows if r["action"] in ("replace", "free", "shrink")]
+        if not rows:
+            self._emit(run, host, state="done", phase="Нечего переносить", percent=100.0)
+            host.failed = True
+            return
+        try:
+            connection = self._connect(run, host)
+        except RemoteError as error:
+            self._fail(run, host, str(error), "Нет связи")
+            return
+        self._emit(run, host, state="inspecting", phase="Проверка разметки")
+        if not dry:
+            connection.install()
+            connection.run_script(["lease", run.op, str(LEASE_TTL)], timeout=60)
+        fresh = connection.run_script(["inspect"], timeout=300)
+        self.remember(host.iid, fresh)
+        problem = planner.validate_against(host.inspect, fresh)
+        if problem:
+            self._fail(run, host, problem)
+            if not dry:
+                connection.run_quiet(["unlease", run.op])
+            return
+        offline = planner.offline_for(host.rows, fresh)
+        if offline["shrink"] or offline["hide"]:
+            if dry:
+                reply = connection.run_script(["offline-prepare", _encode({"op": run.op, **offline, "dry_run": True})],
+                                              timeout=300)
+                for command in reply.get("commands") or []:
+                    self._log(run, host, command)
+            else:
+                connection = self._reboot_phase(run, host, connection, offline)
+                if connection is None:
+                    return
+        steps = planner.steps_for(host.rows)
+        self._emit(run, host, state="preparing", phase="Разметка диска")
+        reply = connection.run_script(["prepare", _encode({"op": run.op, "steps": steps, "dry_run": dry})],
+                                      timeout=7200)
+        if dry:
+            for command in reply.get("commands") or []:
+                self._log(run, host, command)
+            self._emit(run, host, state="done", phase="Проверено: изменений не было", percent=100.0)
+            return
+        host.prepared = {k: v for k, v in (reply.get("rows") or {}).items() if isinstance(v, dict)}
+        for row in rows:
+            info = host.prepared.get(row["key"])
+            if info is None:
+                self._fail(run, host, f"Разметка не вернула раздел для {row['key']}")
+                return
+            host.parts[row["key"]].update(device=info.get("device"), state="waiting")
+        self._log(run, host, "разметка готова: " + ", ".join(
+            f"{k} -> {v.get('device')}" for k, v in host.prepared.items()))
+        swaps = [r for r in rows if r["swap"]]
+        for row in swaps:
+            host.parts[row["key"]].update(state="done", percent=100.0)
+            host.done_keys.append(row["key"])
+        self._emit(run, host, state="waiting", phase="Ожидание передачи", partitions=list(host.parts.values()))
+
+    def _reboot_phase(self, run: _Run, host: _Host, connection: CloneConnection,
+                      offline: dict[str, list[dict[str, Any]]]) -> CloneConnection | None:
+        """Перезагрузка цели до разметки: сжатие ext в initramfs, точки fstab без подключения.
+
+        Ответ - новое соединение после загрузки или None (ошибка или отмена; уборку делает
+        _finish_target, а без связи - страховка на цели).
+        """
+        self._emit(run, host, state="preparing", phase="Подготовка перезагрузки")
+        reply = connection.run_script(["offline-prepare", _encode({"op": run.op, **offline})], timeout=3600)
+        host.offline_pending = True
+        for command in reply.get("commands") or []:
+            self._log(run, host, command)
+        if run.cancel.is_set() or run.hard.is_set():
+            return None
+        boot = str(reply.get("boot_id") or "")
+        connection.run_script(["reboot"], timeout=60)
+        self._log(run, host, "цель перезагружается")
+        fresh = self._wait_boot(run, host, boot, "Перезагрузка цели")
+        if fresh is None:
+            return None
+        restored = fresh.run_script(["offline-restore", _encode({"op": run.op, "boot_id": boot})], timeout=120)
+        problems = [f"{r.get('uuid')}: {r.get('text')}" for r in restored.get("results") or [] if not r.get("ok")]
+        if offline["shrink"] and not restored.get("hook"):
+            problems.append("хук initramfs не запускался")
+        if problems:
+            self._fail(run, host, "Сжатие при загрузке не выполнено: " + "; ".join(problems))
+            return None
+        self._log(run, host, "цель загрузилась" + (", системный раздел уменьшен" if offline["shrink"] else ""))
+        fresh.install()
+        fresh.run_script(["lease", run.op, str(LEASE_TTL)], timeout=60)
+        data = fresh.run_script(["inspect"], timeout=300)
+        self.remember(host.iid, data)
+        self._emit(run, host, state="preparing", phase="Цель загрузилась", inspect=data)
+        return fresh
+
+    def _wait_boot(self, run: _Run, host: _Host, boot: str, phase: str) -> CloneConnection | None:
+        """Дождаться хоста с другим номером загрузки; соединение или None (не вернулся, отмена)."""
+        self._release(run, host)
+        self._emit(run, host, state="rebooting", phase=phase, percent=None)
+        deadline = time.monotonic() + REBOOT_WINDOW
+        while time.monotonic() < deadline:
+            if run.hard.wait(REBOOT_POLL):
+                return None
+            try:
+                connection = self._connect(run, host, quiet=True)
+                current = str(connection.run_script(["boot-id"], timeout=60).get("boot_id") or "")
+            except (RemoteError, Aborted):
+                self._release(run, host)
+                self._emit(run, host, phase="Ожидание хоста после перезагрузки")
+                continue
+            if current and current != boot:
+                return connection
+            self._release(run, host)
+        self._fail(run, host, f"Хост не вернулся после перезагрузки за {int(REBOOT_WINDOW // 60)} мин", "Нет связи")
+        if host.offline_pending:
+            self._log(run, host, GUARD_NOTE)
+        return None
+
+    def _fstab_map(self, run: _Run, host: _Host) -> dict[str, dict[str, str]]:
+        mapping: dict[str, dict[str, str]] = {"uuid": {}, "partuuid": {}, "device": {}}
+        for source in run.sources:
+            info = host.prepared.get(source["key"])
+            if not info or not info.get("uuid"):
+                continue
+            if source.get("uuid"):
+                mapping["uuid"][source["uuid"]] = info["uuid"]
+            if source.get("partuuid") and info.get("partuuid"):
+                mapping["partuuid"][source["partuuid"]] = info["partuuid"]
+            if source.get("path"):
+                mapping["device"][source["path"]] = "UUID=" + info["uuid"]
+        return mapping
+
+    def _compression(self, run: _Run, hosts: list[_Host]) -> str:
+        if run.options["compression"] == "off":
+            return "none"
+        everyone = [run.source.inspect] + [h.inspect for h in hosts]
+        if all((i.get("tools") or {}).get("zstd") for i in everyone):
+            return "zstd"
+        if all((i.get("tools") or {}).get("gzip", True) for i in everyone):
+            return "gzip"
+        return "none"
+
+    def _send_params(self, run: _Run, source: dict[str, Any], compression: str) -> dict[str, Any]:
+        btrfs = source.get("btrfs") or {}
+        return {"op": run.op, "key": source["key"], "device": source["path"], "fstype": source["fstype"],
+                "method": source["method"], "mountpoint": (source.get("mountpoints") or [""])[0],
+                "majmin": source.get("majmin") or "", "used": source["used"], "compression": compression,
+                "subvolumes": btrfs.get("subvolumes") or [], "system": source.get("system")}
+
+    def _receive_params(self, run: _Run, host: _Host, source: dict[str, Any], compression: str) -> dict[str, Any]:
+        btrfs = source.get("btrfs") or {}
+        info = host.prepared[source["key"]]
+        return {"op": run.op, "key": source["key"], "device": info["device"], "fstype": source["fstype"],
+                "compression": compression, "subvolumes": btrfs.get("subvolumes") or [],
+                "default_subvol": btrfs.get("default") or "", "fstab_map": self._fstab_map(run, host)}
+
+    def _direct_ok(self, run: _Run, host: _Host) -> bool:
+        if run.options["transport"] != "direct" or host.relay_only:
+            return False
+        if not (run.source.inspect.get("tools") or {}).get("ssh"):
+            return False
+        sshd = host.inspect.get("sshd") or {}
+        if sshd.get("permitrootlogin") == "no":
+            return False
+        files = sshd.get("authorizedkeysfile") or ".ssh/authorized_keys"
+        return ".ssh/authorized_keys" in files
+
+    def _progress(self, run: _Run, host: _Host, key: str, done: int, total: int) -> None:
+        source = next(s for s in run.sources if s["key"] == key)
+        used = max(1, source["used"])
+        current = min(done, used)
+        finished = sum(next((s["used"] for s in run.sources if s["key"] == k), 0) for k in host.done_keys)
+        host.bytes_done = finished + current
+        now = time.monotonic()
+        if host.rate_at:
+            span = now - host.rate_at
+            if span >= 1.0:
+                speed = (host.bytes_done - host.rate_bytes) / span
+                host.rate = speed if not host.rate else host.rate * 0.6 + speed * 0.4
+                host.rate_at, host.rate_bytes = now, host.bytes_done
+        else:
+            host.rate_at, host.rate_bytes = now, host.bytes_done
+        percent = round(min(99.0, host.bytes_done * 100.0 / host.bytes_total), 1) if host.bytes_total else None
+        host.parts[key].update(state="transferring", percent=round(min(99.0, current * 100.0 / used), 1))
+        self._emit(run, host, state="transferring", phase=f"Передача {key}", percent=percent,
+                   bytes_done=host.bytes_done, rate=round(host.rate), partitions=list(host.parts.values()))
+
+    def _transfer_wave(self, run: _Run, wave: list[_Host]) -> None:
+        source = run.source
+        direct_hosts = [h for h in wave if self._direct_ok(run, h)]
+        compression = self._compression(run, wave)
+        private = b""
+        if direct_hosts:
+            private, public = keys.generate()
+            self._authorize(run, direct_hosts, public, compression)
+        try:
+            for index, part in enumerate(run.sources):
+                if part["kind"] != "fs":
+                    continue
+                if run.cancel.is_set() or run.hard.is_set():
+                    raise Aborted()
+                hosts = [h for h in wave if not h.failed and part["key"] in h.prepared]
+                if not hosts:
+                    continue
+                self._emit(run, source, state="transferring", phase=f"Передача {part['key']}", percent=None)
+                direct = [h for h in hosts if h.authorized and not h.relay_only]
+                relayed = [h for h in hosts if h not in direct]
+                if direct:
+                    relayed += self._direct_stream(run, index, part, direct, private, compression)
+                if relayed:
+                    self._relay_stream(run, part, relayed, compression)
+                self._emit(run, source, state="waiting", phase="Ожидание целей")
+        except Aborted:
+            for host in wave:
+                if not host.failed:
+                    host.failed = True
+                    self._emit(run, host, state="cancelled", phase="Отменено")
+                    if host.connection is not None:
+                        host.connection.run_quiet(["cancel", run.op])
+            if source.connection is not None:
+                source.connection.run_quiet(["cancel", run.op])
+        finally:
+            for host in direct_hosts:
+                if host.authorized and host.connection is not None:
+                    host.connection.run_quiet(["authorize-remove", run.op])
+                    host.authorized = False
+
+    def _authorize(self, run: _Run, hosts: list[_Host], public: str, compression: str) -> None:
+        sources = [a for a in run.source.inspect.get("addresses") or [] if isinstance(a, str)]
+        for host in hosts:
+            jobs = {}
+            for index, part in enumerate(run.sources):
+                if part["kind"] == "fs" and part["key"] in host.prepared:
+                    jobs[self._job(run, host, index)] = self._receive_params(run, host, part, compression)
+            expiry = keys.expiry(KEY_HOURS, (host.inspect.get("sshd") or {}).get("openssh") or "")
+            try:
+                host.connection.run_script(["authorize-add", _encode({
+                    "op": run.op, "public": public, "sources": sources, "expiry": expiry,
+                    "ttl": KEY_HOURS * 3600, "jobs": jobs})], timeout=60)
+                host.authorized = True
+                self._log(run, host, "временный ключ источника добавлен")
+            except RemoteError as error:
+                host.relay_only = True
+                self._log(run, host, f"прямая передача недоступна ({error}): поток пойдёт через ядро")
+
+    def _job(self, run: _Run, host: _Host, index: int) -> str:
+        return f"t{self._targets(run).index(host)}p{index}"
+
+    def _direct_stream(self, run: _Run, index: int, part: dict[str, Any], hosts: list[_Host], private: bytes,
+                       compression: str) -> list[_Host]:
+        """Прямой поток источник -> цели; возвращает цели, которым нужен поток через ядро."""
+        source = run.source
+        by_job = {self._job(run, h, index): h for h in hosts}
+        settings = self._connect_settings()
+        targets = [{"job": job, "host": h.device.host, "port": h.device.port or settings.ssh_port,
+                    "alias": f"dno-clone-{job}", "host_key": h.connection.host_key()} for job, h in by_job.items()]
+        params = dict(self._send_params(run, part, compression), targets=targets)
+        channel = source.connection.channel(["send-direct", _encode(params)], name="send-direct")
+        for host in hosts:
+            host.parts[part["key"]].update(state="transferring", percent=0.0)
+            self._emit(run, host, state="transferring", phase=f"Передача {part['key']} (напрямую)",
+                       transport="direct", partitions=list(host.parts.values()))
+        last = None
+        retry: list[_Host] = []
+        try:
+            channel.start()
+            channel.queue(private)
+            channel.finish_input()
+            while not channel.exited():
+                if run.cancel.is_set() or run.hard.is_set():
+                    channel.close()
+                    raise Aborted()
+                moved = channel.poll()
+                channel.pump_send()
+                if channel.progress is not None and channel.progress != last:
+                    last = channel.progress
+                    for host in hosts:
+                        if not host.failed:
+                            self._progress(run, host, part["key"], *last)
+                if not moved:
+                    time.sleep(0.01)
+            reply = channel.result()
+        except RemoteError as error:
+            for host in hosts:
+                self._part_failed(run, host, part["key"], f"Источник: {error}")
+            return retry
+        results = reply.get("targets") or {}
+        for job, host in by_job.items():
+            result = results.get(job) or {"ok": False, "error": "Нет итога"}
+            if result.get("ok"):
+                self._part_done(run, host, part["key"], result.get("reply") or {})
+            elif str(result.get("error") or "").startswith("Источник не подключился"):
+                host.relay_only = True
+                self._log(run, host, f"{result.get('error')}: поток пойдёт через ядро")
+                retry.append(host)
+            else:
+                self._part_failed(run, host, part["key"], str(result.get("error") or "Ошибка приёма"))
+        return retry
+
+    def _relay_stream(self, run: _Run, part: dict[str, Any], hosts: list[_Host], compression: str) -> None:
+        source = run.source
+        channels = {}
+        for host in hosts:
+            params = self._receive_params(run, host, part, compression)
+            channels[host.iid] = host.connection.channel(["receive", _encode(params)], name="receive")
+            host.parts[part["key"]].update(state="transferring", percent=0.0)
+            self._emit(run, host, state="transferring", phase=f"Передача {part['key']}", transport="relay",
+                       partitions=list(host.parts.values()))
+        send = source.connection.channel(["send", _encode(self._send_params(run, part, compression))],
+                                         data_out=True, name="send")
+        by_iid = {h.iid: h for h in hosts}
+
+        def progress(done: int, total: int) -> None:
+            for host in hosts:
+                if host.iid in channels and not host.failed:
+                    self._progress(run, host, part["key"], done, total)
+
+        def dropped(iid: str, reason: str) -> None:
+            self._log(run, by_iid[iid], f"{part['key']}: {reason}")
+
+        abort = _AnyEvent(run.cancel, run.hard)
+        try:
+            result = relay(send, channels, abort, progress, dropped)
+        except RemoteError as error:
+            self._log(run, source, f"{part['key']}: {error}")
+            for host in hosts:
+                self._part_failed(run, host, part["key"], f"Источник: {error}")
+            return
+        if result.source_error:
+            self._log(run, source, f"{part['key']}: {result.source_error}")
+        for iid, host in by_iid.items():
+            if iid in result.replies:
+                self._part_done(run, host, part["key"], result.replies[iid])
+            else:
+                self._part_failed(run, host, part["key"], result.errors.get(iid) or result.source_error
+                                  or "Передача не завершилась")
+
+    def _part_done(self, run: _Run, host: _Host, key: str, reply: dict[str, Any]) -> None:
+        host.done_keys.append(key)
+        host.parts[key].update(state="done", percent=100.0)
+        for text in reply.get("warnings") or []:
+            host.warnings.append(str(text))
+            self._log(run, host, str(text))
+        finished = sum(next((s["used"] for s in run.sources if s["key"] == k), 0) for k in host.done_keys)
+        host.bytes_done = finished
+        self._log(run, host, f"{key}: принято {planner.size_text(reply.get('bytes'))}")
+        self._emit(run, host, phase=f"Принят {key}", bytes_done=host.bytes_done,
+                   percent=round(min(100.0, finished * 100.0 / host.bytes_total), 1) if host.bytes_total else None,
+                   partitions=list(host.parts.values()), warnings=list(host.warnings))
+
+    def _part_failed(self, run: _Run, host: _Host, key: str, error: str) -> None:
+        host.errors.append(f"{key}: {error}")
+        host.parts[key].update(state="failed", percent=None)
+        self._log(run, host, f"{key}: {error}")
+        self._emit(run, host, partitions=list(host.parts.values()), error="; ".join(host.errors))
+
+    def _finish_target(self, run: _Run, host: _Host) -> None:
+        connection = host.connection
+        if connection is None:
+            if host.offline_pending:
+                self._log(run, host, "нет связи с целью: " + GUARD_NOTE)
+            return
+        if not host.prepared and not host.offline_pending:
+            return
+        cancelled = run.cancel.is_set() or run.hard.is_set()
+        undo_keys = list(host.prepared) if cancelled else [k for k in host.prepared if k not in host.done_keys]
+        if undo_keys:
+            self._undo(run, host, undo_keys)
+        done = [] if cancelled else list(host.done_keys)
+        rows = {r["key"]: r for r in host.rows}
+        replace, append, swaps, failed, mounts = [], [], [], [], []
+        for key in done:
+            row, info = rows[key], host.prepared[key]
+            if row["swap"]:
+                swaps.append({"uuid": info.get("uuid")})
+            elif row["action"] == "replace":
+                replace.append({"old_uuid": row.get("old_uuid"), "device": row["device"], "uuid": info.get("uuid"),
+                                "fstype": row["fstype"]})
+                mounts += list(row.get("unmount") or row.get("hide") or [])
+            elif row.get("mount"):
+                append.append({"uuid": info.get("uuid"), "mount": row["mount"], "fstype": row["fstype"]})
+                mounts.append(row["mount"])
+        for row in host.rows:
+            if row["action"] != "replace" or row["key"] in done:
+                continue
+            if row["key"] in host.prepared:
+                # Раздел очищен, копии нет: строки fstab получат nofail.
+                failed.append({"old_uuid": row.get("old_uuid"), "device": row["device"]})
+            elif row.get("hide"):
+                mounts += list(row["hide"])
+        self._emit(run, host, state="finalizing", phase="fstab цели")
+        try:
+            reply = connection.run_script(["finalize", _encode({
+                "op": run.op, "replace": replace, "append": append, "swaps": swaps, "failed": failed,
+                "unhide": True, "mount": list(dict.fromkeys(mounts)), "unlease": True})], timeout=600)
+            host.offline_pending = False
+            for text in reply.get("warnings") or []:
+                host.warnings.append(str(text))
+                self._log(run, host, str(text))
+        except RemoteError as error:
+            host.errors.append(f"fstab: {error}")
+        connection.run_quiet(["cleanup", run.op])
+        if cancelled:
+            self._emit(run, host, state="cancelled", phase="Отменено")
+            return
+        if host.errors:
+            self._fail(run, host, "; ".join(host.errors))
+            return
+        if not host.done_keys and host.failed:
+            return
+        if any(rows[k]["action"] == "replace" and rows[k].get("reboot") for k in done):
+            # Система работала без заменённых точек (например /var): службы должны увидеть новые данные.
+            boot = str(connection.run_script(["boot-id"], timeout=60).get("boot_id") or "")
+            connection.run_script(["reboot"], timeout=60)
+            self._log(run, host, "перезагрузка после переноса")
+            if self._wait_boot(run, host, boot, "Перезагрузка после переноса") is None:
+                return
+            self._release(run, host)
+        self._emit(run, host, state="done", phase=f"Перенесено разделов: {len(host.done_keys)}", percent=100.0,
+                   bytes_done=host.bytes_total, warnings=list(host.warnings), partitions=list(host.parts.values()))
+        self._log(run, host, "готово")
+
+    def _undo(self, run: _Run, host: _Host, keys_: list[str]) -> None:
+        items = [dict(host.prepared[k]) for k in keys_ if k in host.prepared]
+        if items and host.connection is not None:
+            reply = host.connection.run_quiet(["undo", _encode({"op": run.op, "items": items})])
+            if reply and reply.get("done"):
+                self._log(run, host, "убраны разделы неудавшегося переноса: " + ", ".join(reply["done"]))
+
+    # ------------------------------------------------------------------ отмена
+
+    def _abort(self, run: _Run, detach: bool = False) -> None:
+        run.cancel.set()
+        if detach:
+            run.detach.set()
+        if run.action == "inspect" or detach:
+            run.hard.set()
+            with run.lock:
+                connections = list(run.connections)
+            for connection in connections:
+                connection.close()
+        if run.pool is not None:
+            run.pool.shutdown(wait=False, cancel_futures=True)
+
+    def cancel(self, run_id: str, client_id: str | None = None) -> bool:
+        with self._lock:
+            run = self._runs.get(run_id)
+        if run is None or (client_id and run.client_id != client_id):
+            return False
+        self._abort(run)
+        return True
+
+    def client_gone(self, client_id: str) -> None:
+        """Поток событий окна закрыт: анализ прекращается сразу, перенос - если окно не вернулось."""
+        with self._lock:
+            runs = [run for run in self._runs.values() if run.client_id == client_id]
+        later = []
+        for run in runs:
+            if run.action == "inspect":
+                self._abort(run, detach=True)
+            else:
+                later.append(run)
+        if not later:
+            return
+
+        def check() -> None:
+            with self._lock:
+                self._timers.pop(client_id, None)
+            if self._has_stream(client_id):
+                return
+            for run in later:
+                self._abort(run, detach=True)
+
+        timer = CtxTimer(CLIENT_GRACE, check)
+        timer.daemon = True
+        with self._lock:
+            old = self._timers.pop(client_id, None)
+            self._timers[client_id] = timer
+        if old is not None:
+            old.cancel()
+        timer.start()
+
+    def stop(self, timeout: float = 10.0) -> None:
+        with self._lock:
+            runs = list(self._runs.values())
+            timers = list(self._timers.values())
+            self._timers.clear()
+        for timer in timers:
+            timer.cancel()
+        for run in runs:
+            self._abort(run, detach=True)
+        deadline = time.monotonic() + timeout
+        for run in runs:
+            if run.thread is not None:
+                run.thread.join(max(0.0, deadline - time.monotonic()))
+
+
+class _AnyEvent:
+    """Событие «установлено любое из»: для насоса, который знает одно событие."""
+
+    def __init__(self, *events: threading.Event) -> None:
+        self._events = events
+
+    def is_set(self) -> bool:
+        return any(event.is_set() for event in self._events)

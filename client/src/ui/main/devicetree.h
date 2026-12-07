@@ -59,6 +59,12 @@ public:
     // Только отметки: без перетаскивания, правки и контекстного меню (шаг мастера «Установка»).
     void setReadOnly(bool readOnly);
     bool isReadOnly() const { return m_readOnly; }
+    // Один отмеченный хост (радиокнопки): папки без флажка, отметка хоста снимает прежнюю,
+    // повторный щелчок отметку не снимает. Вызывать до loadSnapshot.
+    void setSingleCheck(bool single);
+    bool singleCheck() const { return m_single; }
+    // Отмеченный хост режима одной отметки; пусто - не отмечен.
+    QString singleCheckedIid() const;
     // Перечитать подписи колонки «Данные для входа» (учётные данные переименованы или удалены).
     void refreshCredentialLabels();
     QStandardItem *hostItem(const QString &iid) const;
@@ -178,6 +184,8 @@ private:
     int m_sshPort = 22;
     bool m_columns = false;
     bool m_readOnly = false;
+    bool m_single = false;
+    QString m_singleIid;
     CoreData *m_data = nullptr;
     bool m_showNodes = false;
     QStandardItem *m_localSection = nullptr;

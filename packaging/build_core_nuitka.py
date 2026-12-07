@@ -32,6 +32,7 @@ WINDOWS = sys.platform == "win32"
 DATA_FILES = [
     "core/hosts/remote_session_lock.py",
     "core/hosts/snapshots/remote_snapshots.py",
+    "core/hosts/clone/remote_clone.py",
     "core/hosts/recording/remote_runtime.py",
     "core/hosts/recording/gst_rtsp_server.py",
 ]

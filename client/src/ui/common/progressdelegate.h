@@ -24,6 +24,10 @@ public:
 
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override;
 
+protected:
+    int role() const { return m_role; }
+    QMargins padding() const { return m_padding; }
+
 private:
     int m_role;
     QMargins m_padding;

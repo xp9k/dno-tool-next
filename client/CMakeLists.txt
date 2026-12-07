@@ -74,6 +74,8 @@ add_library(dnoclient STATIC
     src/ui/common/combodelegate.h
     src/ui/common/combodelegate.cpp
     src/ui/common/progressdelegate.h src/ui/common/progressdelegate.cpp
+    src/ui/common/flowprogress.h src/ui/common/flowprogress.cpp
+    src/ui/common/radioindicator.h src/ui/common/radioindicator.cpp
     src/ui/common/coredata.h src/ui/common/coredata.cpp    src/ui/common/filterproxy.h src/ui/common/qtcompat.h
     src/ui/common/flowlayout.h src/ui/common/flowlayout.cpp
     src/ui/common/groupedheader.h src/ui/common/groupedheader.cpp
@@ -158,6 +160,9 @@ add_library(dnoclient STATIC
     # Инструменты: диагностика, пингер, карта сети, мониторинг
     src/ui/tools/diagnostics.h src/ui/tools/diagnostics.cpp
     src/ui/tools/snapshots.h src/ui/tools/snapshots.cpp
+    src/ui/tools/clonemodel.h src/ui/tools/clonemodel.cpp
+    src/ui/tools/clonewizard.h src/ui/tools/clonewizard.cpp
+    src/ui/tools/partitionbar.h src/ui/tools/partitionbar.cpp
     src/ui/tools/pinger.h src/ui/tools/pinger.cpp
     src/ui/tools/pingplot.h src/ui/tools/pingplot.cpp
     src/ui/tools/resourcemonitor.h src/ui/tools/resourcemonitor.cpp

@@ -1,0 +1,128 @@
+#pragma once
+
+// Данные «Клонирования разделов»: разбор анализа разметки хоста и плана раскладки (ответы ядра
+// /clone/runs и /clone/plan), подписи и полосы разметки для окна.
+
+#include "ui/tools/partitionbar.h"
+
+#include <QHash>
+#include <QJsonObject>
+#include <QList>
+#include <QPair>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+
+namespace dno {
+
+struct ClonePartition {
+    QString key;
+    QString path;
+    QString fstype;
+    QString label;
+    QString partlabel;
+    QString method;  // snapshot, live, mounted-ro, ro-mount
+    QString reason;
+    QString role;    // system, efi, data
+    QStringList mountpoints;
+    QStringList warnings;
+    QString fstabMount;
+    qint64 start = 0;
+    qint64 size = 0;
+    qint64 used = -1;
+    int number = 0;
+    bool available = false;
+    bool swap = false;
+    bool system = false;
+    bool extended = false;
+    bool logical = false;
+};
+
+struct CloneDisk {
+    QString path;
+    QString model;
+    QString table;  // gpt, dos, none
+    QString reason;
+    qint64 size = 0;
+    bool usable = true;
+    bool newTable = false;
+    QList<ClonePartition> partitions;
+    QList<QPair<qint64, qint64>> free;  // начало, размер
+};
+
+struct CloneInspect {
+    bool valid = false;
+    QString hostname;
+    QList<CloneDisk> disks;
+    QStringList warnings;
+
+    const ClonePartition *partition(const QString &key) const;
+    qint64 freeBytes() const;
+};
+
+struct CloneChoice {
+    QString value;
+    QString text;
+    QString reason;
+    QString stage;
+    bool enabled = true;
+};
+
+struct ClonePlanRow {
+    QString key;
+    QString kind;  // fs, swap
+    QString fstype;
+    QString label;
+    QString action;  // replace, free, shrink, skip, none
+    QString choice;
+    QString device;
+    QString disk;
+    QString mount;
+    QString reason;
+    QString shrink;
+    QStringList warnings;
+    qint64 minSize = 0;
+    qint64 desired = 0;
+    qint64 start = 0;
+    qint64 size = 0;
+    qint64 shrinkTo = 0;
+    bool swap = false;
+    bool newTable = false;
+    QList<CloneChoice> choices;
+
+    bool active() const;
+};
+
+struct ClonePlanTarget {
+    QString iid;
+    QString reason;
+    int okRows = 0;
+    QList<ClonePlanRow> rows;
+};
+
+struct ClonePlan {
+    QString hash;
+    QList<ClonePlanTarget> targets;
+
+    const ClonePlanTarget *target(const QString &iid) const;
+};
+
+CloneInspect parseCloneInspect(const QJsonObject &data);
+ClonePlan parseClonePlan(const QJsonObject &data);
+
+QString cloneSizeText(qint64 bytes);
+// Способ чтения раздела источника словами.
+QString cloneMethodText(const QString &method);
+// Действие строки плана словами (без выбора в ячейке).
+QString cloneActionText(const ClonePlanRow &row);
+// Состояние хоста или раздела хода словами.
+QString cloneStateText(const QString &state);
+// Имя устройства без /dev/.
+QString cloneShortName(const QString &path);
+
+// Полосы источника: selected - ключи выбранных разделов.
+QList<PartitionDisk> cloneSourceBars(const CloneInspect &inspect, const QSet<QString> &selected);
+// Полосы цели с планом: новые разделы, заменяемые, освобождаемое сжатием место.
+QList<PartitionDisk> clonePlanBars(const CloneInspect &inspect, const ClonePlanTarget *plan, const QString &currentKey = {});
+
+} // namespace dno

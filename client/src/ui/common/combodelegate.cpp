@@ -5,6 +5,7 @@
 #include <QComboBox>
 #include <QPainter>
 #include <QStyle>
+#include <QStandardItemModel>
 #include <QStyleOptionComboBox>
 #include <QTimer>
 
@@ -42,8 +43,18 @@ QWidget *ComboBoxDelegate::createEditor(QWidget *parent, const QStyleOptionViewI
     combo->setAutoFillBackground(true);
     if (!m_toolTip.isEmpty())
         combo->setToolTip(m_toolTip);
-    for (const Choice &choice : m_provider(index))
+    for (const Choice &choice : m_provider(index)) {
         combo->addItem(choice.text, choice.value);
+        const int row = combo->count() - 1;
+        if (!choice.toolTip.isEmpty())
+            combo->setItemData(row, choice.toolTip, Qt::ToolTipRole);
+        if (!choice.enabled) {
+            if (auto *model = qobject_cast<QStandardItemModel *>(combo->model())) {
+                if (QStandardItem *item = model->item(row))
+                    item->setEnabled(false);
+            }
+        }
+    }
     // Выбор записывается сразу, без отдельного подтверждения.
     connect(combo, &QComboBox::activated, combo, [this, combo] {
         auto *self = const_cast<ComboBoxDelegate *>(this);

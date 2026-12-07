@@ -20,6 +20,9 @@ public:
     struct Choice {
         QVariant value;
         QString text;
+        // Недоступный пункт виден серым, подсказка - почему.
+        bool enabled = true;
+        QString toolTip;
     };
     using Provider = std::function<QList<Choice>(const QModelIndex &)>;
 

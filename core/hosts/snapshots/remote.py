@@ -48,11 +48,12 @@ class Aborted(Exception):
     """Запуск отменён: соединение закрыто."""
 
 
-def resource_text(name: str = SCRIPT) -> str:
-    """Передаваемый на хост скрипт: рядом с модулем или внутри сборки."""
+def resource_text(name: str = SCRIPT, package: tuple[str, ...] = ("core", "hosts", "snapshots")) -> str:
+    """Передаваемый на хост скрипт: в каталоге пакета или внутри сборки."""
+    here = Path(__file__).resolve().parents[3]
     for path in (
-        Path(__file__).with_name(name),
-        Path(getattr(sys, "_MEIPASS", ".")) / "core" / "hosts" / "snapshots" / name,
+        here.joinpath(*package, name),
+        Path(getattr(sys, "_MEIPASS", ".")).joinpath(*package, name),
     ):
         if path.is_file():
             return path.read_text(encoding="utf-8")
@@ -63,15 +64,15 @@ def script_command(*args: str) -> str:
     return " ".join(["python3", "-I", "-c", shlex.quote(LOADER), *(shlex.quote(arg) for arg in args)])
 
 
-def parse_reply(code: int, out: str, err: str) -> dict[str, Any]:
+def parse_reply(code: int, out: str, err: str, mark: str = MARK) -> dict[str, Any]:
     """Ответ скрипта; ошибка скрипта, sudo или оболочки - RemoteError."""
     if code == -1:
-        raise _transport_error(err)
+        raise transport_error(err)
     for line in reversed(out.splitlines()):
         line = line.strip()
-        if line.startswith(MARK):
+        if line.startswith(mark):
             try:
-                data = json.loads(line[len(MARK):])
+                data = json.loads(line[len(mark):])
             except ValueError:
                 break
             if not isinstance(data, dict):
@@ -86,7 +87,7 @@ def parse_reply(code: int, out: str, err: str) -> dict[str, Any]:
     raise RemoteError(tail or f"Скрипт завершился с кодом {code}")
 
 
-def _transport_error(name: str) -> Exception:
+def transport_error(name: str) -> Exception:
     if name == "InterruptedError":
         return Aborted()
     return RemoteError({
@@ -232,7 +233,7 @@ class HostConnection:
             f"mkdir -p {RUN_DIR} && chmod 755 {RUN_DIR} && cat > {INSTALLED} && chmod 600 {INSTALLED}",
             timeout=60, stdin_data=resource_text())
         if code != 0:
-            raise _transport_error(err) if code == -1 else RemoteError(f"Скрипт не записан на хост: {err or code}")
+            raise transport_error(err) if code == -1 else RemoteError(f"Скрипт не записан на хост: {err or code}")
         self.installed = True
 
     def stream(self, args: list[str], *, upload=None, upload_size: int = 0, download=None,

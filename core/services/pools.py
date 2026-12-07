@@ -210,6 +210,7 @@ _TYPE_LABELS = {
     "command": "Команда",
     "diagnostics": "Диагностика",
     "snapshots": "Снимки ФС",
+    "clone": "Клонирование разделов",
     "key_install": "SSH-ключ",
     "vnc_install": "Установка VNC",
     "service_install": "Установка сервиса",

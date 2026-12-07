@@ -32,6 +32,7 @@ def source(*parts):
 datas = [
     (source("core", "hosts", "remote_session_lock.py"), os.path.join("core", "hosts")),
     (source("core", "hosts", "snapshots", "remote_snapshots.py"), os.path.join("core", "hosts", "snapshots")),
+    (source("core", "hosts", "clone", "remote_clone.py"), os.path.join("core", "hosts", "clone")),
     (source("core", "hosts", "recording", "remote_runtime.py"), os.path.join("core", "hosts", "recording")),
     (source("core", "hosts", "recording", "gst_rtsp_server.py"), os.path.join("core", "hosts", "recording")),
     (source("core", "setup", "assets"), os.path.join("core", "setup", "assets")),

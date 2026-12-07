@@ -1,0 +1,234 @@
+#pragma once
+
+// «Клонирование разделов»: мастер переноса разделов одного хоста (источник) на много машин
+// (цели). Шаги: источник (дерево с радиокнопками, разметка полосами, выбор разделов), цели и план
+// (дерево с флажками, анализ, раскладка с правкой в ячейках), параметры (путь данных, сжатие, число
+// одновременных целей, подтверждение), выполнение (ход по хостам и разделам с анимацией, журнал).
+// Работу выполняет ядро (`/clone/runs`, `/clone/plan`, события `clone.*`); вид окна и последние
+// параметры запуска - раздел [ui.clone] config.conf.
+
+#include "ui/tools/clonemodel.h"
+
+#include <QDialog>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QSet>
+#include <QStringList>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QPushButton;
+class QRadioButton;
+class QSettings;
+class QSplitter;
+class QStackedWidget;
+class QStandardItem;
+class QStandardItemModel;
+class QTextBrowser;
+class QTimer;
+class QTreeView;
+class QTreeWidget;
+class QTreeWidgetItem;
+
+namespace dno {
+
+class CoreConnection;
+class DeviceTreeView;
+class FlowAnimator;
+class FlowProgressBar;
+class HintLabel;
+
+class CloneWizardDialog : public QDialog
+{
+    Q_OBJECT
+
+public:
+    enum Page { SourcePage = 0, TargetsPage, OptionsPage, RunPage, PageCount };
+    enum PartColumn { PartNameColumn = 0, PartFsColumn, PartLabelColumn, PartMountColumn, PartSizeColumn, PartUsedColumn,
+                      PartMethodColumn, PartStateColumn, PartColumnCount };
+    enum TargetColumn { TargetHostColumn = 0, TargetInspectColumn, TargetPlanColumn, TargetColumnCount };
+    enum PlanColumn { PlanSourceColumn = 0, PlanNeedColumn, PlanActionColumn, PlanDeviceColumn, PlanSizeColumn,
+                      PlanMountColumn, PlanNoteColumn, PlanColumnCount };
+    enum RunColumn { RunHostColumn = 0, RunPhaseColumn, RunProgressColumn, RunBytesColumn, RunRateColumn, RunEtaColumn,
+                     RunResultColumn, RunColumnCount };
+    static constexpr int ChoiceRole = Qt::UserRole + 70;
+    static constexpr int KeyRole = Qt::UserRole + 71;
+    static constexpr int ProgressRole = Qt::UserRole + 72;
+    static constexpr int FlowRole = Qt::UserRole + 73;
+    static constexpr int ParallelValues[] = {1, 2, 4, 8, 16};
+
+    CloneWizardDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
+
+    void handleEvent(const QString &type, const QJsonObject &data);
+
+    int currentPage() const;
+    // Переход на шаг без проверки (снимки руководства, тесты).
+    void setPage(int page);
+    bool canGoNext() const;
+
+    DeviceTreeView *sourceTree() const { return m_sourceTree; }
+    DeviceTreeView *targetTree() const { return m_targetTree; }
+    QTreeWidget *partitionTable() const { return m_parts; }
+    PartitionBarWidget *sourceBar() const { return m_sourceBar; }
+    PartitionBarWidget *planBar() const { return m_planBar; }
+    QTreeView *planView() const { return m_planView; }
+    QStandardItemModel *planModel() const { return m_planModel; }
+    QTreeWidget *runTree() const { return m_runTree; }
+    FlowProgressBar *runProgress() const { return m_runProgress; }
+    FlowAnimator *animator() const { return m_animator; }
+    QPushButton *nextButton() const { return m_next; }
+    QPushButton *backButton() const { return m_back; }
+    QPushButton *analyzeButton() const { return m_analyze; }
+    QPushButton *dryRunButton() const { return m_dryRun; }
+    QPushButton *abortButton() const { return m_abort; }
+    QCheckBox *confirmBox() const { return m_confirm; }
+    QCheckBox *rebootBox() const { return m_reboot; }
+    QCheckBox *compressBox() const { return m_compress; }
+    QComboBox *parallelCombo() const { return m_parallel; }
+    QRadioButton *relayRadio() const { return m_relay; }
+    QRadioButton *directRadio() const { return m_direct; }
+    QPlainTextEdit *log() const { return m_log; }
+    QLabel *status() const { return m_status; }
+    QTextBrowser *summary() const { return m_summary; }
+
+    // Анализ и план без ядра (тесты, снимки руководства).
+    void applyInspect(const QString &iid, const QJsonObject &inspect);
+    void applyPlan(const QJsonObject &plan);
+    bool hasInspect(const QString &iid) const { return m_inspects.contains(iid); }
+    const ClonePlan &plan() const { return m_plan; }
+
+    QString sourceIid() const;
+    QStringList selectedPartitions() const;
+    void setPartitionSelected(const QString &key, bool selected);
+    QStringList targetIids() const;
+    QJsonObject selectionBody() const;
+    QJsonObject optionsBody() const;
+    QHash<QString, QHash<QString, QString>> pins() const { return m_pins; }
+    // Правка ячейки плана: выбор действия или точки подключения строки key цели iid.
+    void setPin(const QString &iid, const QString &key, const QString &value);
+    // Тот же выбор строки у всех целей, где он возможен; число целей.
+    int applyChoiceToAll(const QString &iid, const QString &key);
+    void showPlanFor(const QString &iid);
+    QString planTargetIid() const { return m_planIid; }
+    // Пункты выбора действия строки плана (для ячейки).
+    QList<CloneChoice> choicesFor(const QString &iid, const QString &key) const;
+
+    bool isRunning() const { return m_running; }
+    QString runId() const { return m_runId; }
+    QString runAction() const { return m_runAction; }
+    // Анализ хостов: role - source или targets.
+    bool startInspect(const QStringList &iids, const QString &role);
+    // dry_run или clone без вопросов (их задают кнопки).
+    bool startRun(const QString &action);
+    void requestPlan();
+
+public slots:
+    void reject() override;
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
+
+private:
+    QWidget *buildSourcePage();
+    QWidget *buildTargetsPage();
+    QWidget *buildOptionsPage();
+    QWidget *buildRunPage();
+    void buildTargetColumns();
+    void restoreState();
+    void saveState();
+    bool confirmClose();
+    void goNext();
+    void goBack();
+    void updateNavigation();
+    void sourceChanged();
+    void refreshSource();
+    void updateSourceSelection();
+    void refreshTargets();
+    void refreshPlanView();
+    void refreshSummary();
+    void setTargetCell(const QString &iid, int column, const QString &text, const QString &toolTip = {}, bool error = false);
+    void applyHostEvent(const QJsonObject &item);
+    void applyRunItem(const QJsonObject &item);
+    void onFinished(const QJsonObject &data);
+    void setRunning(bool running);
+    void abortRun();
+    void cloneClicked();
+    void buildRunTree();
+    void updateRunTotals();
+    void showPlanMenu(const QPoint &pos);
+    QString hostName(const QString &iid) const;
+    QStandardItem *targetCell(const QString &iid, int column) const;
+
+    CoreConnection *m_connection;
+    QSettings *m_settings = nullptr;
+    QStackedWidget *m_stack = nullptr;
+    QPushButton *m_back = nullptr;
+    QPushButton *m_next = nullptr;
+    QPushButton *m_close = nullptr;
+    QLabel *m_status = nullptr;
+
+    QSplitter *m_sourceSplitter = nullptr;
+    DeviceTreeView *m_sourceTree = nullptr;
+    QLineEdit *m_sourceSearch = nullptr;
+    QLabel *m_sourceTitle = nullptr;
+    QPushButton *m_refresh = nullptr;
+    PartitionBarWidget *m_sourceBar = nullptr;
+    QTreeWidget *m_parts = nullptr;
+    HintLabel *m_sourceHint = nullptr;
+    QTimer *m_sourceTimer = nullptr;
+
+    QSplitter *m_targetSplitter = nullptr;
+    DeviceTreeView *m_targetTree = nullptr;
+    QLineEdit *m_targetSearch = nullptr;
+    QPushButton *m_analyze = nullptr;
+    QLabel *m_planTitle = nullptr;
+    PartitionBarWidget *m_planBar = nullptr;
+    QTreeView *m_planView = nullptr;
+    QStandardItemModel *m_planModel = nullptr;
+    QTimer *m_planTimer = nullptr;
+
+    QRadioButton *m_relay = nullptr;
+    QRadioButton *m_direct = nullptr;
+    QCheckBox *m_compress = nullptr;
+    QComboBox *m_parallel = nullptr;
+    QTextBrowser *m_summary = nullptr;
+    QCheckBox *m_confirm = nullptr;
+    QCheckBox *m_reboot = nullptr;
+    QPushButton *m_dryRun = nullptr;
+
+    QSplitter *m_runSplitter = nullptr;
+    FlowAnimator *m_animator = nullptr;
+    FlowProgressBar *m_runProgress = nullptr;
+    QLabel *m_runStatus = nullptr;
+    QTreeWidget *m_runTree = nullptr;
+    QPlainTextEdit *m_log = nullptr;
+    QPushButton *m_abort = nullptr;
+
+    QHash<QString, CloneInspect> m_inspects;
+    QHash<QString, QString> m_inspectErrors;
+    QHash<QString, QString> m_names;
+    QHash<QString, bool> m_selected;  // ключ раздела -> swap
+    QString m_shownSource;
+    ClonePlan m_plan;
+    QString m_planError;
+    int m_planSeq = 0;
+    QString m_planIid;
+    QHash<QString, QHash<QString, QString>> m_pins;
+    bool m_planSyncing = false;
+
+    QString m_runId;
+    QString m_runAction;
+    QString m_inspectRole;
+    bool m_running = false;
+    bool m_finished = false;
+    bool m_closing = false;
+    QHash<QString, QTreeWidgetItem *> m_runItems;
+    QHash<QString, QHash<QString, QTreeWidgetItem *>> m_runParts;
+    QHash<QString, QJsonObject> m_runStates;
+};
+
+} // namespace dno

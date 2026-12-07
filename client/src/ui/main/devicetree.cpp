@@ -1,5 +1,6 @@
 #include "ui/main/devicetree.h"
 #include "ui/common/combodelegate.h"
+#include "ui/common/radioindicator.h"
 
 #include "ui/common/coredata.h"
 #include "ui/hosts/hostparsing.h"
@@ -309,7 +310,7 @@ QStandardItem *DeviceTreeView::makeFolder(const QString &name) const
 {
     auto *item = new QStandardItem(icons::icon(QStringLiteral("folder")), name);
     item->setData(QLatin1String(FolderKind), KindRole);
-    item->setCheckable(!m_columns);
+    item->setCheckable(!m_columns && !m_single);
     item->setAutoTristate(false);
     item->setEditable(false);
     item->setFlags(item->flags() | Qt::ItemIsDragEnabled | Qt::ItemIsDropEnabled);
@@ -539,14 +540,44 @@ void DeviceTreeView::onItemChanged(QStandardItem *item)
             onCellChanged(item);
         return;
     }
+    if (m_single) {
+        if (item->column() != NameColumn || isFolder(item) || isSection(item) || !item->isCheckable())
+            return;
+        const QString iid = item->data(IidRole).toString();
+        m_cascading = true;
+        if (item->checkState() == Qt::Checked && iid != m_singleIid) {
+            // Новая отметка снимает прежнюю.
+            std::function<void(QStandardItem *)> clear = [&](QStandardItem *parent) {
+                for (int row = 0; row < parent->rowCount(); ++row) {
+                    QStandardItem *child = parent->child(row);
+                    if (!child)
+                        continue;
+                    if (child != item && !isFolder(child) && !isSection(child) && child->checkState() != Qt::Unchecked)
+                        child->setCheckState(Qt::Unchecked);
+                    clear(child);
+                }
+            };
+            clear(m_model->invisibleRootItem());
+            m_singleIid = iid;
+        } else if (item->checkState() != Qt::Checked && iid == m_singleIid) {
+            // Радиокнопку не снимают повторным щелчком.
+            item->setCheckState(Qt::Checked);
+            m_cascading = false;
+            return;
+        }
+        m_cascading = false;
+        emit checkedChanged();
+        return;
+    }
     m_cascading = true;
     const Qt::CheckState state = item->checkState();
     if (isFolder(item) && state != Qt::PartiallyChecked) {
-        // Каскад вниз: папка отмечает или снимает всех потомков.
+        // Каскад вниз: папка отмечает или снимает всех потомков, кроме выключенных (их отметку
+        // окно держит само, например источник в списке целей).
         std::function<void(QStandardItem *)> down = [&](QStandardItem *parent) {
             for (int row = 0; row < parent->rowCount(); ++row) {
                 QStandardItem *child = parent->child(row);
-                if (!child)
+                if (!child || !child->isEnabled())
                     continue;
                 child->setCheckState(state);
                 if (!isFolder(child))
@@ -567,9 +598,10 @@ void DeviceTreeView::onItemChanged(QStandardItem *item)
 void DeviceTreeView::updateParentCheck(QStandardItem *parent)
 {
     // В режиме колонок отметок нет: состояние флажка сделало бы его видимым.
-    if (m_columns || !parent || parent->rowCount() == 0 || isSection(parent))
+    if (m_columns || m_single || !parent || parent->rowCount() == 0 || isSection(parent))
         return;
     int checked = 0;
+    int counted = 0;
     bool partial = false;
     for (int row = 0; row < parent->rowCount(); ++row) {
         // Сброс нескольких строк сначала вставляет пустые строки, затем заполняет их по одной:
@@ -577,6 +609,10 @@ void DeviceTreeView::updateParentCheck(QStandardItem *parent)
         const QStandardItem *child = parent->child(row);
         if (!child)
             return;
+        // Выключенный элемент папка не отмечает и не снимает: он не мешает снять отметку папки.
+        if (!child->isEnabled())
+            continue;
+        ++counted;
         const Qt::CheckState state = child->checkState();
         if (state == Qt::Checked)
             ++checked;
@@ -585,7 +621,7 @@ void DeviceTreeView::updateParentCheck(QStandardItem *parent)
     }
     const bool wasCascading = m_cascading;
     m_cascading = true;
-    if (checked == parent->rowCount())
+    if (counted > 0 && checked == counted)
         parent->setCheckState(Qt::Checked);
     else if (checked == 0 && !partial)
         parent->setCheckState(Qt::Unchecked);
@@ -1090,6 +1126,20 @@ void DeviceTreeView::setReadOnly(bool readOnly)
     setEditTriggers(readOnly ? QAbstractItemView::NoEditTriggers
                              : m_columns ? QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed
                                          : QAbstractItemView::NoEditTriggers);
+}
+
+void DeviceTreeView::setSingleCheck(bool single)
+{
+    m_single = single;
+    setItemDelegateForColumn(NameColumn, single ? new RadioCheckDelegate(this) : nullptr);
+}
+
+QString DeviceTreeView::singleCheckedIid() const
+{
+    if (m_singleIid.isEmpty())
+        return {};
+    const QStandardItem *item = hostItem(m_singleIid);
+    return item && item->checkState() == Qt::Checked ? m_singleIid : QString();
 }
 
 void DeviceTreeView::contextMenuEvent(QContextMenuEvent *event)

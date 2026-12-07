@@ -43,6 +43,7 @@
 #include "ui/cameras/ffmpegdialog.h"
 #include "ui/cameras/camerasettings.h"
 #include "ui/tools/diagnostics.h"
+#include "ui/tools/clonewizard.h"
 #include "ui/tools/snapshots.h"
 #include "ui/main/hostinfo.h"
 #include "ui/settings/nodesettings.h"
@@ -430,6 +431,8 @@ void MainWindow::setupMenu()
             [this] { openTopology(); });
     connect(add(tools, QStringLiteral("menu_archive"), QStringLiteral("Снимки ФС")), &QAction::triggered, this,
             [this] { openSnapshots(); });
+    connect(add(tools, QStringLiteral("info_disk"), QStringLiteral("Клонирование разделов")), &QAction::triggered, this,
+            [this] { openCloneWizard(); });
 
     QMenu *help = m_menuBar->addMenu(QStringLiteral("❓ Помощь"));
     help->setToolTipsVisible(true);
@@ -1238,6 +1241,25 @@ SnapshotsDialog *MainWindow::openSnapshots(bool modal)
     return dialog;
 }
 
+CloneWizardDialog *MainWindow::openCloneWizard(bool modal)
+{
+    // Окно одно: повторный вызов поднимает открытое.
+    if (m_clone) {
+        m_clone->raise();
+        m_clone->activateWindow();
+        return m_clone;
+    }
+    auto *dialog = new CloneWizardDialog(m_connection, m_tree->toApiTree(), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    m_clone = dialog;
+    if (modal) {
+        dialog->exec();
+        return nullptr;
+    }
+    dialog->show();
+    return dialog;
+}
+
 DiagnosticsDialog *MainWindow::openDiagnostics(bool modal)
 {
     // Хосты - текущее дерево главного окна.
@@ -1606,6 +1628,9 @@ void MainWindow::onEvent(const QJsonObject &event)
     } else if (type.startsWith(QLatin1String("snapshots."))) {
         if (m_snapshots)
             m_snapshots->handleEvent(type, data);
+    } else if (type.startsWith(QLatin1String("clone."))) {
+        if (m_clone)
+            m_clone->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("pinger."))) {
         if (m_pinger)
             m_pinger->handleEvent(type, data);

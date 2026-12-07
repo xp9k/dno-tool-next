@@ -26,6 +26,7 @@
 #include "ui/cameras/cameras.h"
 #include "ui/cameras/camerasettings.h"
 #include "ui/cameras/ffmpegdialog.h"
+#include "ui/tools/clonewizard.h"
 #include "ui/tools/snapshots.h"
 #include "ui/tools/topologymap.h"
 #include "ui/tools/resourcemonitor.h"
@@ -346,6 +347,84 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
         dno::TopologyMapDialog *map = window.openTopology();
         if (arg == QLatin1String("run"))
             QObject::connect(map, &dno::TopologyMapDialog::loaded, map, [map] { map->startScan(); });
+    } else if (name == QLatin1String("clone")) {
+        // «Клонирование разделов» с разметкой-образцом: первый хост дерева - источник (btrfs, EFI,
+        // недоступный LVM), следующие два - цели. arg: plan - шаг «Цели и план» с планом-образцом.
+        dno::CloneWizardDialog *dialog = window.openCloneWizard(false);
+        if (!dialog)
+            return;
+        dialog->resize(1180, 700);
+        QStringList iids;
+        std::function<void(QStandardItem *)> walk = [&](QStandardItem *parent) {
+            for (int row = 0; row < parent->rowCount(); ++row) {
+                QStandardItem *child = parent->child(row);
+                const QString iid = child ? child->data(dno::DeviceTreeView::IidRole).toString() : QString();
+                if (!iid.isEmpty())
+                    iids.append(iid);
+                else if (child)
+                    walk(child);
+            }
+        };
+        walk(dialog->sourceTree()->treeModel()->invisibleRootItem());
+        if (iids.size() < 3)
+            return;
+        const QJsonObject source = QJsonDocument::fromJson(R"json({"hostname": "teacher", "disks": [{"path": "/dev/sda",
+            "size": 128849018880, "table": "gpt", "model": "Samsung SSD 870", "usable": true,
+            "free": [{"start": 118111600640, "size": 10736369664}], "partitions": [
+            {"key": "/dev/sda1", "path": "/dev/sda1", "start": 1048576, "size": 629145600, "fstype": "vfat",
+             "label": "EFI", "available": true, "method": "live", "mountpoints": ["/boot/efi"], "used": 25165824,
+             "warnings": ["Раздел смонтирован на запись: копия снимается вживую"]},
+            {"key": "/dev/sda2", "path": "/dev/sda2", "start": 630194176, "size": 4294967296, "fstype": "swap",
+             "swap": true, "available": false, "reason": "swap не копируется"},
+            {"key": "/dev/sda3", "path": "/dev/sda3", "start": 4925161472, "size": 85899345920, "fstype": "btrfs",
+             "available": true, "method": "snapshot", "mountpoints": ["/", "/home"], "used": 23622320128, "system": true},
+            {"key": "/dev/sda4", "path": "/dev/sda4", "start": 90824507392, "size": 21474836480, "fstype": "ext4",
+             "label": "data", "available": true, "method": "ro-mount", "fstab_mount": "/srv/data", "used": 6442450944},
+            {"key": "/dev/sda5", "path": "/dev/sda5", "start": 112299294720, "size": 5812305920,
+             "fstype": "LVM2_member", "available": false, "reason": "Физический том LVM"}]}]})json")
+                                       .object();
+        const QJsonObject target = QJsonDocument::fromJson(R"json({"hostname": "pc", "disks": [{"path": "/dev/sda",
+            "size": 256060514304, "table": "gpt", "model": "KINGSTON SA400", "usable": true,
+            "free": [{"start": 128849018880, "size": 127210446848}], "partitions": [
+            {"key": "/dev/sda1", "path": "/dev/sda1", "start": 1048576, "size": 629145600, "fstype": "vfat",
+             "available": true, "mountpoints": ["/boot/efi"], "used": 25165824},
+            {"key": "/dev/sda2", "path": "/dev/sda2", "start": 630194176, "size": 107374182400, "fstype": "btrfs",
+             "available": true, "system": true, "mountpoints": ["/"], "used": 32212254720},
+            {"key": "/dev/sda3", "path": "/dev/sda3", "start": 108004524032, "size": 20844494848, "fstype": "ext4",
+             "label": "data", "available": true, "used": 1073741824}]}]})json")
+                                       .object();
+        dialog->sourceTree()->hostItem(iids.at(0))->setCheckState(Qt::Checked);
+        dialog->applyInspect(iids.at(0), source);
+        dialog->setPartitionSelected(QStringLiteral("/dev/sda3"), true);
+        dialog->setPartitionSelected(QStringLiteral("/dev/sda4"), true);
+        dialog->setPartitionSelected(QStringLiteral("/dev/sda2"), true);
+        if (arg != QLatin1String("plan"))
+            return;
+        dialog->targetTree()->hostItem(iids.at(1))->setCheckState(Qt::Checked);
+        dialog->targetTree()->hostItem(iids.at(2))->setCheckState(Qt::Checked);
+        dialog->applyInspect(iids.at(1), target);
+        dialog->applyInspect(iids.at(2), target);
+        dialog->setPage(dno::CloneWizardDialog::TargetsPage);
+        QString plan = QStringLiteral(R"json({"plan_hash": "sample", "targets": [%1, %2]})json");
+        const QString rows = QStringLiteral(R"json({"iid": "%1", "ok_rows": 3, "reason": "", "rows": [
+            {"key": "/dev/sda3", "kind": "fs", "fstype": "btrfs", "action": "free", "choice": "free:/dev/sda:128849018880",
+             "disk": "/dev/sda", "start": 128849018880, "size": 85899345920, "min_size": 28890316800, "mount": "",
+             "choices": [{"value": "free:/dev/sda:128849018880", "text": "Свободное место /dev/sda (118,5 ГБ)", "enabled": true},
+                         {"value": "shrink:/dev/sda2", "text": "Взять у системного /dev/sda2 (btrfs, можно до 60 ГБ)", "enabled": true},
+                         {"value": "skip", "text": "Не переносить", "enabled": true}]},
+            {"key": "/dev/sda4", "kind": "fs", "fstype": "ext4", "label": "data", "action": "replace",
+             "choice": "replace:/dev/sda3", "device": "/dev/sda3", "size": 20844494848, "min_size": 7354048512,
+             "mount": "/srv/data", "warnings": ["Данные /dev/sda3 (ext4, data) будут уничтожены"],
+             "choices": [{"value": "replace:/dev/sda3", "text": "Заменить /dev/sda3 (ext4, data)", "enabled": true},
+                         {"value": "free:/dev/sda:214748364800", "text": "Свободное место /dev/sda", "enabled": true},
+                         {"value": "skip", "text": "Не переносить", "enabled": true}]},
+            {"key": "/dev/sda2", "kind": "swap", "swap": true, "action": "free", "choice": "free:/dev/sda:214748364800",
+             "disk": "/dev/sda", "start": 214748364800, "size": 4294967296, "min_size": 4294967296,
+             "choices": [{"value": "free:/dev/sda:214748364800", "text": "Свободное место /dev/sda", "enabled": true},
+                         {"value": "skip", "text": "Не переносить", "enabled": true}]}]})json");
+        plan = plan.arg(rows.arg(iids.at(1)), rows.arg(iids.at(2)));
+        dialog->applyPlan(QJsonDocument::fromJson(plan.toUtf8()).object());
+        dialog->showPlanFor(iids.at(1));
     } else if (name == QLatin1String("snapshots")) {
         // «Снимки ФС» с деревом хостов снимка. arg: scan - поиск на хостах папки «Лаборатория» и выбор снимков,
         // run - затем создание снимка (ход в строках), deploy - окно развёртывания папки пользователя
