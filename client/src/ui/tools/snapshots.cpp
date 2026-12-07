@@ -116,10 +116,17 @@ void SnapshotsDialog::buildUi()
     themed(m_deleteAction, "menu_delete");
     snapshotsMenu->addSeparator();
     m_rebootAction = snapshotsMenu->addAction(QStringLiteral("Перезагрузить после восстановления"));
+    // Флажки меню без иконок: у отмеченного пункта с иконкой стиль рисует иконку вместо галочки.
     m_rebootAction->setCheckable(true);
-    themed(m_rebootAction, "veyon_reboot");
     m_rebootAction->setChecked(true);
     m_rebootAction->setToolTip(QStringLiteral("Восстановление действует после перезагрузки хоста"));
+    m_logoutAction = snapshotsMenu->addAction(QStringLiteral("Завершить сеансы пользователей перед восстановлением /home"));
+    m_logoutAction->setCheckable(true);
+    m_logoutAction->setChecked(true);
+    m_logoutAction->setToolTip(QStringLiteral("Пользователи за компьютером выходят из системы до копирования /home: "
+                                              "открытые программы иначе пишут в файлы во время восстановления, "
+                                              "а при выходе перезаписывают восстановленные настройки. "
+                                              "Сеансы SSH не завершаются"));
     m_snapshotsButton = new QPushButton(QStringLiteral("Снимки"));
     m_snapshotsButton->setMenu(snapshotsMenu);
     themed(m_snapshotsButton, "snapshot");
@@ -786,6 +793,28 @@ void SnapshotsDialog::restoreClicked()
     if (homes)
         text += QStringLiteral("\n/home - на %1 хостах: файлы пользователей будут заменены содержимым снимка, "
                                "всё созданное после снимка пропадёт.").arg(homes);
+    if (homes) {
+        // Кто в системе - по последнему поиску.
+        QStringList present;
+        for (const QJsonValue &value : items) {
+            const QJsonObject item = value.toObject();
+            if (!item.contains(QStringLiteral("home")))
+                continue;
+            const QString iid = item.value(QStringLiteral("iid")).toString();
+            for (const auto &user : m_hosts.value(iid).users) {
+                if (user.second)
+                    present.append(QStringLiteral("%1: %2").arg(hostName(iid), user.first));
+            }
+        }
+        if (m_logoutAction->isChecked())
+            text += QStringLiteral("\n\nПеред восстановлением /home пользователи, вошедшие в систему за компьютером, "
+                                   "будут выведены из неё: несохранённые данные в открытых программах пропадут.");
+        else
+            text += QStringLiteral("\n\nСеансы пользователей не завершаются: программы, открытые во время "
+                                   "восстановления, могут испортить восстановленные файлы.");
+        if (!present.isEmpty())
+            text += QStringLiteral("\nСейчас в системе: %1.").arg(present.join(QStringLiteral(", ")));
+    }
     text += m_rebootAction->isChecked() ? QStringLiteral("\n\nПосле восстановления хосты перезагрузятся.")
                                        : QStringLiteral("\n\nВосстановление подействует после перезагрузки хостов.");
     QMessageBox box(QMessageBox::Warning, QStringLiteral("Восстановление снимков"), text, QMessageBox::NoButton, this);
@@ -794,7 +823,8 @@ void SnapshotsDialog::restoreClicked()
     box.exec();
     if (box.clickedButton() != yes)
         return;
-    runAction(QStringLiteral("restore"), QJsonObject{{QStringLiteral("reboot"), m_rebootAction->isChecked()}});
+    runAction(QStringLiteral("restore"), QJsonObject{{QStringLiteral("reboot"), m_rebootAction->isChecked()},
+                                                     {QStringLiteral("logout"), m_logoutAction->isChecked()}});
 }
 
 void SnapshotsDialog::deleteClicked()
@@ -889,6 +919,7 @@ void SnapshotsDialog::deployClicked()
     const QString title = dialog->archiveTitle();
     m_archiveDir = QDir::cleanPath(QDir::fromNativeSeparators(dialog->directory()));
     const bool replace = dialog->mode() == QLatin1String("replace");
+    const QString session = dialog->sessionPolicy();
     delete dialog;
     if (result != QDialog::Accepted)
         return;
@@ -898,6 +929,11 @@ void SnapshotsDialog::deployClicked()
                     : QStringLiteral("Файлы архива заменят одноимённые файлы папки, остальные файлы останутся.");
     if (action == QLatin1String("skel"))
         text += QStringLiteral("\n/etc/skel - шаблон папки новых пользователей: существующих пользователей это не меняет.");
+    else if (session == QLatin1String("logout"))
+        text += QStringLiteral("\nЕсли пользователь сейчас в системе за компьютером, его сеанс будет завершён: "
+                               "несохранённые данные в открытых программах пропадут.");
+    else if (session == QLatin1String("force"))
+        text += QStringLiteral("\nЕсли пользователь сейчас в системе, его программы могут перезаписать развёрнутые файлы.");
     QMessageBox box(QMessageBox::Warning, QStringLiteral("Развёртывание папки"), text, QMessageBox::NoButton, this);
     QPushButton *yes = box.addButton(QStringLiteral("Развернуть"), QMessageBox::AcceptRole);
     box.addButton(QStringLiteral("Отмена"), QMessageBox::RejectRole);
@@ -956,12 +992,19 @@ ProfileDeployDialog::ProfileDeployDialog(CoreConnection *connection, const QStri
     m_replace = new QRadioButton(QStringLiteral("Заменить папку целиком (лишние файлы пропадут)"));
     m_merge = new QRadioButton(QStringLiteral("Добавить и заменить файлы архива, остальные оставить"));
     m_replace->setChecked(true);
-    m_force = new QCheckBox(QStringLiteral("Даже если пользователь сейчас в системе"));
-    m_force->setToolTip(QStringLiteral("Без отметки хост, где пользователь вошёл в систему, отказывает: "
-                                       "программы сеанса перезаписали бы развёрнутые файлы"));
+    m_session = new QComboBox;
+    m_session->addItem(QStringLiteral("Завершить его сеанс, затем развернуть"), QStringLiteral("logout"));
+    m_session->addItem(QStringLiteral("Не разворачивать на этом хосте"), QStringLiteral("refuse"));
+    m_session->addItem(QStringLiteral("Развернуть, не завершая сеанс (не рекомендуется)"), QStringLiteral("force"));
+    m_session->setToolTip(QStringLiteral("Программы открытого сеанса держат файлы папки, пишут в них во время "
+                                         "развёртывания и при выходе перезаписывают развёрнутые настройки. "
+                                         "Завершаются сеансы за компьютером; если остался сеанс SSH, хост отказывает"));
+    auto *sessionRow = new QHBoxLayout;
+    sessionRow->addWidget(new QLabel(QStringLiteral("Если пользователь в системе:")));
+    sessionRow->addWidget(m_session, 1);
     howLayout->addWidget(m_replace);
     howLayout->addWidget(m_merge);
-    howLayout->addWidget(m_force);
+    howLayout->addLayout(sessionRow);
     layout->addWidget(how);
     m_info = new QLabel;
     m_info->setWordWrap(true);
@@ -1046,7 +1089,7 @@ void ProfileDeployDialog::updateState()
     const bool chosen = !archive().isEmpty();
     const bool toUser = m_toUser->isChecked();
     m_user->setEnabled(toUser);
-    m_force->setEnabled(toUser);
+    m_session->setEnabled(toUser);
     m_remove->setEnabled(chosen);
     const bool userOk = !toUser || !m_user->text().trimmed().isEmpty();
     m_deploy->setEnabled(chosen && userOk);
@@ -1096,9 +1139,19 @@ QString ProfileDeployDialog::mode() const
     return m_merge->isChecked() ? QStringLiteral("merge") : QStringLiteral("replace");
 }
 
+QString ProfileDeployDialog::sessionPolicy() const
+{
+    return m_session->currentData().toString();
+}
+
 bool ProfileDeployDialog::force() const
 {
-    return m_force->isChecked();
+    return sessionPolicy() == QLatin1String("force");
+}
+
+bool ProfileDeployDialog::logout() const
+{
+    return sessionPolicy() == QLatin1String("logout");
 }
 
 QJsonObject ProfileDeployDialog::options() const
@@ -1107,6 +1160,7 @@ QJsonObject ProfileDeployDialog::options() const
     if (action() == QLatin1String("deploy")) {
         options.insert(QStringLiteral("user"), user());
         options.insert(QStringLiteral("force"), force());
+        options.insert(QStringLiteral("logout"), logout());
     }
     return options;
 }
@@ -1280,6 +1334,7 @@ void SnapshotsDialog::saveState()
     m_settings->setValue(QStringLiteral("splitter"), m_splitter->saveState());
     m_settings->setValue(QStringLiteral("header_v2"), m_tree->header()->saveState());
     m_settings->setValue(QStringLiteral("reboot"), m_rebootAction->isChecked());
+    m_settings->setValue(QStringLiteral("logout"), m_logoutAction->isChecked());
     m_settings->setValue(QStringLiteral("create_targets"), m_createTargets.join(QLatin1Char(',')));
     m_settings->setValue(QStringLiteral("archive_dir"), m_archiveDir);
     m_settings->setValue(QStringLiteral("skip_cache"), m_skipCache);
@@ -1302,6 +1357,7 @@ void SnapshotsDialog::restoreState()
             header->resizeSection(column, widths[column]);
     }
     m_rebootAction->setChecked(m_settings->value(QStringLiteral("reboot"), true).toBool());
+    m_logoutAction->setChecked(m_settings->value(QStringLiteral("logout"), true).toBool());
     QStringList targets;
     for (const QString &target : m_settings->value(QStringLiteral("create_targets")).toString().split(QLatin1Char(','))) {
         if (target == QLatin1String("root") || target == QLatin1String("home"))

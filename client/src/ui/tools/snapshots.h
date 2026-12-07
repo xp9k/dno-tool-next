@@ -16,7 +16,7 @@
 #include <QStringList>
 
 class QAction;
-class QCheckBox;
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -86,13 +86,17 @@ public:
     QString action() const;  // deploy, skel
     QString user() const;
     QString mode() const;    // replace, merge
+    // Пользователь в системе: logout - завершить его сеанс, refuse - не разворачивать, force - развернуть поверх.
+    QString sessionPolicy() const;
     bool force() const;
+    bool logout() const;
     QJsonObject options() const;
     QTreeWidget *archives() const { return m_archives; }
     QLineEdit *directoryEdit() const { return m_directory; }
     QLineEdit *userEdit() const { return m_user; }
     QRadioButton *skelRadio() const { return m_skel; }
     QRadioButton *mergeRadio() const { return m_merge; }
+    QComboBox *sessionCombo() const { return m_session; }
     QPushButton *deployButton() const { return m_deploy; }
 
 signals:
@@ -110,7 +114,7 @@ private:
     QLineEdit *m_user = nullptr;
     QRadioButton *m_replace = nullptr;
     QRadioButton *m_merge = nullptr;
-    QCheckBox *m_force = nullptr;
+    QComboBox *m_session = nullptr;
     QLabel *m_info = nullptr;
     QPushButton *m_deploy = nullptr;
     QPushButton *m_remove = nullptr;
@@ -130,8 +134,8 @@ public:
 
     void handleEvent(const QString &type, const QJsonObject &data);
     // Действие по отмеченным хостам без окон подтверждения (их показывают кнопки):
-    // scan, create {name, comment, targets}, restore {reboot}, delete, backup {directory, skip_cache},
-    // deploy {archive, user, mode, force}, skel {archive, mode}. false - нечего запускать.
+    // scan, create {name, comment, targets}, restore {reboot, logout}, delete, backup {directory, skip_cache},
+    // deploy {archive, user, mode, force, logout}, skel {archive, mode}. false - нечего запускать.
     bool runAction(const QString &action, const QJsonObject &options = {});
 
     DeviceTreeView *tree() const { return m_tree; }
@@ -143,6 +147,7 @@ public:
     QAction *restoreAction() const { return m_restoreAction; }
     QAction *deleteAction() const { return m_deleteAction; }
     QAction *rebootAction() const { return m_rebootAction; }
+    QAction *logoutAction() const { return m_logoutAction; }
     QAction *backupAction() const { return m_backupAction; }
     QAction *deployAction() const { return m_deployAction; }
     QPushButton *abortButton() const { return m_abortButton; }
@@ -217,6 +222,7 @@ private:
     QAction *m_restoreAction = nullptr;
     QAction *m_deleteAction = nullptr;
     QAction *m_rebootAction = nullptr;
+    QAction *m_logoutAction = nullptr;
     QAction *m_backupAction = nullptr;
     QAction *m_deployAction = nullptr;
     QProgressBar *m_progress = nullptr;

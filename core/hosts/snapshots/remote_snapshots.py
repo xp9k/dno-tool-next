@@ -527,7 +527,8 @@ def scan():
     finally:
         for mount, _path in tops.values():
             mount.__exit__(None, None, None)
-    return {"boot_id": boot_id(), "targets": targets, "active": active_operation(), "users": list_users()}
+    return {"boot_id": boot_id(), "targets": targets, "active": active_operation(),
+            "users": list_users(active=active_uids())}
 
 
 def active_operation():
@@ -562,6 +563,7 @@ class Operation:
     def __init__(self, op):
         self.op = op
         self.op_id = op["op"]
+        self.sessions_ended = False
         self.path = posixpath.join(RUN_DIR, "%s.json" % self.op_id)
         self.cancel_path = posixpath.join(RUN_DIR, "%s.cancel" % self.op_id)
         self.items = op.get("items") or []
@@ -682,6 +684,18 @@ class Operation:
         self.update(state="done", phase="Готово", percent=100.0, finished=time.time())
         return 0
 
+    def end_user_sessions(self):
+        """Перед восстановлением /home (op logout): завершить сеансы пользователей, один раз за операцию."""
+        if not self.op.get("logout") or self.sessions_ended:
+            return
+        self.sessions_ended = True
+        self.progress("Завершение сеансов пользователей", 0)
+        ended, warnings = end_sessions()
+        if ended:
+            self.warn("Завершены сеансы: %s" % ", ".join(ended))
+        for text in warnings:
+            self.warn(text)
+
     def run_item(self, system, item):
         target = item.get("target")
         path = dict(TARGETS).get(target)
@@ -697,6 +711,8 @@ class Operation:
                 store = posixpath.join(top, STORE, target)
                 if action != "delete" and (info["pending_reboot"] or restored_marker(store)):
                     raise OpError("Сначала перезагрузите хост: прошлое восстановление ещё не применено")
+                if action == "restore" and target == "home":
+                    self.end_user_sessions()
                 if action == "create":
                     return self.btrfs_create(top, store, info)
                 if action == "delete":
@@ -705,6 +721,8 @@ class Operation:
         store = info["store"]
         if action != "delete" and restored_marker(store):
             raise OpError("Сначала перезагрузите хост: прошлое восстановление ещё не применено")
+        if action == "restore" and target == "home":
+            self.end_user_sessions()
         if info["backend"] == "btrfs-copy":
             if action == "create":
                 return self.btrfs_create(info["source"], store, info)
@@ -971,8 +989,12 @@ def uid_min():
     return 1000
 
 
-def list_users(passwd=None, exists=os.path.isdir):
-    """Обычные пользователи с домашним каталогом: имя, uid, gid, каталог, вошёл ли в систему."""
+def list_users(passwd=None, exists=os.path.isdir, active=None):
+    """Обычные пользователи с домашним каталогом: имя, uid, gid, каталог, вошёл ли в систему.
+
+    active - uid пользователей с сеансом logind (кроме сеанса этого процесса, см. active_uids);
+    None - logind недоступен, признак входа - каталог /run/user/<uid>.
+    """
     low = uid_min()
     users = []
     for line in (read_text("/etc/passwd") if passwd is None else passwd).splitlines():
@@ -988,8 +1010,9 @@ def list_users(passwd=None, exists=os.path.isdir):
             continue
         if shell.endswith(("nologin", "false")) or not exists(home):
             continue
+        logged_in = uid in active if active is not None else exists("/run/user/%d" % uid)
         users.append({"name": parts[0], "uid": uid, "gid": gid, "home": home.rstrip("/") or "/",
-                      "logged_in": exists("/run/user/%d" % uid)})
+                      "logged_in": logged_in})
     return users
 
 
@@ -998,9 +1021,191 @@ def find_user(name):
         raise OpError("Неверное имя пользователя %r" % name)
     for user in list_users(exists=lambda path: True):
         if user["name"] == name:
-            user["logged_in"] = os.path.isdir("/run/user/%d" % user["uid"])
+            active = active_uids()
+            user["logged_in"] = (user["uid"] in active if active is not None
+                                 else os.path.isdir("/run/user/%d" % user["uid"]))
             return user
     raise OpError("На хосте нет пользователя %s" % name)
+
+
+# --- Сеансы пользователей ------------------------------------------------------------------
+
+# Штатный выход (Plasma сохраняет настройки и останавливает свои службы), затем принудительный.
+LOGOUT_GRACE = 20
+LOGOUT_TERMINATE = 10
+LOGOUT_KILL = 5
+# Службы systemd --user (оболочку Plasma 6) logind останавливает через UserStopDelaySec после выхода.
+USER_MANAGER_WAIT = 15
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def loginctl(*args):
+    return run(["loginctl"] + list(args) + ["--no-pager", "--no-ask-password"], timeout=30, check=False)
+
+
+def own_session():
+    """Сеанс logind этого процесса (SSH ядра) или пустая строка (временная служба systemd)."""
+    for line in read_text("/proc/self/cgroup").splitlines():
+        match = re.search(r"/session-([A-Za-z0-9_-]+)\.scope", line)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def session_ids():
+    """Номера сеансов logind; None - список не получен."""
+    if not shutil.which("loginctl"):
+        return None
+    result = loginctl("list-sessions", "--no-legend")
+    if result.returncode != 0:
+        return None
+    ids = []
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if parts and SESSION_ID_RE.match(parts[0]):
+            ids.append(parts[0])
+    return ids
+
+
+def list_sessions():
+    """Сеансы пользователей (не экрана входа): id, имя, uid, тип, удалённый ли, рабочий стол.
+
+    None - logind недоступен.
+    """
+    ids = session_ids()
+    if ids is None:
+        return None
+    sessions = []
+    for sid in ids:
+        result = loginctl("show-session", sid, "--property=Name", "--property=User", "--property=Class",
+                          "--property=Type", "--property=Remote", "--property=Desktop")
+        if result.returncode != 0:
+            continue  # сеанс закрылся между вызовами
+        values = dict(line.split("=", 1) for line in (result.stdout or "").splitlines() if "=" in line)
+        if not values.get("Class", "").startswith("user") or not values.get("User", "").isdigit():
+            continue
+        sessions.append({"id": sid, "name": values.get("Name", ""), "uid": int(values["User"]),
+                         "type": values.get("Type", ""), "remote": values.get("Remote") == "yes",
+                         "desktop": values.get("Desktop", "")})
+    return sessions
+
+
+def active_uids():
+    """uid пользователей с сеансом, кроме сеанса этого процесса (вход ядра по SSH не в счёт).
+
+    None - logind недоступен.
+    """
+    sessions = list_sessions()
+    if sessions is None:
+        return None
+    own = own_session()
+    return set(item["uid"] for item in sessions if item["id"] != own)
+
+
+def wait_sessions(ids, seconds):
+    """Ждать закрытия сеансов; возвращает номера тех, что остались."""
+    deadline = time.time() + seconds
+    pending = list(ids)
+    while pending:
+        current = session_ids()
+        if current is not None:
+            pending = [sid for sid in pending if sid in current]
+        if not pending or time.time() >= deadline:
+            break
+        time.sleep(0.5)
+    return pending
+
+
+def kde_logout(session):
+    """Штатный выход Plasma через шину сеанса пользователя; False - не получилось."""
+    if not shutil.which("runuser") or not shutil.which("busctl"):
+        return False
+    result = run(["runuser", "-u", session["name"], "--", "busctl",
+                  "--address=unix:path=/run/user/%d/bus" % session["uid"], "--timeout=5",
+                  "call", "org.kde.Shutdown", "/Shutdown", "org.kde.Shutdown", "logout"], timeout=30, check=False)
+    return result.returncode == 0
+
+
+def stop_user_managers(users):
+    """Службы systemd --user пользователей без сеансов (users: uid -> имя) остановить, если logind не успел.
+
+    У пользователя с linger службы живут и без сеанса (например, удалённая запись): они не
+    трогаются, об этом - предупреждение.
+    """
+    warnings = []
+    waiting = {}
+    for uid, name in users.items():
+        if os.path.exists("/var/lib/systemd/linger/%s" % name):
+            warnings.append("%s: включён linger, службы пользователя продолжают работать" % name)
+        else:
+            waiting[uid] = name
+    deadline = time.time() + USER_MANAGER_WAIT
+    while waiting and time.time() < deadline:
+        for uid in list(waiting):
+            state = (run(["systemctl", "is-active", "user@%d.service" % uid], timeout=30, check=False).stdout or "").strip()
+            if state not in ("active", "activating", "deactivating", "reloading"):
+                del waiting[uid]
+        if waiting:
+            time.sleep(1)
+    for uid, name in waiting.items():
+        if run(["systemctl", "stop", "user@%d.service" % uid], timeout=60, check=False).returncode != 0:
+            warnings.append("%s: службы пользователя не остановлены" % name)
+    return warnings
+
+
+def end_sessions(names=None):
+    """Завершить сеансы пользователей за этим компьютером (графические и консольные).
+
+    names - имена или None (все обычные пользователи). Сеансы SSH и сеанс этого процесса не
+    трогаются: через них работают ядро и администраторы. Plasma выходит штатно, остальные сеансы
+    и не вышедшие за LOGOUT_GRACE - terminate-session, затем SIGKILL. Возвращает (имена
+    пользователей, чьи сеансы завершены, предупреждения); сеанс не закрылся - OpError.
+    """
+    sessions = list_sessions()
+    if sessions is None:
+        raise OpError("Сеансы пользователей не завершить: нет списка сеансов logind (loginctl)")
+    own = own_session()
+    low = uid_min()
+    targets = [item for item in sessions
+               if item["id"] != own and not item["remote"] and item["uid"] >= low
+               and (names is None or item["name"] in names)]
+    if not targets:
+        return [], []
+    graceful = set()
+    kde_users = set()
+    for item in targets:
+        if item["uid"] in kde_users or item["type"] not in ("x11", "wayland"):
+            continue
+        if item["desktop"].lower().startswith(("kde", "plasma")) and kde_logout(item):
+            kde_users.add(item["uid"])
+            graceful.add(item["id"])
+    for item in targets:
+        if item["id"] not in graceful:
+            loginctl("terminate-session", item["id"])
+    pending = wait_sessions([item["id"] for item in targets], LOGOUT_GRACE if graceful else LOGOUT_TERMINATE)
+    if pending:
+        for sid in pending:
+            loginctl("terminate-session", sid)
+        pending = wait_sessions(pending, LOGOUT_TERMINATE)
+    if pending:
+        for sid in pending:
+            loginctl("kill-session", sid, "--signal=SIGKILL")
+        pending = wait_sessions(pending, LOGOUT_KILL)
+    if pending:
+        left = sorted(set(item["name"] for item in targets if item["id"] in pending))
+        raise OpError("Не завершились сеансы пользователей: %s" % ", ".join(left))
+    ended = dict((item["uid"], item["name"]) for item in targets)
+    after = list_sessions() or []
+    warnings = []
+    alone = {}
+    for uid, name in ended.items():
+        rest = [item for item in after if item["uid"] == uid]
+        if any(item["id"] != own for item in rest):
+            warnings.append("%s: остался сеанс SSH, его программы могут менять файлы" % name)
+        elif not rest:
+            alone[uid] = name
+    warnings += stop_user_managers(alone)
+    return sorted(set(ended.values())), warnings
 
 
 def emit_progress(done, total):
@@ -1087,14 +1292,23 @@ def profile_restore(options):
 
     replace - распаковка рядом и подмена каталога (прежний удаляется после успеха),
     merge - распаковка поверх: файлы архива заменяют одноимённые, остальные остаются.
+    Пользователь в системе: logout - завершить его сеансы за компьютером (end_sessions),
+    force - развернуть, не завершая; без них - отказ.
     """
     kind = options.get("kind")
     mode = options.get("mode")
     if kind not in ("user", "skel") or mode not in ("replace", "merge"):
         raise OpError("Неверные параметры развёртывания")
+    ended, warnings = [], []
     if kind == "user":
         user = find_user(str(options.get("user") or ""))
+        if user["logged_in"] and options.get("logout"):
+            ended, warnings = end_sessions([user["name"]])
+            user = find_user(user["name"])
         if user["logged_in"] and not options.get("force"):
+            if ended:
+                raise OpError("Сеанс пользователя %s завершён, но остался его сеанс SSH: папка не развёрнута"
+                              % user["name"])
             raise OpError("Пользователь %s вошёл в систему: завершите его сеанс" % user["name"])
         dest, uid, gid = user["home"], user["uid"], user["gid"]
     else:
@@ -1168,7 +1382,7 @@ def profile_restore(options):
     finally:
         if staging and os.path.lexists(staging):
             shutil.rmtree(staging, ignore_errors=True)
-    return {"dest": dest, "mode": mode}
+    return {"dest": dest, "mode": mode, "ended": ended, "warnings": warnings}
 
 
 def options_arg(value):
@@ -1259,7 +1473,7 @@ def main(argv, source=""):
         if argv[:1] == ["run"] and len(argv) == 2:
             return run_op(argv[1])
         if argv[:1] == ["users"]:
-            return reply({"users": list_users()})
+            return reply({"users": list_users(active=active_uids())})
         if argv[:1] == ["profile-backup"] and len(argv) == 3:
             try:
                 return profile_backup(argv[1], options_arg(argv[2]))

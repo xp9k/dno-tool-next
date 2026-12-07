@@ -18,6 +18,10 @@
 - `snapshots.log` {entries: [{iid, host, message}]} - строки журнала;
 - `snapshots.finished` {aborted, ok, failed} - после последней порции.
 
+Пользователи в системе: `restore` с `logout` перед восстановлением /home завершает сеансы
+пользователей за компьютером (SSH не трогается), `deploy` с `logout` - сеансы этого пользователя;
+`deploy` без `logout` и `force` у вошедшего пользователя - отказ хоста.
+
 Отмена: поиск и передача архивов закрывают соединения; создание и удаление получают отмену на
 хосте; восстановление после начала изменений не прерывается. Закрытие потока событий окна
 прекращает наблюдение, операции со снимками на хостах продолжаются (их покажет следующий поиск).
@@ -205,6 +209,7 @@ class SnapshotService:
                 result[key] = value.strip()
         if action == "restore":
             result["reboot"] = flag("reboot", False)
+            result["logout"] = flag("logout", False)
         if action == "backup":
             result["directory"] = str(profiles.check_directory(options.get("directory")))
             result["skip_cache"] = flag("skip_cache", True)
@@ -221,6 +226,7 @@ class SnapshotService:
                     raise Invalid("Не указан пользователь хоста")
                 result["user"] = user
                 result["force"] = flag("force", False)
+                result["logout"] = flag("logout", False)
         return result
 
     def _connect_settings(self) -> ConnectSettings:
@@ -389,6 +395,7 @@ class SnapshotService:
         else:
             op["items"] = [{"target": t, "snapshot": s} for t, s in host.targets.items()]
             op["reboot"] = bool(run.options.get("reboot"))
+            op["logout"] = bool(run.options.get("logout"))
         return op
 
     def _operation(self, run: _Run, host: _Host, connection: HostConnection) -> bool:
@@ -602,7 +609,8 @@ class SnapshotService:
     def _deploy(self, run: _Run, host: _Host, connection: HostConnection) -> bool:
         options = run.options
         if run.action == "deploy":
-            params = {"kind": "user", "user": options["user"], "mode": options["mode"], "force": options["force"]}
+            params = {"kind": "user", "user": options["user"], "mode": options["mode"], "force": options["force"],
+                      "logout": options["logout"]}
             where = f"папку пользователя {options['user']}"
         else:
             params = {"kind": "skel", "mode": options["mode"]}
@@ -626,7 +634,13 @@ class SnapshotService:
         finally:
             handle.close()
         dest = reply.get("dest") or where
-        self._emit(run, host.iid, state="done", phase=f"Развёрнуто: {dest}", percent=100.0)
+        ended = [str(name) for name in reply.get("ended") or []]
+        warnings = [str(text) for text in reply.get("warnings") or []]
+        if ended:
+            self._log(run, host, "завершён сеанс: " + ", ".join(ended))
+        for text in warnings:
+            self._log(run, host, text)
+        self._emit(run, host.iid, state="done", phase=f"Развёрнуто: {dest}", percent=100.0, warnings=warnings)
         self._log(run, host, f"архив развёрнут в {dest} ({'замена' if options['mode'] == 'replace' else 'слияние'})")
         return True
 
