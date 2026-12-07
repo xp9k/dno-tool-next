@@ -15,6 +15,7 @@
 #include <QList>
 #include <QStringList>
 
+class QAction;
 class QCheckBox;
 class QLabel;
 class QLineEdit;
@@ -135,12 +136,16 @@ public:
 
     DeviceTreeView *tree() const { return m_tree; }
     QPushButton *scanButton() const { return m_scanButton; }
-    QPushButton *createButton() const { return m_createButton; }
-    QPushButton *restoreButton() const { return m_restoreButton; }
-    QPushButton *deleteButton() const { return m_deleteButton; }
+    // Кнопки-меню «Снимки» и «Папки пользователей» и их пункты.
+    QPushButton *snapshotsMenuButton() const { return m_snapshotsButton; }
+    QPushButton *profilesMenuButton() const { return m_profilesButton; }
+    QAction *createAction() const { return m_createAction; }
+    QAction *restoreAction() const { return m_restoreAction; }
+    QAction *deleteAction() const { return m_deleteAction; }
+    QAction *rebootAction() const { return m_rebootAction; }
+    QAction *backupAction() const { return m_backupAction; }
+    QAction *deployAction() const { return m_deployAction; }
     QPushButton *abortButton() const { return m_abortButton; }
-    QPushButton *backupButton() const { return m_backupButton; }
-    QPushButton *deployButton() const { return m_deployButton; }
     QString archiveDirectory() const { return m_archiveDir; }
     void setArchiveDirectory(const QString &directory) { m_archiveDir = directory; }
     // Пользователи, чьи папки сохраняются: "*" - все, иначе имя.
@@ -148,7 +153,6 @@ public:
     void setUserChoice(const QString &iid, const QString &user);
     // Окно развёртывания для отмеченных хостов (не модальное, без родителя - для снимков руководства).
     ProfileDeployDialog *createDeployDialog(QWidget *parent);
-    QCheckBox *rebootCheck() const { return m_rebootCheck; }
     QProgressBar *progress() const { return m_progress; }
     QPlainTextEdit *log() const { return m_log; }
     QLabel *status() const { return m_status; }
@@ -206,13 +210,15 @@ private:
     QLineEdit *m_search = nullptr;
     QSplitter *m_splitter = nullptr;
     QPushButton *m_scanButton = nullptr;
-    QPushButton *m_createButton = nullptr;
-    QPushButton *m_restoreButton = nullptr;
-    QPushButton *m_deleteButton = nullptr;
+    QPushButton *m_snapshotsButton = nullptr;
+    QPushButton *m_profilesButton = nullptr;
     QPushButton *m_abortButton = nullptr;
-    QPushButton *m_backupButton = nullptr;
-    QPushButton *m_deployButton = nullptr;
-    QCheckBox *m_rebootCheck = nullptr;
+    QAction *m_createAction = nullptr;
+    QAction *m_restoreAction = nullptr;
+    QAction *m_deleteAction = nullptr;
+    QAction *m_rebootAction = nullptr;
+    QAction *m_backupAction = nullptr;
+    QAction *m_deployAction = nullptr;
     QProgressBar *m_progress = nullptr;
     QLabel *m_status = nullptr;
     QPlainTextEdit *m_log = nullptr;

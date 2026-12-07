@@ -7,6 +7,7 @@
 #include "ui/common/viewstate.h"
 #include "ui/main/devicetree.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -94,64 +95,80 @@ SnapshotsDialog::SnapshotsDialog(CoreConnection *connection, const QJsonArray &t
 void SnapshotsDialog::buildUi()
 {
     auto *layout = new QVBoxLayout(this);
+    // Одна строка над деревом: поиск снимков, меню действий, поиск хоста, ход и «Прервать».
     auto *bar = new QHBoxLayout;
-    m_scanButton = new QPushButton(icons::icon(QStringLiteral("menu_archive")), QStringLiteral("Найти снимки"));
+    // Иконки темы: ключ в свойстве dnoIconKey, MainWindow::refreshIcons перерисует их при смене темы.
+    auto themed = [](auto *target, const char *key) {
+        target->setIcon(icons::icon(QLatin1String(key)));
+        target->setProperty("dnoIconKey", QLatin1String(key));
+    };
+    m_scanButton = new QPushButton(QStringLiteral("Найти снимки"));
+    themed(m_scanButton, "snapshot_find");
     m_scanButton->setToolTip(QStringLiteral("Показать снимки / и /home на отмеченных хостах"));
-    m_createButton = new QPushButton(QStringLiteral("Создать снимок…"));
-    m_restoreButton = new QPushButton(QStringLiteral("Восстановить…"));
-    m_restoreButton->setToolTip(QStringLiteral("Восстановить снимки, выбранные в строках отмеченных хостов"));
-    m_deleteButton = new QPushButton(QStringLiteral("Удалить…"));
-    m_deleteButton->setToolTip(QStringLiteral("Удалить снимки, выбранные в строках отмеченных хостов"));
-    m_rebootCheck = new QCheckBox(QStringLiteral("Перезагрузить после восстановления"));
-    m_rebootCheck->setChecked(true);
-    m_rebootCheck->setToolTip(QStringLiteral("Восстановление действует после перезагрузки хоста"));
-    m_abortButton = new QPushButton(QStringLiteral("Прервать"));
-    m_abortButton->hide();
-    for (QPushButton *button : {m_scanButton, m_createButton, m_restoreButton, m_deleteButton, m_abortButton})
-        bar->addWidget(button);
-    bar->addWidget(m_rebootCheck);
-    auto *profiles = new QHBoxLayout;
-    profiles->addWidget(new QLabel(QStringLiteral("Папки пользователей:")));
-    m_backupButton = new QPushButton(icons::icon(QStringLiteral("menu_download")), QStringLiteral("Сохранить на этот компьютер…"));
-    m_backupButton->setToolTip(QStringLiteral("Архив домашних папок пользователей, выбранных в столбце «Пользователи», "
-                                              "в каталог на этом компьютере"));
-    m_deployButton = new QPushButton(icons::icon(QStringLiteral("menu_upload")), QStringLiteral("Развернуть на хостах…"));
-    m_deployButton->setToolTip(QStringLiteral("Развернуть сохранённую папку пользователю отмеченных хостов или в /etc/skel"));
-    profiles->addWidget(m_backupButton);
-    profiles->addWidget(m_deployButton);
-    profiles->addStretch(1);
-    connect(m_backupButton, &QPushButton::clicked, this, &SnapshotsDialog::backupClicked);
-    connect(m_deployButton, &QPushButton::clicked, this, &SnapshotsDialog::deployClicked);
+
+    auto *snapshotsMenu = new QMenu(this);
+    snapshotsMenu->setToolTipsVisible(true);
+    m_createAction = snapshotsMenu->addAction(QStringLiteral("Создать снимок…"));
+    m_restoreAction = snapshotsMenu->addAction(QStringLiteral("Восстановить выбранные…"));
+    m_deleteAction = snapshotsMenu->addAction(QStringLiteral("Удалить выбранные…"));
+    themed(m_createAction, "snapshot_create");
+    themed(m_restoreAction, "snapshot_restore");
+    themed(m_deleteAction, "menu_delete");
+    snapshotsMenu->addSeparator();
+    m_rebootAction = snapshotsMenu->addAction(QStringLiteral("Перезагрузить после восстановления"));
+    m_rebootAction->setCheckable(true);
+    themed(m_rebootAction, "veyon_reboot");
+    m_rebootAction->setChecked(true);
+    m_rebootAction->setToolTip(QStringLiteral("Восстановление действует после перезагрузки хоста"));
+    m_snapshotsButton = new QPushButton(QStringLiteral("Снимки"));
+    m_snapshotsButton->setMenu(snapshotsMenu);
+    themed(m_snapshotsButton, "snapshot");
+
+    auto *profilesMenu = new QMenu(this);
+    profilesMenu->setToolTipsVisible(true);
+    m_backupAction = profilesMenu->addAction(QStringLiteral("Сохранить на этот компьютер…"));
+    m_deployAction = profilesMenu->addAction(QStringLiteral("Развернуть на хостах…"));
+    themed(m_backupAction, "menu_download");
+    themed(m_deployAction, "menu_upload");
+    m_profilesButton = new QPushButton(QStringLiteral("Папки пользователей"));
+    m_profilesButton->setMenu(profilesMenu);
+    themed(m_profilesButton, "user_folders");
+
+    m_search = new QLineEdit;
+    m_search->setPlaceholderText(QStringLiteral("Поиск хоста"));
+    m_search->setClearButtonEnabled(true);
     m_progress = new QProgressBar;
     m_progress->setRange(0, 1);
     m_progress->setValue(0);
     m_progress->setTextVisible(true);
     m_progress->setFormat(QString());
-    bar->addWidget(m_progress, 1);
+    m_progress->setFixedWidth(220);
+    m_abortButton = new QPushButton(QStringLiteral("Прервать"));
+    themed(m_abortButton, "menu_abort");
+    m_abortButton->setEnabled(false);
+    bar->addWidget(m_scanButton);
+    bar->addWidget(m_snapshotsButton);
+    bar->addWidget(m_profilesButton);
+    bar->addWidget(m_search, 1);
+    bar->addWidget(m_progress);
+    bar->addWidget(m_abortButton);
     layout->addLayout(bar);
-    layout->addLayout(profiles);
     connect(m_scanButton, &QPushButton::clicked, this, [this] { runAction(QStringLiteral("scan")); });
-    connect(m_createButton, &QPushButton::clicked, this, &SnapshotsDialog::createClicked);
-    connect(m_restoreButton, &QPushButton::clicked, this, &SnapshotsDialog::restoreClicked);
-    connect(m_deleteButton, &QPushButton::clicked, this, &SnapshotsDialog::deleteClicked);
+    connect(m_createAction, &QAction::triggered, this, &SnapshotsDialog::createClicked);
+    connect(m_restoreAction, &QAction::triggered, this, &SnapshotsDialog::restoreClicked);
+    connect(m_deleteAction, &QAction::triggered, this, &SnapshotsDialog::deleteClicked);
+    connect(m_backupAction, &QAction::triggered, this, &SnapshotsDialog::backupClicked);
+    connect(m_deployAction, &QAction::triggered, this, &SnapshotsDialog::deployClicked);
     connect(m_abortButton, &QPushButton::clicked, this, &SnapshotsDialog::abortRun);
 
     m_splitter = new QSplitter(Qt::Vertical);
-    auto *top = new QWidget;
-    auto *topLayout = new QVBoxLayout(top);
-    topLayout->setContentsMargins(0, 0, 0, 0);
-    m_search = new QLineEdit;
-    m_search->setPlaceholderText(QStringLiteral("Поиск хоста"));
-    m_search->setClearButtonEnabled(true);
-    topLayout->addWidget(m_search);
     m_tree = new DeviceTreeView;
     m_tree->setReadOnly(true);
     m_tree->setHeaderHidden(false);
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    topLayout->addWidget(m_tree, 1);
     connect(m_search, &QLineEdit::textChanged, m_tree, &DeviceTreeView::applyFilter);
-    m_splitter->addWidget(top);
+    m_splitter->addWidget(m_tree);
     m_log = new QPlainTextEdit;
     m_log->setReadOnly(true);
     m_log->setPlaceholderText(QStringLiteral("Журнал"));
@@ -593,21 +610,38 @@ QJsonArray SnapshotsDialog::choiceItems() const
 
 void SnapshotsDialog::updateButtons()
 {
-    const bool checked = !checkedIids().isEmpty();
-    const bool chosen = !choiceItems().isEmpty();
-    m_scanButton->setEnabled(!m_running && checked);
-    m_createButton->setEnabled(!m_running && checked);
-    m_restoreButton->setEnabled(!m_running && chosen);
-    m_deleteButton->setEnabled(!m_running && chosen);
-    m_rebootCheck->setEnabled(!m_running);
-    m_backupButton->setEnabled(!m_running && checked);
-    m_deployButton->setEnabled(!m_running && checked);
+    bool checked = !checkedIids().isEmpty();
+    bool chosen = !choiceItems().isEmpty();
+    // Неактивный пункт меню объясняет в подсказке, чего не хватает.
+    const QString needHosts = checked ? QString() : QStringLiteral("Отметьте хосты в дереве");
+    const QString needChoice = chosen ? QString()
+                                      : QStringLiteral("Выберите снимок в строках отмеченных хостов (после «Найти снимки»)");
+    // Во время операции пункты неактивны, как и кнопки-меню.
+    checked = checked && !m_running;
+    chosen = chosen && !m_running;
+    m_scanButton->setEnabled(checked);
+    m_snapshotsButton->setEnabled(!m_running);
+    m_profilesButton->setEnabled(!m_running);
+    m_createAction->setEnabled(checked);
+    m_createAction->setToolTip(checked ? QStringLiteral("Создать снимок / или /home на отмеченных хостах") : needHosts);
+    m_restoreAction->setEnabled(chosen);
+    m_restoreAction->setToolTip(chosen ? QStringLiteral("Восстановить снимки, выбранные в строках отмеченных хостов")
+                                       : needChoice);
+    m_deleteAction->setEnabled(chosen);
+    m_deleteAction->setToolTip(chosen ? QStringLiteral("Удалить снимки, выбранные в строках отмеченных хостов") : needChoice);
+    m_backupAction->setEnabled(checked);
+    m_backupAction->setToolTip(checked ? QStringLiteral("Архив домашних папок пользователей, выбранных в столбце "
+                                                        "«Пользователи», в каталог на этом компьютере")
+                                       : needHosts);
+    m_deployAction->setEnabled(checked);
+    m_deployAction->setToolTip(checked ? QStringLiteral("Развернуть сохранённую папку пользователю отмеченных хостов "
+                                                        "или в /etc/skel")
+                                       : needHosts);
 }
 
 void SnapshotsDialog::setRunning(bool running)
 {
     m_running = running;
-    m_abortButton->setVisible(running);
     m_abortButton->setEnabled(running);
     updateButtons();
 }
@@ -752,7 +786,7 @@ void SnapshotsDialog::restoreClicked()
     if (homes)
         text += QStringLiteral("\n/home - на %1 хостах: файлы пользователей будут заменены содержимым снимка, "
                                "всё созданное после снимка пропадёт.").arg(homes);
-    text += m_rebootCheck->isChecked() ? QStringLiteral("\n\nПосле восстановления хосты перезагрузятся.")
+    text += m_rebootAction->isChecked() ? QStringLiteral("\n\nПосле восстановления хосты перезагрузятся.")
                                        : QStringLiteral("\n\nВосстановление подействует после перезагрузки хостов.");
     QMessageBox box(QMessageBox::Warning, QStringLiteral("Восстановление снимков"), text, QMessageBox::NoButton, this);
     QPushButton *yes = box.addButton(QStringLiteral("Восстановить"), QMessageBox::AcceptRole);
@@ -760,7 +794,7 @@ void SnapshotsDialog::restoreClicked()
     box.exec();
     if (box.clickedButton() != yes)
         return;
-    runAction(QStringLiteral("restore"), QJsonObject{{QStringLiteral("reboot"), m_rebootCheck->isChecked()}});
+    runAction(QStringLiteral("restore"), QJsonObject{{QStringLiteral("reboot"), m_rebootAction->isChecked()}});
 }
 
 void SnapshotsDialog::deleteClicked()
@@ -1021,7 +1055,7 @@ void ProfileDeployDialog::updateState()
                                      .arg(m_user->text().trimmed())
                                : QStringLiteral("Файлы /etc/skel принадлежат root; новые пользователи получат копию."));
     else if (m_archives->topLevelItemCount() == 0)
-        m_info->setText(QStringLiteral("В каталоге нет архивов: сначала сохраните папки кнопкой «Сохранить на этот компьютер…»."));
+        m_info->setText(QStringLiteral("В каталоге нет архивов: сначала сохраните папки: «Папки пользователей» > «Сохранить на этот компьютер…»."));
 }
 
 QString ProfileDeployDialog::directory() const
@@ -1245,7 +1279,7 @@ void SnapshotsDialog::saveState()
     m_settings->setValue(QStringLiteral("geometry"), saveGeometry());
     m_settings->setValue(QStringLiteral("splitter"), m_splitter->saveState());
     m_settings->setValue(QStringLiteral("header_v2"), m_tree->header()->saveState());
-    m_settings->setValue(QStringLiteral("reboot"), m_rebootCheck->isChecked());
+    m_settings->setValue(QStringLiteral("reboot"), m_rebootAction->isChecked());
     m_settings->setValue(QStringLiteral("create_targets"), m_createTargets.join(QLatin1Char(',')));
     m_settings->setValue(QStringLiteral("archive_dir"), m_archiveDir);
     m_settings->setValue(QStringLiteral("skip_cache"), m_skipCache);
@@ -1267,7 +1301,7 @@ void SnapshotsDialog::restoreState()
         for (int column = 0; column < 6; ++column)
             header->resizeSection(column, widths[column]);
     }
-    m_rebootCheck->setChecked(m_settings->value(QStringLiteral("reboot"), true).toBool());
+    m_rebootAction->setChecked(m_settings->value(QStringLiteral("reboot"), true).toBool());
     QStringList targets;
     for (const QString &target : m_settings->value(QStringLiteral("create_targets")).toString().split(QLatin1Char(','))) {
         if (target == QLatin1String("root") || target == QLatin1String("home"))

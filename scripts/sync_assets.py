@@ -30,6 +30,11 @@ TARGET = ROOT / "client" / "assets"
 OWN_ICONS = {
     "player_ffplay": "player_ffplay.svg",
     "player_vlc": "player_vlc.svg",
+    "snapshot": "snapshot.svg",
+    "snapshot_create": "snapshot_create.svg",
+    "snapshot_find": "snapshot_find.svg",
+    "snapshot_restore": "snapshot_restore.svg",
+    "user_folders": "user_folders.svg",
 }
 
 
