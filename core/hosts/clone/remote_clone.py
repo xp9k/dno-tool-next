@@ -33,7 +33,12 @@
 - boot-id - номер текущей загрузки;
 - part-apply, part-mount, part-unmount - операции редактора разделов;
 - efi-inspect - записи загрузки EFI (Boot####, BootOrder) и файлы разделов EFI;
-- efi-apply <json> - шаги изменения записей загрузки (efibootmgr).
+- efi-apply <json> - шаги изменения записей загрузки (efibootmgr);
+- agent-support <json> - можно ли перевести хост в режим обслуживания (агент в памяти) и каким способом;
+- agent-prepare <json> - образ агента (dracut хоста) и подготовка входа: kexec или одноразовый пункт GRUB;
+- agent-enter <json> - вход в агент через несколько секунд (ответ уходит раньше);
+- agent-status - запущен ли агент (отметка, номер загрузки); agent-leave - из агента в систему;
+- agent-cleanup <json> - после возврата в систему убрать образ, пункт GRUB, загруженное ядро kexec.
 
 Смонтированные разделы не изменяются, кроме сжатия btrfs на лету и раздела, который отключается
 на лету (точки не из LIVE_BLOCKED): сеансы пользователей, их службы и программы, которые в нём
@@ -47,6 +52,7 @@ import posixpath
 import re
 import shutil
 import signal
+import stat as statmod
 import struct
 import subprocess
 import sys
@@ -1163,7 +1169,8 @@ def inspect():
         if held:
             holders[node["path"]] = held
     mountinfo = read_text("/proc/self/mountinfo")
-    fstab = read_text("/etc/fstab")
+    # В агенте корень системы подключается только на время чтения fstab: в разметке он свободен.
+    fstab = system_fstab_text()
     disks = build_inventory(nodes, tables, mountinfo, read_text("/proc/swaps"), fstab, holders)
     enrich(disks, mountinfo, fstab)
     annotate_users(disks)
@@ -1183,6 +1190,8 @@ def inspect():
         "disks": disks,
         "stale_keys": cleanup_stale_keys(),
         "offline": offline_support(),
+        "agent": agent_status()["agent"],
+        "agent_support": agent_support({}),
     }
 
 
@@ -3382,10 +3391,9 @@ def nofail_options(options):
     return options if "nofail" in options.split(",") else options + ",nofail"
 
 
-def save_fstab(op, original, text, prefix="dno-clone"):
+def save_fstab(op, original, text, prefix="dno-clone", path="/etc/fstab"):
     """Записать fstab цели (прежний - копией /etc/fstab.<prefix>-<op>); не прошёл проверку - вернуть прежний."""
-    path = "/etc/fstab"
-    backup = "/etc/fstab.%s-%s" % (prefix, op)
+    backup = "%s.%s-%s" % (path, prefix, op)
     if not os.path.exists(backup):
         with open(backup, "w", encoding="utf-8") as handle:
             handle.write(original)
@@ -4226,7 +4234,12 @@ def edit_spec_norm(spec):
 
 def edit_fstab(ctx, specs, change):
     """Правка строк fstab раздела: change(match) - новая строка или None. Ответ - точки изменённых строк."""
-    original = read_text("/etc/fstab")
+    with SystemFstab(write=True) as path:
+        return edit_fstab_at(ctx, specs, change, path) if path else []
+
+
+def edit_fstab_at(ctx, specs, change, path):
+    original = read_text(path)
     if not original:
         return []
     lines = original.splitlines(True)
@@ -4240,7 +4253,7 @@ def edit_fstab(ctx, specs, change):
             lines[index] = new
             points.append(_unescape(match.group(4)))
     if points:
-        save_fstab(ctx["op"], original, "".join(lines), "dno-part")
+        save_fstab(ctx["op"], original, "".join(lines), "dno-part", path)
     return points
 
 
@@ -4432,6 +4445,103 @@ def edit_create(step, ctx, dry):
     ctx["notes"].append("Создан раздел %s" % device)
 
 
+# --- resume= загрузчика: ссылка на раздел подкачки ------------------------------------------------
+
+RESUME_FILES = ("boot/grub2/grub.cfg", "boot/grub/grub.cfg", "etc/default/grub", "etc/kernel/cmdline",
+                "boot/grub2/grubenv", "boot/grub/grubenv")
+
+
+class SystemBoot:
+    """Корень системы с /boot для правки настроек загрузки: на работающей системе - "/", в агенте корень
+    и отдельный /boot подключаются на время; пусто - корень недоступен."""
+
+    def __init__(self):
+        self.fstab = SystemFstab(write=True)
+        self.boot = ""
+
+    def __enter__(self):
+        path = self.fstab.__enter__()
+        if not path:
+            return ""
+        root = posixpath.dirname(posixpath.dirname(path))
+        if agent_config() is not None:
+            entry = next((e for e in parse_fstab(read_text(path)) if e["file"].rstrip("/") == "/boot"), None)
+            device = resolve_spec(entry["spec"]) if entry else None
+            if device:
+                target = root + "/boot"
+                command = ["mount", "-t", entry["vfstype"], device, target]
+                if run(command, timeout=120, check=False).returncode == 0:
+                    self.boot = target
+        return root
+
+    def __exit__(self, *exc):
+        if self.boot:
+            run(["umount", self.boot], timeout=120, check=False)
+        self.fstab.__exit__(*exc)
+
+
+def resume_pattern(info, device):
+    """Аргумент resume= (и resume_offset=) с этим разделом: по UUID, PARTUUID или пути."""
+    names = [re.escape(device)]
+    if info.get("uuid"):
+        uuid = re.escape(info["uuid"])
+        names += ["UUID=" + uuid, "/dev/disk/by-uuid/" + uuid]
+    if info.get("partuuid"):
+        partuuid = re.escape(info["partuuid"])
+        names += ["PARTUUID=" + partuuid, "/dev/disk/by-partuuid/" + partuuid]
+    return re.compile(r"(?<![\w-])resume=(?:%s)(?![\w-])(?:[ \t]+resume_offset=\S+)?" % "|".join(names), re.I)
+
+
+def resume_edit(text, pattern, new, name):
+    """Новый текст файла: в /etc/default/grub ссылка убирается (10_linux сам допишет новую подкачку),
+    в готовых настройках загрузки заменяется на noresume (initramfs мог запомнить resume=)."""
+    if new:
+        return pattern.sub("resume=UUID=" + new, text)
+    if name == "etc/default/grub":
+        return re.sub(r"[ \t]{2,}", " ", pattern.sub("", text))
+    return pattern.sub("noresume", text)
+
+
+def edit_boot_resume(ctx, info, device, new=""):
+    """Раздел подкачки удалён или получил другой UUID: resume= загрузчика с ним иначе остановит загрузку
+    (initramfs ждёт устройство без срока)."""
+    if (info.get("fstype") or "") != "swap":
+        return
+    pattern = resume_pattern(info, device)
+    changed = []
+    with SystemBoot() as root:
+        if not root:
+            ctx["notes"].append("Корень системы недоступен: проверьте resume= в настройках загрузчика вручную")
+            return
+        names = list(RESUME_FILES)
+        entries = posixpath.join(root, "boot/loader/entries")
+        if os.path.isdir(entries):
+            names += ["boot/loader/entries/" + n for n in sorted(os.listdir(entries)) if n.endswith(".conf")]
+        for name in names:
+            path = posixpath.join(root, name)
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            text = read_text(path)
+            if not pattern.search(text):
+                continue
+            new_text = resume_edit(text, pattern, new, name)
+            if name.endswith("grubenv"):
+                # Блок окружения GRUB - ровно 1024 байта: длина сохраняется заполнителем #.
+                size = os.path.getsize(path)
+                body = new_text.rstrip("#")
+                new_text = body + "#" * max(0, size - len(body.encode("utf-8")))
+            backup = "%s.dno-part-%s" % (path, ctx["op"])
+            if not os.path.exists(backup):
+                with open(backup, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                handle.write(new_text)
+            changed.append("/" + name)
+    if changed:
+        ctx["notes"].append("resume= с %s %s: %s" % (device, "заменён на новый UUID" if new else "убран из загрузки",
+                                                     ", ".join(changed)))
+
+
 def edit_delete(step, ctx, dry):
     disk, number, device, _sector, _table = edit_locate(step, ctx)
     ctx["commands"].append("sfdisk --delete %s %d" % (disk, number))
@@ -4441,6 +4551,7 @@ def edit_delete(step, ctx, dry):
     info = blkid(device)
     if is_true(step.get("fstab")):
         edit_fstab_comment(ctx, info, device)
+    edit_boot_resume(ctx, info, device)
     phase("Удаление %s" % device)
     with DiskLock(disk):
         run(sfdisk_base(ctx["no_tell"]) + ["--quiet", "--delete", disk, str(number)], timeout=120)
@@ -4466,6 +4577,11 @@ def edit_format(step, ctx, dry):
     if fstype:
         run(edit_mkfs(device, fstype, step.get("label") or "", as_int(step["size"]), keep), timeout=3600)
     settle()
+    if info.get("fstype") == "swap":
+        now = blkid(device)
+        same = fstype == "swap" and now.get("uuid", "").lower() == (info.get("uuid") or "").lower()
+        if not same:
+            edit_boot_resume(ctx, info, device, now.get("uuid", "") if fstype == "swap" else "")
     if keep and fstype and blkid(device).get("uuid", "").lower() == keep.lower():
         if info.get("fstype") != fstype:
             edit_fstab_retype(ctx, info, device, fstype)
@@ -4528,7 +4644,8 @@ def edit_uuid(step, ctx, dry):
     if dry:
         return
     edit_free(device)
-    old = blkid(device).get("uuid") or ""
+    before = blkid(device)
+    old = before.get("uuid") or ""
     if fstype in EXT:
         result = run(["e2fsck", "-f", "-p", device], timeout=3600, check=False)
         if result.returncode >= 4:
@@ -4537,6 +4654,7 @@ def edit_uuid(step, ctx, dry):
     run(command, timeout=3600, stdin="y\n")
     settle()
     edit_fstab_spec(ctx, {}, device, "UUID", old, blkid(device).get("uuid") or "")
+    edit_boot_resume(ctx, before, device, blkid(device).get("uuid") or "")
 
 
 def edit_check(step, ctx, dry):
@@ -4619,10 +4737,227 @@ def edit_new_table(step, ctx, dry):
     settle()
 
 
+# Перенос папки системы на раздел (только в режиме обслуживания: система не загружена).
+MOVE_FSTYPES = ("ext2", "ext3", "ext4", "xfs", "btrfs")
+MOVE_POINT_RE = re.compile(r"^(/[A-Za-z0-9_][A-Za-z0-9._+-]*)+$")
+MOVE_MARGIN = 64 * MIB
+
+
+def human_size(value):
+    for unit, size in (("ГиБ", 1024 * MIB), ("МиБ", MIB)):
+        if value >= size:
+            return "%.1f %s" % (value / size, unit)
+    return "%d КиБ" % (value // 1024)
+
+
+MOVE_BROKEN = (5, 74, 117)  # EIO, EBADMSG (контрольная сумма ext4), EUCLEAN (повреждение)
+
+
+def move_tree_stats(top, skip_top=(), source=""):
+    """Число записей, байты обычных файлов и занятое место дерева (без перехода на другие ФС).
+    Ошибка чтения - OpError с путями; повреждённая ФС - совет проверить её."""
+    count = size = blocks = 0
+    errors = []
+    device = os.lstat(top).st_dev
+
+    def failed(error):
+        errors.append(error)
+
+    for root, dirs, files in os.walk(top, onerror=failed):
+        if root == top and skip_top:
+            dirs[:] = [d for d in dirs if d not in skip_top]
+            files = [f for f in files if f not in skip_top]
+        keep = []
+        for name in dirs + files:
+            try:
+                info = os.lstat(os.path.join(root, name))
+            except OSError as error:
+                failed(error)
+                continue
+            count += 1
+            if statmod.S_ISDIR(info.st_mode):
+                if info.st_dev == device and name in dirs:
+                    keep.append(name)
+                continue
+            blocks += getattr(info, "st_blocks", 0) * 512
+            if statmod.S_ISREG(info.st_mode):
+                size += info.st_size
+        dirs[:] = keep
+        if len(errors) >= 20:
+            break
+    if errors:
+        paths = ", ".join("%s (%s)" % (e.filename or "?", e.strerror or e) for e in errors[:3])
+        if any(e.errno in MOVE_BROKEN for e in errors):
+            raise OpError("Файловая система %s повреждена, файлы не читаются: %s. Проверьте ФС раздела "
+                          "(«Проверить ФС» в режиме обслуживания) и повторите перенос" % (source or top, paths))
+        raise OpError("Не читаются файлы: %s" % paths)
+    return count, size, blocks
+
+
+def move_mount(device, fstype, options, target, ctx):
+    os.makedirs(target, 0o700, exist_ok=True)
+    command = ["mount", "-t", fstype] + (["-o", ",".join(options)] if options else []) + [device, target]
+    run(command, timeout=300)
+    ctx.setdefault("move_mounts", []).append(target)
+
+
+def move_unmount(ctx):
+    for target in reversed(ctx.pop("move_mounts", [])):
+        run(["umount", target], timeout=300, check=False)
+
+
+def move_copy(src, dst, total):
+    """Копия с владельцами, правами, жёсткими ссылками, ACL и xattr; ход - по занятому месту цели."""
+    if which("rsync"):
+        command = ["rsync", "-aHAXS", "--numeric-ids", src + "/", dst + "/"]
+    else:
+        command = ["cp", "-a", "--sparse=auto", src + "/.", dst + "/"]
+    base = os.statvfs(dst)
+    start = (base.f_blocks - base.f_bfree) * base.f_frsize
+    log = open(os.path.join(posixpath.dirname(dst), "copy.log"), "w+")
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        while proc.poll() is None:
+            time.sleep(5)
+            info = os.statvfs(dst)
+            done = max(0, (info.f_blocks - info.f_bfree) * info.f_frsize - start)
+            phase("Копирование: %s из %s" % (human_size(done), human_size(total)))
+        log.seek(0)
+        tail = log.read().strip().splitlines()[-3:]
+    finally:
+        log.close()
+    if proc.returncode != 0:
+        raise OpError("%s: код %d %s" % (command[0], proc.returncode, " ".join(tail)))
+    return " ".join(command)
+
+
+def edit_move(step, ctx, dry):
+    """Папка системы переносится на раздел: копия, сверка, строка /etc/fstab, прежняя папка - в сторону."""
+    disk, number, device, _sector, _table = edit_locate(step, ctx)
+    point = str(step.get("point") or "").rstrip("/")
+    if not MOVE_POINT_RE.match(point) or ".." in point.split("/"):
+        raise OpError("Неверная папка: %s" % point)
+    remove_old = is_true(step.get("remove_old"))
+    ctx["commands"].append("копирование %s на %s, строка /etc/fstab, прежняя папка - %s"
+                           % (point, device, "удалить" if remove_old else point + ".dno-old"))
+    if dry:
+        return
+    if agent_config() is None:
+        raise OpError("Перенос папки выполняется только в режиме обслуживания")
+    fstype = edit_fs_matches(step, device)
+    if fstype not in MOVE_FSTYPES:
+        raise OpError("На %s ФС %s: нужна %s" % (device, fstype or "нет", ", ".join(MOVE_FSTYPES)))
+    edit_free(device)
+    uuid = blkid(device).get("uuid") or ""
+    if not uuid:
+        raise OpError("У ФС %s нет UUID" % device)
+    work = os.path.join(op_dir(ctx["op"]), "move-%d" % as_int(step.get("index")))
+    try:
+        system = SystemFstab(write=True)
+        with system as fstab_path:
+            if not fstab_path:
+                raise OpError("Корень системы не подключается, /etc/fstab недоступен: %s" % system.error)
+            original = read_text(fstab_path)
+            entries = parse_fstab(original)
+            own = next((e for e in entries if e["file"].rstrip("/") == point), None)
+            holder = None
+            if own is None:
+                parents = [e for e in entries if e["file"] == "/" or point.startswith(e["file"].rstrip("/") + "/")]
+                holder = max(parents, key=lambda e: len(e["file"]), default=None)
+                if holder is None:
+                    raise OpError("В /etc/fstab нет раздела, на котором лежит %s" % point)
+            entry = own or holder
+            source = resolve_spec(entry["spec"])
+            if not source:
+                raise OpError("Нет устройства %s (строка /etc/fstab для %s)" % (entry["spec"], entry["file"]))
+            if os.path.realpath(source) == os.path.realpath(device):
+                raise OpError("%s уже лежит на %s" % (point, device))
+            subvol = [o for o in entry["options"].split(",") if o.startswith(("subvol=", "subvolid="))]
+            if holder is not None and holder["file"] == "/":
+                src = AGENT_SYSROOT + point
+            else:
+                move_mount(source, entry["vfstype"], subvol, os.path.join(work, "src"), ctx)
+                src = os.path.join(work, "src") + ("" if own else point[len(holder["file"].rstrip("/")):])
+            if os.path.islink(src) or not os.path.isdir(src):
+                raise OpError("Папки %s нет в системе" % point)
+            dst = os.path.join(work, "dst")
+            move_mount(device, fstype, [], dst, ctx)
+            extra = [n for n in os.listdir(dst) if n != "lost+found"]
+            if extra:
+                raise OpError("На %s уже есть файлы (%s): перенос идёт только на пустой раздел"
+                              % (device, ", ".join(sorted(extra)[:3])))
+            phase("Подсчёт файлов %s" % point)
+            count, size, blocks = move_tree_stats(src, source=source)
+            info = os.statvfs(dst)
+            free = info.f_bavail * info.f_frsize
+            need = blocks + blocks // 20 + MOVE_MARGIN
+            if need > free:
+                raise OpError("На %s не хватает места: нужно %s, свободно %s" % (device, human_size(need), human_size(free)))
+            ctx["commands"].append(move_copy(src, dst, blocks))
+            phase("Сверка копии %s" % point)
+            had_lost = os.path.exists(os.path.join(src, "lost+found"))
+            copied = move_tree_stats(dst, () if had_lost else ("lost+found",))
+            if copied[:2] != (count, size):
+                raise OpError("Копия не совпала: в %s %d записей и %s, на %s %d и %s; система не изменена"
+                              % (point, count, human_size(size), device, copied[0], human_size(copied[1])))
+            top = os.lstat(src)
+            os.chown(dst, top.st_uid, top.st_gid)
+            os.chmod(dst, statmod.S_IMODE(top.st_mode))
+            run(["sync"], timeout=600, check=False)
+            # fstab: прежняя строка точки закомментирована, новая - после неё или в конце.
+            options, passes = fstab_options(fstype)
+            line = "UUID=%s %s %s %s %s\n" % (uuid, point, fstype, options, passes)
+            lines = original.splitlines(True)
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            if own is not None:
+                for index, text in enumerate(lines):
+                    if fstab_line_file(text).rstrip("/") == point:
+                        lines[index] = "# dno-part %s: %s" % (ctx["op"], text)
+                        lines.insert(index + 1, line)
+                        break
+            else:
+                lines.append(line)
+            save_fstab(ctx["op"], original, "".join(lines), "dno-part", fstab_path)
+            ctx["notes"].append("%s перенесена на %s: %d записей, %s; строка /etc/fstab: UUID=%s"
+                                % (point, device, count, human_size(size), uuid))
+            if own is not None:
+                ctx["notes"].append("Прежние данные %s остались на %s" % (point, source))
+            elif remove_old:
+                phase("Удаление прежней папки %s" % point)
+                for name in os.listdir(src):
+                    path = os.path.join(src, name)
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+                left = os.listdir(src)
+                ctx["notes"].append("Прежняя папка %s очищена%s" % (
+                    point, "" if not left else " не полностью (осталось %d записей)" % len(left)))
+            else:
+                old = src + ".dno-old"
+                suffix = 1
+                while os.path.lexists(old):
+                    suffix += 1
+                    old = "%s.dno-old%d" % (src, suffix)
+                os.rename(src, old)
+                os.mkdir(src)
+                os.chown(src, top.st_uid, top.st_gid)
+                os.chmod(src, statmod.S_IMODE(top.st_mode))
+                ctx["notes"].append("Прежняя папка лежит рядом: %s (удалите её, когда проверите перенос)"
+                                    % (point + old[len(src):]))
+            move_unmount(ctx)
+    finally:
+        move_unmount(ctx)
+
+
 EDIT_STEPS = {
     "table": edit_new_table, "create": edit_create, "delete": edit_delete, "resize": edit_resize,
     "format": edit_format, "label": edit_label, "uuid": edit_uuid, "check": edit_check,
-    "name": edit_table_attr, "type": edit_table_attr, "flags": edit_table_attr,
+    "name": edit_table_attr, "type": edit_table_attr, "flags": edit_table_attr, "move": edit_move,
 }
 
 
@@ -4672,7 +5007,7 @@ def part_mount(params):
     if not point:
         part = {"uuid": info.get("uuid") or "", "partuuid": info.get("partuuid") or "", "label": info.get("label") or "",
                 "partlabel": "", "path": device}
-        point = fstab_mount(parse_fstab(read_text("/etc/fstab")), part)
+        point = fstab_mount(parse_fstab(system_fstab_text()), part)
         if not point:
             raise OpError("Для %s нет строки в /etc/fstab: укажите точку подключения" % device)
         run(["mount", point], timeout=300)
@@ -5088,6 +5423,926 @@ def efi_apply(params):
     return {"op": op, "done": done, "keys": ctx["keys"], "created": ctx["created"], "commands": ctx["commands"]}
 
 
+# --- Агент обслуживания -----------------------------------------------------------------------
+# Хост перезапускается в среду из памяти: своё ядро и initramfs с сетью, sshd, python3 и программами
+# работы с дисками. Корень системы там не монтируется, поэтому свободны все разделы. Образ собирает
+# dracut самого хоста (драйверы те же, что у работающей системы), вход - kexec (диски и загрузчик
+# не меняются) или одноразовый пункт GRUB. Любая перезагрузка агента возвращает обычную систему.
+
+AGENT_DIR = "/run/dno-tool/agent"
+AGENT_CONFIG = "/etc/dno-agent/agent.json"
+AGENT_MARK = "/run/dno-agent.json"
+AGENT_SYSROOT = "/run/dno-agent/sysroot"
+AGENT_HELPER = "/usr/lib/dno-agent/agent.py"
+AGENT_KEYS = "/etc/dno-agent/authorized_keys"
+AGENT_MODULE = "99dno-agent"
+AGENT_UNIT = "dno-agent.target"
+# Без SSH-сеанса и без операции агент ждёт столько, затем перезагружается в систему; сеанс не дольше AGENT_MAX.
+AGENT_IDLE = 30 * 60
+AGENT_MAX = 6 * 3600
+AGENT_GRUB_ID = "dno-agent-"
+AGENT_REQUIRED = ("dracut", "sshd", "ip")
+AGENT_SPACE = 256 * MIB
+# Программы образа: нет на хосте - не попадут в образ, скрипт сообщит о них как обычно (tools).
+AGENT_TOOLS = (
+    "sh", "bash", "sshd", "ip", "lsblk", "blkid", "findmnt", "mount", "umount", "sfdisk", "sgdisk", "parted",
+    "partx", "resizepart", "wipefs", "blockdev", "udevadm", "dd", "sync", "sleep", "cat", "ls", "cp", "mv", "rm",
+    "mkdir", "rmdir", "ln", "chmod", "chown", "stat", "df", "du", "sed", "grep", "awk", "tail", "head", "sort",
+    "tr", "cut", "tee", "touch", "readlink", "basename", "dirname", "date", "uname", "env", "kill", "pkill", "ps",
+    "setsid", "flock", "timeout", "nohup", "tar", "zstd", "gzip", "pigz", "xz", "mkfs", "mkfs.ext2", "mkfs.ext3",
+    "mkfs.ext4", "mkfs.xfs", "mkfs.btrfs", "mkfs.vfat", "mkfs.fat", "mkfs.ntfs", "mkntfs", "mkfs.exfat", "mkswap",
+    "swapon", "swapoff", "swaplabel", "e2fsck", "fsck", "fsck.ext4", "fsck.vfat", "fsck.fat", "fsck.exfat",
+    "resize2fs", "tune2fs", "e2label", "dumpe2fs", "xfs_growfs", "xfs_admin", "xfs_repair", "xfs_db", "btrfs",
+    "btrfstune", "ntfsresize", "ntfslabel", "ntfsfix", "exfatlabel", "fatlabel", "efibootmgr", "grub2-editenv",
+    "grub-editenv", "systemctl", "systemd-run", "journalctl", "loginctl", "ssh", "ss", "rsync",
+)
+# Части sshd новых версий OpenSSH (9.8+: sshd-session, 10.0+: sshd-auth).
+AGENT_SSHD_PARTS = ("/usr/libexec/openssh/sshd-session", "/usr/lib/openssh/sshd-session", "/usr/libexec/sshd-session",
+                    "/usr/libexec/openssh/sshd-auth", "/usr/lib/openssh/sshd-auth", "/usr/libexec/sshd-auth")
+AGENT_NSS = ("/lib64/libnss_files.so.2", "/usr/lib64/libnss_files.so.2", "/lib/x86_64-linux-gnu/libnss_files.so.2",
+             "/usr/lib/x86_64-linux-gnu/libnss_files.so.2")
+AGENT_PY_SKIP = ("site-packages", "dist-packages", "test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip",
+                 "lib2to3", "pydoc_data", "__pycache__")
+# Модули dracut, которые агенту не нужны или мешают: заставка, пробуждение, разблокировка LUKS,
+# сборка LVM и RAID, сетевые корни (сеть агент поднимает сам), монтирование корня.
+AGENT_OMIT = ("plymouth resume crypt lvm mdraid dmraid multipath network network-legacy network-manager "
+              "network-wicked ifcfg nfs iscsi fcoe fcoe-uefi nbd cifs dmsquash-live dmsquash-live-ntfs livenet "
+              "rescue usrmount fstab-sys ostree shutdown")
+AGENT_DRIVERS = "ext4 xfs btrfs vfat ntfs3 exfat nls_utf8 nls_cp437 nls_iso8859_1 loop"
+AGENT_CMDLINE = ("rd.systemd.unit=%s dno.agent=%s rd.luks=0 rd.lvm=0 rd.md=0 rd.dm=0 plymouth.enable=0 "
+                 "rd.plymouth=0 panic=30 console=tty0 loglevel=3 systemd.show_status=0 rd.udev.log_level=3")
+AGENT_CRASH_GUID = "cfc8fc79-be2e-4ddc-97f0-9f98bfe298a0"
+AGENT_EFIVARS = "/sys/firmware/efi/efivars"
+KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/=]{20,200}$")
+ADDRESS_RE = re.compile(r"^[0-9A-Fa-f.:]{2,45}$")
+
+AGENT_MODULE_SETUP = r'''#!/bin/bash
+# dno-tool: агент обслуживания дисков (временный модуль dracut, собирается только по запросу).
+check() {
+    return 255
+}
+
+depends() {
+    echo systemd
+    return 0
+}
+
+installkernel() {
+    hostonly='' instmods @DRIVERS@
+}
+
+install() {
+    inst_multiple -o $(cat "$moddir/tools.list")
+    inst_multiple $(cat "$moddir/python.list")
+    inst_simple "$moddir/agent.py" /usr/lib/dno-agent/agent.py
+    inst_simple "$moddir/agent.json" /etc/dno-agent/agent.json
+    inst_simple "$moddir/authorized_keys" /etc/dno-agent/authorized_keys
+    inst_simple "$moddir/sshd_config" /etc/ssh/sshd_config
+    inst_simple "$moddir/nsswitch.conf" /etc/nsswitch.conf
+    while read -r key; do
+        [ -n "$key" ] && inst_simple "$key" "$key"
+    done < "$moddir/hostkeys.list"
+    for unit in dno-agent.target dno-agent-boot.service dno-agent-net.service dno-agent-sshd.service \
+            dno-agent-watch.service; do
+        inst_simple "$moddir/$unit" "$systemdsystemunitdir/$unit"
+    done
+    grep '^sshd:' /etc/passwd >> "$initdir/etc/passwd"
+    grep '^sshd:' /etc/group >> "$initdir/etc/group"
+    mkdir -p "$initdir/root" "$initdir/var/empty/sshd" "$initdir/run/sshd"
+    chmod 600 "$initdir/etc/dno-agent/authorized_keys"
+}
+'''
+
+AGENT_UNITS = {
+    "dno-agent.target": """[Unit]
+Description=dno-tool: disk maintenance agent
+Requires=basic.target
+After=basic.target
+Wants=dno-agent-boot.service dno-agent-net.service dno-agent-sshd.service dno-agent-watch.service
+AllowIsolate=yes
+""",
+    "dno-agent-boot.service": """[Unit]
+Description=dno-tool: agent start
+After=systemd-udev-trigger.service systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@PYTHON@ -I /usr/lib/dno-agent/agent.py boot
+""",
+    "dno-agent-net.service": """[Unit]
+Description=dno-tool: agent network
+After=dno-agent-boot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@PYTHON@ -I /usr/lib/dno-agent/agent.py net
+""",
+    "dno-agent-sshd.service": """[Unit]
+Description=dno-tool: agent sshd
+After=dno-agent-net.service
+
+[Service]
+ExecStartPre=@PYTHON@ -I /usr/lib/dno-agent/agent.py sshd-dirs
+ExecStart=@SSHD@ -D -e -f /etc/ssh/sshd_config
+Restart=always
+RestartSec=2
+""",
+    "dno-agent-watch.service": """[Unit]
+Description=dno-tool: agent watchdog
+After=dno-agent-boot.service
+
+[Service]
+ExecStart=@PYTHON@ -I /usr/lib/dno-agent/agent.py watch
+Restart=always
+RestartSec=5
+""",
+}
+
+# Помощник внутри образа: подготовка, сеть, каталоги sshd и сторож возврата в систему.
+AGENT_HELPER_SOURCE = r'''"""dno-tool: агент обслуживания дисков (среда в памяти)."""
+import json
+import os
+import subprocess
+import sys
+import time
+
+CONFIG = "/etc/dno-agent/agent.json"
+MARK = "/run/dno-agent.json"
+LEASE = "/run/dno-tool/clone/lease.json"
+VCONSOLE = ("/usr/lib/systemd/systemd-vconsole-setup", "/lib/systemd/systemd-vconsole-setup")
+SSHD_DIRS = ("/var/empty/sshd", "/var/empty", "/run/sshd", "/usr/share/empty.sshd", "/var/lib/empty")
+
+
+def load():
+    with open(CONFIG, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def run(command, timeout=60):
+    try:
+        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=timeout).returncode
+    except (OSError, subprocess.SubprocessError):
+        return -1
+
+
+def console(cfg, status):
+    net = cfg.get("net") or {}
+    lines = ["", "  dno-tool: режим обслуживания дисков", "",
+             "  Компьютер %s работает из памяти, диски не подключены." % (cfg.get("hostname") or ""),
+             "  Адрес: %s, порт SSH %s" % (net.get("address") or "?", cfg.get("port")),
+             "  Не выключайте компьютер: с ним работает dno-tool.", "", "  " + status, ""]
+    try:
+        with open("/dev/tty1", "w", encoding="utf-8") as handle:
+            handle.write("\033[2J\033[H" + "\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def clear_grub(cfg):
+    """Сбросить одноразовый пункт GRUB (страховка: обычно его сбрасывает сам GRUB)."""
+    env = cfg.get("grubenv")
+    if not env:
+        return
+    point = "/run/dno-agent/grubenv"
+    os.makedirs(point, exist_ok=True)
+    options = "rw"
+    if env.get("subvol") not in (None, "", "/"):
+        options += ",subvol=" + env["subvol"]
+    if run(["mount", "-o", options, "/dev/disk/by-uuid/" + env["uuid"], point], 120) != 0:
+        return
+    try:
+        for tool in ("grub2-editenv", "grub-editenv"):
+            if run([tool, point + "/" + env["path"].lstrip("/"), "unset", "next_entry"]) == 0:
+                break
+    finally:
+        run(["umount", point], 120)
+
+
+def boot(cfg):
+    for path in VCONSOLE:
+        if os.path.exists(path):
+            run([path])
+            break
+    console(cfg, "Запуск...")
+    run(["udevadm", "settle", "-t", "30"], 60)
+    clear_grub(cfg)
+    os.makedirs("/run/dno-tool", exist_ok=True)
+    data = {"op": cfg.get("op"), "method": cfg.get("method"), "since": int(time.time()),
+            "boot_id": read("/proc/sys/kernel/random/boot_id").strip()}
+    with open(MARK + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+    os.replace(MARK + ".tmp", MARK)
+    return 0
+
+
+def find_dev(mac):
+    for name in sorted(os.listdir("/sys/class/net")):
+        if read("/sys/class/net/%s/address" % name).strip().lower() == mac.lower():
+            return name
+    return ""
+
+
+def net(cfg):
+    conf = cfg.get("net") or {}
+    dev = ""
+    for _ in range(90):
+        dev = find_dev(conf.get("mac") or "")
+        if dev:
+            break
+        time.sleep(1)
+    if not dev:
+        console(cfg, "Нет сетевой карты %s" % conf.get("mac"))
+        return 1
+    run(["ip", "link", "set", dev, "up"])
+    for _ in range(30):
+        if read("/sys/class/net/%s/carrier" % dev).strip() == "1":
+            break
+        time.sleep(1)
+    run(["ip", "addr", "add", "%s/%s" % (conf["address"], conf["prefix"]), "dev", dev])
+    if conf.get("gateway"):
+        run(["ip", "route", "add", "default", "via", conf["gateway"], "dev", dev])
+    console(cfg, "Сеть готова, ожидание dno-tool")
+    return 0
+
+
+def sshd_dirs():
+    for path in SSHD_DIRS:
+        os.makedirs(path, 0o755, exist_ok=True)
+        os.chmod(path, 0o755)
+    return 0
+
+
+def connections(port):
+    count = 0
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in read(path).splitlines()[1:]:
+            bits = line.split()
+            if len(bits) > 3 and bits[3] == "01" and int(bits[1].rsplit(":", 1)[1], 16) == port:
+                count += 1
+    return count
+
+
+def lease_active():
+    try:
+        data = json.loads(read(LEASE) or "{}")
+    except ValueError:
+        return False
+    return bool(data) and data.get("expires", 0) > time.time()
+
+
+def reboot(cfg):
+    console(cfg, "Возврат в систему...")
+    os.sync()
+    run(["systemctl", "reboot"], 30)
+    time.sleep(90)
+    try:
+        with open("/proc/sysrq-trigger", "w") as handle:
+            handle.write("b")
+    except OSError:
+        pass
+
+
+def watch(cfg):
+    idle = int(cfg.get("idle") or 1800)
+    limit = int(cfg.get("max") or 21600)
+    port = int(cfg.get("port") or 22)
+    start = last = time.monotonic()
+    while True:
+        now = time.monotonic()
+        busy = lease_active()
+        active = busy or connections(port) > 0
+        if active:
+            last = now
+        if (not active and now - last >= idle) or (now - start >= limit and not busy):
+            reboot(cfg)
+            return 0
+        if busy:
+            status = "Идёт операция с дисками"
+        elif active:
+            status = "dno-tool подключён"
+        else:
+            status = "Нет связи с dno-tool: возврат в систему через %d мин" % max(1, int((idle - now + last) // 60))
+        console(cfg, status)
+        time.sleep(15)
+
+
+def main(argv):
+    command = argv[0] if argv else ""
+    if command == "sshd-dirs":
+        return sshd_dirs()
+    cfg = load()
+    if command == "boot":
+        return boot(cfg)
+    if command == "net":
+        return net(cfg)
+    if command == "watch":
+        return watch(cfg)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'''
+
+
+def agent_config():
+    """Настройки агента, если скрипт работает в нём, иначе None."""
+    if not os.path.exists(AGENT_MARK):
+        return None
+    return read_json(AGENT_CONFIG) or None
+
+
+class SystemFstab:
+    """Путь к /etc/fstab системы. В агенте корень системы подключается на время чтения или правки,
+    пустой путь - корень недоступен (раздел удалён, ФС не читается); причина - в error."""
+
+    def __init__(self, write=False):
+        self.write = write
+        self.mounted = False
+        self.error = ""
+
+    def __enter__(self):
+        cfg = agent_config()
+        if cfg is None:
+            return "/etc/fstab"
+        root = cfg.get("root") or {}
+        if not root.get("uuid"):
+            self.error = "в описании агента нет UUID корня системы"
+            return ""
+        os.makedirs(AGENT_SYSROOT, 0o755, exist_ok=True)
+        if os.path.ismount(AGENT_SYSROOT):
+            # Осталось от прерванной команды: иначе ФС корня занята прежним подключением.
+            run(["umount", "-l", AGENT_SYSROOT], timeout=120, check=False)
+        options = ["rw" if self.write else "ro"]
+        if root.get("fstype") == "btrfs" and root.get("subvol") not in (None, "", "/"):
+            options.append("subvol=" + root["subvol"])
+        device = resolve_spec("UUID=" + root["uuid"]) or ""
+        errors = []
+        for source in [s for s in (device, "UUID=" + root["uuid"]) if s]:
+            command = ["mount", "-o", ",".join(options), source, AGENT_SYSROOT]
+            if root.get("fstype"):
+                command[1:1] = ["-t", root["fstype"]]
+            result = run(command, timeout=120, check=False)
+            if result.returncode == 0:
+                self.mounted = True
+                return AGENT_SYSROOT + "/etc/fstab"
+            text = " ".join((result.stderr or result.stdout or "").strip().splitlines()[-2:])
+            if text and text not in errors:
+                errors.append(text)
+        kernel = run(["dmesg"], timeout=30, check=False).stdout or ""
+        lines = [l.strip() for l in kernel.splitlines() if re.search(r"EXT4|XFS|BTRFS|VFS|mount", l, re.I)]
+        self.error = "UUID=%s (%s%s): %s%s" % (
+            root["uuid"], root.get("fstype") or "?", ", устройство " + device if device else ", устройства нет",
+            "; ".join(errors) or "mount без сообщения", "; ядро: " + " | ".join(lines[-3:]) if lines else "")
+        return ""
+
+    def __exit__(self, *exc):
+        if self.mounted:
+            run(["umount", AGENT_SYSROOT], timeout=120, check=False)
+
+
+def system_fstab_text():
+    with SystemFstab() as path:
+        return read_text(path) if path else ""
+
+
+def ip_json(args):
+    result = run(["ip", "-j"] + list(args), timeout=30, check=False)
+    try:
+        data = json.loads(result.stdout or "[]")
+    except ValueError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def agent_peer():
+    """Адрес ядра, каким его видит хост (SSH_CONNECTION сеанса), иначе пусто."""
+    bits = os.environ.get("SSH_CONNECTION", "").split()
+    return bits[0] if bits and ADDRESS_RE.match(bits[0]) else ""
+
+
+def net_kind(dev):
+    """Пусто - обычная сетевая карта, иначе причина, по которой агент её не поднимет."""
+    base = "/sys/class/net/" + dev
+    if os.path.isdir(base + "/wireless") or os.path.exists(base + "/phy80211"):
+        return "Связь с хостом идёт по Wi-Fi: агент поднимает только проводную сеть"
+    if os.path.isdir(base + "/bonding"):
+        return "Связь с хостом идёт через объединение карт (bond): агент его не поднимает"
+    if os.path.isdir(base + "/bridge"):
+        return "Связь с хостом идёт через мост (%s): агент его не поднимает" % dev
+    if not os.path.exists(base + "/device"):
+        return "Связь с хостом идёт через виртуальный интерфейс %s (VLAN, туннель): агент его не поднимает" % dev
+    return ""
+
+
+def agent_network(peer=""):
+    """Сеть агента - та же карта и тот же адрес, по которым ядро видит хост сейчас."""
+    route = (ip_json(["route", "get", peer]) if peer and ADDRESS_RE.match(peer) else []) or \
+        ip_json(["route", "show", "default"])
+    if not route:
+        return {"ok": False, "reason": "Не найден маршрут к ядру"}
+    dev = str(route[0].get("dev") or "")
+    if not dev or not re.match(r"^[0-9A-Za-z._@:-]{1,32}$", dev):
+        return {"ok": False, "reason": "Не найдена сетевая карта маршрута к ядру"}
+    reason = net_kind(dev)
+    if reason:
+        return {"ok": False, "reason": reason, "dev": dev}
+    source = str(route[0].get("prefsrc") or "")
+    address, prefix = "", 0
+    for link in ip_json(["addr", "show", "dev", dev]):
+        for item in link.get("addr_info") or []:
+            if item.get("family") != "inet":
+                continue
+            if not address or item.get("local") == source:
+                address, prefix = str(item.get("local") or ""), as_int(item.get("prefixlen"))
+    if not address:
+        return {"ok": False, "reason": "У %s нет адреса IPv4: агент работает только с IPv4" % dev, "dev": dev}
+    gateway = str(route[0].get("gateway") or "")
+    if not gateway:
+        default = ip_json(["route", "show", "default", "dev", dev])
+        gateway = str(default[0].get("gateway") or "") if default else ""
+    mac = read_text("/sys/class/net/%s/address" % dev).strip().lower()
+    if not re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", mac):
+        return {"ok": False, "reason": "Не прочитан MAC-адрес %s" % dev, "dev": dev}
+    return {"ok": True, "reason": "", "dev": dev, "mac": mac, "address": address, "prefix": prefix,
+            "gateway": gateway}
+
+
+def agent_kernel():
+    kver = os.uname()[2]
+    for path in ("/boot/vmlinuz-" + kver, "/lib/modules/%s/vmlinuz" % kver, "/boot/vmlinux-" + kver):
+        if os.path.isfile(path):
+            break
+    else:
+        return {"kver": kver, "vmlinuz": "", "reason": "Нет образа работающего ядра %s в /boot" % kver}
+    if not os.path.isdir("/lib/modules/" + kver):
+        return {"kver": kver, "vmlinuz": path, "reason": "Нет модулей работающего ядра %s" % kver}
+    return {"kver": kver, "vmlinuz": path, "reason": ""}
+
+
+def grub_dir():
+    for path in ("/boot/grub2", "/boot/grub"):
+        if os.path.isfile(path + "/grub.cfg"):
+            return path
+    return ""
+
+
+def grub_tool(name):
+    return which("grub2-" + name) or which("grub-" + name)
+
+
+def grub_entry(text, kernel_name):
+    """Подготовка (insmod, search, set root...) и команды пункта меню, который грузит это ядро:
+    (строки подготовки, команда linux, путь ядра для GRUB, команда initrd) или None."""
+    block, depth = None, 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if block is None:
+            if stripped.startswith("menuentry ") and stripped.endswith("{"):
+                block, depth = [], 1
+            continue
+        depth += stripped.count("{") - stripped.count("}")
+        if depth <= 0:
+            words = [item.split() for item in block]
+            linux = [w for w in words if w and w[0] in ("linux", "linuxefi", "linux16")]
+            if linux and len(linux[0]) > 1 and linux[0][1].rsplit("/", 1)[-1] == kernel_name:
+                initrd = next((w[0] for w in words if w and w[0].startswith("initrd")), "initrd")
+                # savedefault пункта сделал бы агент пунктом по умолчанию (GRUB_DEFAULT=saved) навсегда.
+                prep = [item.rstrip() for item, w in zip(block, words) if w and w[0] not in (
+                    "linux", "linuxefi", "linux16", "initrd", "initrdefi", "initrd16", "echo", "savedefault")]
+                return prep, linux[0][0], linux[0][1], initrd
+            block = None
+            continue
+        block.append(line)
+    return None
+
+
+def grub_support(kernel):
+    """Можно ли войти в агент одноразовым пунктом GRUB."""
+    directory = grub_dir()
+    if not directory:
+        return {"ok": False, "reason": "Нет настроек GRUB (/boot/grub2/grub.cfg)"}
+    if not grub_tool("reboot") or not grub_tool("editenv"):
+        return {"ok": False, "reason": "Нет grub2-reboot или grub2-editenv"}
+    text = read_text(directory + "/grub.cfg")
+    if "custom.cfg" not in text or "next_entry" not in text:
+        return {"ok": False, "reason": "Настройки GRUB не читают custom.cfg или next_entry"}
+    if not kernel["vmlinuz"].startswith("/boot/") or not grub_entry(text, posixpath.basename(kernel["vmlinuz"])):
+        return {"ok": False, "reason": "В меню GRUB нет пункта работающего ядра"}
+    result = run(["findmnt", "-no", "FSTYPE,SOURCE", "-T", directory], timeout=30, check=False)
+    bits = (result.stdout or "").split()
+    fstype, source = (bits + ["", ""])[:2]
+    if fstype in ("btrfs", "zfs") or source.startswith(("/dev/md", "/dev/mapper/", "/dev/dm-")):
+        return {"ok": False, "reason": "GRUB не сбросит одноразовый пункт: его настройки на %s" % (
+            fstype if fstype in ("btrfs", "zfs") else "LVM, RAID или шифрованном томе")}
+    return {"ok": True, "reason": "", "dir": directory}
+
+
+def kexec_support():
+    if not which("kexec"):
+        installer = "dnf" if which("dnf") else "yum" if which("yum") else "apt-get" if which("apt-get") else ""
+        return {"ok": False, "reason": "Нет kexec (пакет kexec-tools)", "installable": bool(installer)}
+    if read_text("/proc/sys/kernel/kexec_load_disabled").strip() == "1":
+        return {"ok": False, "reason": "kexec запрещён ядром (kexec_load_disabled)", "installable": False}
+    lockdown = read_text("/sys/kernel/security/lockdown")
+    locked = "[integrity]" in lockdown or "[confidentiality]" in lockdown
+    return {"ok": True, "reason": "", "installable": False, "locked": locked}
+
+
+def agent_support(params):
+    """Можно ли перевести хост в режим обслуживания и каким способом."""
+    if agent_config() is not None:
+        return {"ok": False, "reason": "Хост уже в режиме обслуживания", "active": True, "method": ""}
+    peer = str(params.get("peer") or "") or agent_peer()
+    kernel = agent_kernel()
+    kexec = kexec_support()
+    grub = grub_support(kernel)
+    network = agent_network(peer)
+    missing = [name for name in AGENT_REQUIRED if not which(name)]
+    # Пункт GRUB - перезагрузка через прошивку, оборудование сбрасывается; kexec - когда пункт GRUB невозможен:
+    # ядро агента после kexec на части машин падает или зависает.
+    method = "grub" if grub["ok"] else "kexec" if kexec["ok"] else ""
+    if missing:
+        reason = "На хосте нет " + ", ".join(missing)
+    elif kernel["reason"]:
+        reason = kernel["reason"]
+    elif not network["ok"]:
+        reason = network["reason"]
+    elif not method and not kexec.get("installable"):
+        reason = "%s; %s" % (kexec["reason"], grub["reason"])
+    else:
+        reason = ""
+    try:
+        space = shutil.disk_usage(posixpath.dirname(AGENT_DIR) if os.path.isdir(posixpath.dirname(AGENT_DIR))
+                                  else "/run").free
+    except OSError:
+        space = 0
+    if not reason and space < AGENT_SPACE:
+        reason = "В /run мало места для образа агента: нужно %d МиБ" % (AGENT_SPACE // MIB)
+    return {"ok": not reason, "reason": reason, "method": method, "kexec": kexec, "grub": grub,
+            "install": "kexec-tools" if not kexec["ok"] and kexec.get("installable") else "",
+            "network": network, "kernel": kernel["kver"], "active": False}
+
+
+def install_kexec():
+    phase("Установка kexec-tools")
+    if which("dnf") or which("yum"):
+        command = [which("dnf") or which("yum"), "-y", "install", "kexec-tools"]
+        env = None
+    elif which("apt-get"):
+        command = ["apt-get", "install", "-y", "kexec-tools"]
+        env = dict(os.environ, LC_ALL="C", LANG="C", DEBIAN_FRONTEND="noninteractive")
+    else:
+        raise OpError("Нет менеджера пакетов для установки kexec-tools")
+    result = run(command, timeout=1200, check=False, env=env)
+    if result.returncode != 0 or not which("kexec"):
+        tail = (result.stderr or result.stdout or "").strip().splitlines()
+        raise OpError("kexec-tools не установлен: %s" % (tail[-1] if tail else "код %d" % result.returncode))
+
+
+def agent_python_files():
+    """python3 и его стандартная библиотека без тестов, IDE, tkinter и сторонних пакетов."""
+    import sysconfig
+
+    exe = which("python3") or sys.executable
+    files = [exe, os.path.realpath(exe)]
+    paths = sysconfig.get_paths()
+    bases = sorted(set(p for p in (paths.get("stdlib"), paths.get("platstdlib")) if p and os.path.isdir(p)))
+    for base in bases:
+        for root, dirs, names in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in AGENT_PY_SKIP and not d.startswith("config-")]
+            for name in names:
+                if not name.endswith((".pyc", ".pyo", ".exe", ".a")) and " " not in name:
+                    files.append(posixpath.join(root, name))
+    return files
+
+
+def agent_root_info():
+    """Корень системы: из него агент читает и правит /etc/fstab."""
+    result = run(["findmnt", "-no", "UUID,FSTYPE,FSROOT", "-T", "/etc"], timeout=30, check=False)
+    bits = (result.stdout or "").split()
+    uuid, fstype, fsroot = (bits + ["", "", ""])[:3]
+    return {"uuid": uuid.lower(), "fstype": fstype, "subvol": fsroot if fstype == "btrfs" else ""}
+
+
+def grubenv_info(directory):
+    result = run(["findmnt", "-no", "UUID,FSROOT,TARGET", "-T", directory], timeout=30, check=False)
+    bits = (result.stdout or "").split()
+    uuid, fsroot, target = (bits + ["", "", ""])[:3]
+    if not uuid:
+        return None
+    inner = posixpath.relpath(posixpath.join(directory, "grubenv"), target)
+    return {"uuid": uuid.lower(), "subvol": fsroot if fsroot not in ("", "/") else "", "path": inner}
+
+
+def agent_files(op, params, network, kernel, grub):
+    """Файлы модуля dracut агента: {имя: (содержимое, права)}."""
+    python = os.path.realpath(which("python3") or sys.executable)
+    sshd = which("sshd")
+    port = as_int(params.get("port"), 22)
+    keys = sorted(path for path in (posixpath.join("/etc/ssh", n) for n in os.listdir("/etc/ssh"))
+                  if re.match(r"^/etc/ssh/ssh_host_[a-z0-9]+_key$", path) and os.path.isfile(path))
+    if not keys:
+        raise OpError("На хосте нет ключей сервера SSH (/etc/ssh/ssh_host_*_key)")
+    # Адрес ядра в from= - только тот, что видел сам хост (через NAT ядро видит себя иначе).
+    seen = agent_peer()
+    peer = seen or str(params.get("peer") or "")
+    options = "restrict,pty" + (',from="%s"' % seen if seen else "")
+    sshd_lines = ["Port %d" % port, "ListenAddress 0.0.0.0"] + ["HostKey " + key for key in keys] + [
+        "PermitRootLogin prohibit-password", "AuthorizedKeysFile " + AGENT_KEYS, "PubkeyAuthentication yes",
+        "PasswordAuthentication no", "ChallengeResponseAuthentication no", "UsePAM no", "StrictModes no",
+        "UseDNS no", "PrintMotd no", "PidFile /run/sshd.pid", "Subsystem sftp internal-sftp"]
+    tools = []
+    for name in AGENT_TOOLS:
+        path = which(name)
+        if path and path not in tools:
+            tools.append(path)
+    tools += [path for path in AGENT_SSHD_PARTS + AGENT_NSS if os.path.exists(path)]
+    config = {"op": op, "method": params.get("method"), "port": port, "peer": peer, "net": network,
+              "hostname": read_text("/etc/hostname").strip() or os.uname()[1], "idle": AGENT_IDLE, "max": AGENT_MAX,
+              "root": agent_root_info(), "grubenv": grubenv_info(grub["dir"]) if params.get("method") == "grub"
+              else None, "kernel": kernel["kver"]}
+    units = {name: (text.replace("@PYTHON@", python).replace("@SSHD@", sshd), 0o644)
+             for name, text in AGENT_UNITS.items()}
+    files = {
+        "module-setup.sh": (AGENT_MODULE_SETUP.replace("@DRIVERS@", AGENT_DRIVERS), 0o755),
+        "tools.list": ("\n".join(tools) + "\n", 0o644),
+        "python.list": ("\n".join(agent_python_files()) + "\n", 0o644),
+        "hostkeys.list": ("\n".join(keys + [k + ".pub" for k in keys if os.path.isfile(k + ".pub")]) + "\n", 0o644),
+        "agent.py": (AGENT_HELPER_SOURCE, 0o644),
+        "agent.json": (json.dumps(config, ensure_ascii=False, indent=1), 0o600),
+        "authorized_keys": ("%s %s dno-agent:%s\n" % (options, params["pubkey"], op), 0o600),
+        "sshd_config": ("\n".join(sshd_lines) + "\n", 0o600),
+        "nsswitch.conf": ("passwd: files\ngroup: files\nshadow: files\nhosts: files\n", 0o644),
+    }
+    files.update(units)
+    return files
+
+
+def agent_cmdline(op):
+    return AGENT_CMDLINE % (AGENT_UNIT, op)
+
+
+def agent_dracut_base(directory):
+    """Каталог dracut со ссылками на системный и временным модулем агента: /usr/lib/dracut не меняется."""
+    source = "/usr/lib/dracut"
+    if not os.path.isdir(source + "/modules.d"):
+        raise OpError("Не найден каталог модулей dracut (%s/modules.d)" % source)
+    base = posixpath.join(directory, "dracut")
+    os.makedirs(base + "/modules.d", 0o755)
+    for name in os.listdir(source):
+        if name != "modules.d":
+            os.symlink(posixpath.join(source, name), posixpath.join(base, name))
+    for name in os.listdir(source + "/modules.d"):
+        if name != AGENT_MODULE:
+            os.symlink(posixpath.join(source, "modules.d", name), posixpath.join(base, "modules.d", name))
+    module = posixpath.join(base, "modules.d", AGENT_MODULE)
+    os.makedirs(module, 0o755)
+    return base, module
+
+
+def grub_block(op, prep, linux, kernel_path, initrd, image_name):
+    lines = ["### BEGIN dno-agent %s" % op,
+             "menuentry 'dno-tool: режим обслуживания' --unrestricted --id %s%s {" % (AGENT_GRUB_ID, op)]
+    lines += ["\t" + line.strip() for line in prep]
+    lines += ["\t%s %s %s" % (linux, kernel_path, agent_cmdline(op)),
+              "\t%s %s/%s" % (initrd, posixpath.dirname(kernel_path), image_name), "}", "### END dno-agent %s" % op]
+    return "\n".join(lines) + "\n"
+
+
+def drop_grub_block(text, op):
+    """custom.cfg без блока операции (op="" - без всех блоков агента)."""
+    out, skip = [], False
+    for line in text.splitlines(True):
+        stripped = line.strip()
+        if stripped.startswith("### BEGIN dno-agent ") and (not op or stripped.endswith(" " + op)):
+            skip = True
+            continue
+        if skip:
+            if stripped.startswith("### END dno-agent "):
+                skip = False
+            continue
+        out.append(line)
+    return "".join(out)
+
+
+def agent_prepare(params):
+    """Образ агента и подготовка входа; ответ - номер загрузки до входа, способ и команды."""
+    op = check_op(params.get("op"))
+    if not KEY_RE.match(str(params.get("pubkey") or "")):
+        raise OpError("Неверный ключ ядра")
+    method = str(params.get("method") or "")
+    if method not in ("kexec", "grub"):
+        raise OpError("Неизвестный способ входа: %s" % method)
+    params = dict(params, peer=agent_peer() or str(params.get("peer") or ""))
+    if params["peer"] and not ADDRESS_RE.match(params["peer"]):
+        raise OpError("Неверный адрес ядра")
+    if lease_holder():
+        raise OpError("Хост занят операцией клонирования")
+    if snapshots_busy():
+        raise OpError("На хосте идёт операция «Снимков ФС»")
+    if method == "kexec" and is_true(params.get("install_kexec")) and not which("kexec"):
+        install_kexec()
+    support = agent_support(params)
+    if not support["ok"]:
+        raise OpError(support["reason"])
+    if not support[method]["ok"]:
+        raise OpError(support[method]["reason"])
+    network, kernel = support["network"], agent_kernel()
+    directory = posixpath.join(AGENT_DIR, op)
+    commands = []
+    try:
+        if os.path.isdir(directory):
+            shutil.rmtree(directory)
+        os.makedirs(directory, 0o700)
+        base, module = agent_dracut_base(directory)
+        grub = support["grub"]
+        for name, (text, mode) in agent_files(op, params, network, kernel, grub).items():
+            path = posixpath.join(module, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.chmod(path, mode)
+        checked = run([which("sshd"), "-t", "-f", posixpath.join(module, "sshd_config")], timeout=60, check=False)
+        if checked.returncode != 0:
+            tail = (checked.stderr or checked.stdout or "").strip().splitlines()
+            raise OpError("Настройки sshd агента: %s" % (tail[-1] if tail else "код %d" % checked.returncode))
+        image = posixpath.join(directory, "agent.img")
+        command = ["dracut", "--force", "--hostonly", "--no-hostonly-cmdline", "--no-early-microcode",
+                   "--kver", kernel["kver"], "--add", "dno-agent kernel-network-modules i18n", "--omit", AGENT_OMIT,
+                   image]
+        commands.append(" ".join(command))
+        phase("Сборка образа агента (dracut, несколько минут)")
+        env = dict(os.environ, LC_ALL="C", LANG="C", dracutbasedir=base)
+        result = run(command, timeout=1800, check=False, env=env)
+        if result.returncode != 0 or not os.path.isfile(image):
+            tail = [l for l in (result.stderr or result.stdout or "").strip().splitlines() if l.strip()]
+            raise OpError("dracut: %s" % (tail[-1] if tail else "код %d" % result.returncode))
+        os.chmod(image, 0o600)
+        size = os.path.getsize(image)
+        cmdline = agent_cmdline(op)
+        if method == "kexec":
+            phase("Загрузка ядра агента (kexec)")
+            args = ["--initrd=" + image, "--command-line=" + cmdline, kernel["vmlinuz"]]
+            errors = []
+            for variant in (["kexec", "-s", "-l"], ["kexec", "-l"]):
+                result = run(variant + args, timeout=180, check=False)
+                commands.append(" ".join(variant + args))
+                if result.returncode == 0:
+                    break
+                tail = (result.stderr or result.stdout or "").strip().splitlines()
+                errors.append(tail[-1] if tail else "код %d" % result.returncode)
+            else:
+                raise OpError("kexec не загрузил ядро агента: %s" % "; ".join(errors))
+            if read_text("/sys/kernel/kexec_loaded").strip() != "1":
+                raise OpError("kexec не загрузил ядро агента")
+        else:
+            boot_dir = "/boot"
+            name = "dno-agent-%s.img" % op
+            if shutil.disk_usage(boot_dir).free < size + 32 * MIB:
+                raise OpError("В %s мало места для образа агента: нужно %d МиБ" % (boot_dir, size // MIB + 32))
+            shutil.copyfile(image, posixpath.join(boot_dir, name))
+            os.chmod(posixpath.join(boot_dir, name), 0o600)
+            text = read_text(posixpath.join(grub["dir"], "grub.cfg"))
+            prep, linux, kernel_path, initrd = grub_entry(text, posixpath.basename(kernel["vmlinuz"]))
+            custom = posixpath.join(grub["dir"], "custom.cfg")
+            original = drop_grub_block(read_text(custom), op)
+            with open(custom, "w", encoding="utf-8") as handle:
+                handle.write(original + ("" if not original or original.endswith("\n") else "\n")
+                             + grub_block(op, prep, linux, kernel_path, initrd, name))
+            entry = AGENT_GRUB_ID + op
+            run([grub_tool("reboot"), entry], timeout=60)
+            commands.append("%s %s" % (grub_tool("reboot"), entry))
+            env_text = run([grub_tool("editenv"), "list"], timeout=60, check=False).stdout or ""
+            if "next_entry=" + entry not in env_text:
+                raise OpError("GRUB не принял одноразовый пункт агента")
+        write_json(posixpath.join(directory, "state.json"), {"op": op, "method": method, "size": size})
+    except Exception:
+        agent_cleanup({"op": op})
+        raise
+    return {"op": op, "method": method, "boot_id": boot_id(), "commands": commands, "size": size,
+            "network": network, "kernel": kernel["kver"]}
+
+
+def agent_enter(params):
+    """Вход в агент через 3 с (ответ успевает уйти ядру): systemctl kexec или перезагрузка в пункт GRUB."""
+    op = check_op(params.get("op"))
+    state = read_json(posixpath.join(AGENT_DIR, op, "state.json"))
+    if not state:
+        raise OpError("Образ агента не подготовлен")
+    if state.get("method") == "kexec":
+        if read_text("/sys/kernel/kexec_loaded").strip() != "1":
+            raise OpError("Ядро агента не загружено (kexec)")
+        run(["systemd-run", "--quiet", "--on-active=3", "--unit", "dno-agent-enter-%d" % int(time.time()),
+             which("systemctl") or "systemctl", "kexec"], timeout=60)
+        return {"op": op, "method": "kexec", "scheduled": True}
+    reboot_host()
+    return {"op": op, "method": "grub", "scheduled": True}
+
+
+def agent_leave():
+    """Из агента - перезагрузка в систему (одноразовый вход уже использован)."""
+    if agent_config() is None:
+        raise OpError("Хост не в режиме обслуживания")
+    return reboot_host()
+
+
+def agent_status():
+    mark = (read_json(AGENT_MARK) or None) if os.path.exists(AGENT_MARK) else None
+    return {"agent": mark, "boot_id": boot_id()}
+
+
+def agent_crash():
+    """Журнал сбоя ядра агента из переменных EFI (efi-pstore): хвост последнего сбоя, переменные удаляются."""
+    import zlib
+
+    folder = AGENT_EFIVARS
+    if not os.path.isdir(folder):
+        return ""
+    parts = []
+    for name in os.listdir(folder):
+        if not name.startswith("dump-type0-") or not name.endswith("-" + AGENT_CRASH_GUID):
+            continue
+        path = posixpath.join(folder, name)
+        bits = name[:-len(AGENT_CRASH_GUID) - 1].split("-")
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()[4:]
+        except OSError:
+            continue
+        if bits and bits[-1] == "C":
+            for wbits in (-15, 15):
+                try:
+                    data = zlib.decompress(data, wbits)
+                    break
+                except zlib.error:
+                    pass
+        parts.append((as_int(bits[3]) if len(bits) > 3 else 0, as_int(bits[2]) if len(bits) > 2 else 0,
+                      data.decode("utf-8", "replace")))
+        if which("chattr"):
+            run(["chattr", "-i", path], timeout=30, check=False)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if not parts:
+        return ""
+    # Последний сбой: наибольший номер записи, часть 1 - конец журнала.
+    count = max(p[0] for p in parts)
+    text = "".join(p[2] for p in sorted((p for p in parts if p[0] == count), key=lambda p: -p[1]))
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    marks = [i for i, line in enumerate(lines) if re.search(r"Kernel panic|BUG:|Oops|RIP:|Call Trace", line)]
+    start = max(0, (marks[0] if marks else len(lines)) - 5)
+    return " | ".join(lines[start:start + 25])[:3000]
+
+
+def agent_cleanup(params):
+    """Убрать всё, что подготовка входа оставила в системе: загруженное ядро kexec, образ в /boot,
+    пункт custom.cfg и next_entry GRUB, каталог операции."""
+    op = check_op(params.get("op"))
+    removed = []
+    if agent_config() is not None:
+        raise OpError("Хост в режиме обслуживания: уборка - после возврата в систему")
+    if which("kexec") and read_text("/sys/kernel/kexec_loaded").strip() == "1":
+        run(["kexec", "-u"], timeout=60, check=False)
+    path = "/boot/dno-agent-%s.img" % op
+    if os.path.exists(path):
+        os.unlink(path)
+        removed.append(path)
+    directory = grub_dir()
+    if directory:
+        custom = posixpath.join(directory, "custom.cfg")
+        text = read_text(custom)
+        if "dno-agent %s" % op in text:
+            left = drop_grub_block(text, op)
+            if left.strip():
+                with open(custom, "w", encoding="utf-8") as handle:
+                    handle.write(left)
+            else:
+                os.unlink(custom)
+            removed.append(custom)
+        tool = grub_tool("editenv")
+        listed = run([tool, "list"], timeout=60, check=False).stdout if tool else ""
+        if tool and "next_entry=%s%s" % (AGENT_GRUB_ID, op) in (listed or ""):
+            run([tool, "-", "unset", "next_entry"], timeout=60, check=False)
+            removed.append("next_entry")
+    crash = agent_crash()
+    path = posixpath.join(AGENT_DIR, op)
+    if os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+    return {"op": op, "removed": removed, "crash": crash}
+
+
 # --- Точка входа ------------------------------------------------------------------------------
 
 
@@ -5149,6 +6404,18 @@ def main(argv, source=""):
             return reply(efi_inspect())
         if command == "efi-apply" and len(argv) == 2:
             return reply(efi_apply(decode_arg(argv[1])))
+        if command == "agent-support" and len(argv) == 2:
+            return reply(agent_support(decode_arg(argv[1])))
+        if command == "agent-prepare" and len(argv) == 2:
+            return reply(agent_prepare(decode_arg(argv[1])))
+        if command == "agent-enter" and len(argv) == 2:
+            return reply(agent_enter(decode_arg(argv[1])))
+        if command == "agent-status" and len(argv) == 1:
+            return reply(agent_status())
+        if command == "agent-leave" and len(argv) == 1:
+            return reply(agent_leave())
+        if command == "agent-cleanup" and len(argv) == 2:
+            return reply(agent_cleanup(decode_arg(argv[1])))
         return reply({"error": "Неизвестная команда"}, 2)
     except (OpError, KeyError) as error:
         text = str(error) if isinstance(error, OpError) else "Не хватает параметра %s" % error

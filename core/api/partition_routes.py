@@ -34,6 +34,10 @@ def register_partition_routes(app: FastAPI, runtime, auth: list) -> None:
     def partitions_efi_rebuild(body: dict) -> dict:
         return runtime.partitions.efi_rebuild(body)
 
+    @app.get(f"{API_PREFIX}/partitions/agents", dependencies=auth)
+    def partitions_agents() -> dict:
+        return runtime.partitions.agent_items()
+
     @app.post(f"{API_PREFIX}/partitions/runs/{{run_id}}/cancel", dependencies=auth)
     def partitions_cancel(run_id: str, request: Request) -> dict:
         client_id = (request.headers.get(CLIENT_ID_HEADER) or "").strip() or None

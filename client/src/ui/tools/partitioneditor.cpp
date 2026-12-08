@@ -13,8 +13,10 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -313,6 +315,13 @@ PartitionEditorDialog::PartitionEditorDialog(CoreConnection *connection, const Q
     if (!header.isEmpty())
         m_table->header()->restoreState(header);
     rebuild();
+    // Хосты, которые уже в режиме обслуживания (окно открыто заново).
+    m_connection->request("GET", QStringLiteral("/partitions/agents"), QJsonObject(), {}, this, [this](const ApiResult &result) {
+        if (!result.ok)
+            return;
+        for (const QJsonValue &item : result.object().value(QStringLiteral("items")).toArray())
+            applyAgent(item.toObject());
+    });
 }
 
 QAction *PartitionEditorDialog::makeAction(Action id, const QString &text, const char *icon, const QString &tip)
@@ -408,9 +417,30 @@ QWidget *PartitionEditorDialog::buildRight()
           {makeAction(MountAction, QStringLiteral("Подключить"), "menu_folder",
                       QStringLiteral("Подключить раздел сразу (по /etc/fstab или в выбранную точку)")),
            makeAction(UnmountAction, QStringLiteral("Отключить"), "menu_hide",
-                      QStringLiteral("Отключить раздел или подкачку сразу"))});
+                      QStringLiteral("Отключить раздел или подкачку сразу")),
+           nullptr,
+           makeAction(MoveAction, QStringLiteral("Перенести папку сюда…"), "menu_import",
+                      QStringLiteral("Скопировать папку системы (например /home) на раздел и подключать его вместо неё "
+                                     "(в режиме обслуживания)"))});
     m_toolbar->addAction(makeAction(EfiAction, QStringLiteral("Загрузка EFI…"), "info_cpu",
                                     QStringLiteral("Записи загрузки UEFI хоста: порядок, создание, изменение и восстановление")));
+    m_toolbar->addAction(makeAction(AgentAction, QStringLiteral("Режим обслуживания…"), "info_memory",
+                                    QStringLiteral("Перезапустить хост в среду из памяти, где диски не подключены: "
+                                                   "так доступны изменения корня, /usr, /var и других занятых разделов")));
+    // Плашка режима обслуживания: хост работает из памяти, кнопка возвращает его в систему.
+    m_agentBar = new QFrame;
+    static_cast<QFrame *>(m_agentBar)->setFrameShape(QFrame::StyledPanel);
+    auto *agentLayout = new QHBoxLayout(m_agentBar);
+    agentLayout->setContentsMargins(8, 4, 4, 4);
+    m_agentText = new QLabel;
+    m_agentText->setWordWrap(true);
+    m_agentText->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    agentLayout->addWidget(m_agentText, 1);
+    m_agentLeave = new QPushButton(QStringLiteral("Вернуться в систему"));
+    agentLayout->addWidget(m_agentLeave);
+    connect(m_agentLeave, &QPushButton::clicked, this, &PartitionEditorDialog::leaveAgent);
+    m_agentBar->hide();
+    layout->addWidget(m_agentBar);
     layout->addWidget(m_toolbar);
     m_toolbar->installEventFilter(this);
     fitToolbar();
@@ -439,6 +469,7 @@ QWidget *PartitionEditorDialog::buildRight()
     connect(action(TypeAction), &QAction::triggered, this, &PartitionEditorDialog::editTypeFlags);
     connect(action(UuidAction), &QAction::triggered, this, &PartitionEditorDialog::newUuid);
     connect(action(CheckAction), &QAction::triggered, this, &PartitionEditorDialog::checkPartition);
+    connect(action(MoveAction), &QAction::triggered, this, &PartitionEditorDialog::moveFolder);
     connect(action(MountAction), &QAction::triggered, this, &PartitionEditorDialog::mountPartition);
     connect(action(UnmountAction), &QAction::triggered, this, &PartitionEditorDialog::unmountPartition);
     connect(action(TableAction), &QAction::triggered, this, &PartitionEditorDialog::newTable);
@@ -447,6 +478,7 @@ QWidget *PartitionEditorDialog::buildRight()
     connect(action(ApplyAction), &QAction::triggered, this, &PartitionEditorDialog::applyQueue);
     connect(action(RefreshAction), &QAction::triggered, this, &PartitionEditorDialog::startInspect);
     connect(action(EfiAction), &QAction::triggered, this, &PartitionEditorDialog::openEfiBoot);
+    connect(action(AgentAction), &QAction::triggered, this, &PartitionEditorDialog::enterAgent);
 
     m_bar = new PartitionBarWidget;
     m_bar->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -751,6 +783,7 @@ void PartitionEditorDialog::rebuild()
     m_title->setText(m_iid.isEmpty() ? QStringLiteral("Хост не выбран")
                      : hostname.isEmpty() || hostname == host ? QStringLiteral("Хост: %1").arg(host)
                                                               : QStringLiteral("Хост: %1 (%2)").arg(host, hostname));
+    updateAgentBar();
     const QJsonArray disks = m_preview.value(QStringLiteral("disks")).toArray();
     // Выбор, которого больше нет (раздел удалён очередью), переходит на диск.
     if (!m_selected.isEmpty() && diskOf(m_selected).isEmpty())
@@ -959,8 +992,20 @@ void PartitionEditorDialog::updateActions()
     const QString queued = m_ops.isEmpty() ? QString() : QStringLiteral("Сначала примените или очистите очередь");
     set(MountAction, isPart, reason("mount").isEmpty() ? queued : reason("mount"));
     set(UnmountAction, isPart, reason("unmount").isEmpty() ? queued : reason("unmount"));
+    set(MoveAction, isPart, reason("move"));
     set(TableAction, !disk.isEmpty(), str(disk, "table_reason"));
     set(EfiAction, true, QString());
+    const QJsonObject support = m_inspect.value(QStringLiteral("agent_support")).toObject();
+    QString agentReason;
+    if (!m_agents.value(m_iid).isEmpty())
+        agentReason = QStringLiteral("Хост уже в режиме обслуживания");
+    else if (support.isEmpty())
+        agentReason = QStringLiteral("Нет сведений о хосте: обновите разметку");
+    else if (!support.value(QStringLiteral("ok")).toBool())
+        agentReason = str(support, "reason");
+    else if (!m_ops.isEmpty())
+        agentReason = QStringLiteral("Сначала примените или очистите очередь");
+    set(AgentAction, !m_iid.isEmpty(), agentReason);
     set(UndoAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
     set(ClearAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
     const bool ok = m_preview.value(QStringLiteral("ok")).toBool(true);
@@ -980,7 +1025,7 @@ void PartitionEditorDialog::showMenu(const QPoint &globalPos)
     const QList<QList<Action>> groups{{CreateAction, DeleteAction},
                                       {ResizeAction, FormatAction, CheckAction},
                                       {LabelAction, NameAction, TypeAction, UuidAction, TableAction},
-                                      {MountAction, UnmountAction}};
+                                      {MountAction, UnmountAction, MoveAction}};
     for (const QList<Action> &ids : groups) {
         if (!menu.actions().isEmpty() && !menu.actions().constLast()->isSeparator())
             menu.addSeparator();
@@ -1248,6 +1293,39 @@ void PartitionEditorDialog::checkPartition()
         addOperation({{QStringLiteral("op"), QStringLiteral("check")}, {QStringLiteral("part"), str(part, "key")}});
 }
 
+void PartitionEditorDialog::moveFolder()
+{
+    const QJsonObject part = selectedPartition();
+    if (part.isEmpty())
+        return;
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Перенести папку на %1").arg(str(part, "path")));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout;
+    auto *point = new QComboBox;
+    point->setEditable(true);
+    point->addItems({QStringLiteral("/home"), QStringLiteral("/var"), QStringLiteral("/srv"), QStringLiteral("/opt")});
+    form->addRow(QStringLiteral("Папка системы:"), point);
+    layout->addLayout(form);
+    auto *remove = new QCheckBox(QStringLiteral("Удалить прежнюю папку после проверки копии"));
+    layout->addWidget(remove);
+    auto *hint = new HintLabel(QStringLiteral(
+        "Файлы копируются на раздел с владельцами и правами, копия сверяется с папкой, в /etc/fstab появляется "
+        "строка, которая подключает раздел в эту папку. Без отметки прежняя папка остаётся рядом "
+        "(<папка>.dno-old): удалите её, когда проверите систему. Раздел должен быть пустым."));
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted || point->currentText().trimmed().isEmpty())
+        return;
+    addOperation({{QStringLiteral("op"), QStringLiteral("move")}, {QStringLiteral("part"), str(part, "key")},
+                  {QStringLiteral("point"), point->currentText().trimmed()},
+                  {QStringLiteral("remove_old"), remove->isChecked()}});
+}
+
 void PartitionEditorDialog::newTable()
 {
     const QJsonObject disk = diskOf(m_selected);
@@ -1390,6 +1468,7 @@ void PartitionEditorDialog::setRunning(const QString &runId, const QString &acti
     m_runAction = action;
     m_progress->setVisible(!runId.isEmpty());
     updateActions();
+    updateAgentBar();
     if (was != isRunning())
         emit runningChanged(isRunning());
 }
@@ -1420,6 +1499,10 @@ void PartitionEditorDialog::handleEvent(const QString &type, const QJsonObject &
 {
     if (m_efiDialog)
         m_efiDialog->handleEvent(type, data);
+    if (type == QLatin1String("partitions.agent")) {
+        applyAgent(data);
+        return;
+    }
     if (m_runId.isEmpty() || str(data, "client_id") != m_connection->clientId() || str(data, "run_id") != m_runId)
         return;
     if (type == QLatin1String("partitions.state")) {
@@ -1467,6 +1550,17 @@ void PartitionEditorDialog::onFinished(const QJsonObject &data)
         rebuild();
         return;
     }
+    if (action == QLatin1String("agent_enter") || action == QLatin1String("agent_leave")) {
+        const bool enter = action == QLatin1String("agent_enter");
+        m_status->setText(ok ? (enter ? QStringLiteral("Хост в режиме обслуживания: диски не подключены")
+                                      : QStringLiteral("Хост вернулся в систему"))
+                             : QStringLiteral("Ошибка: %1").arg(error));
+        appendLog(m_status->text());
+        rebuild();
+        if (!ok)
+            QMessageBox::warning(this, windowTitleText, error);
+        return;
+    }
     if (action == QLatin1String("apply")) {
         if (ok) {
             m_status->setText(QStringLiteral("Операции выполнены"));
@@ -1510,12 +1604,152 @@ void PartitionEditorDialog::onFinished(const QJsonObject &data)
     }
 }
 
+// --- Режим обслуживания -----------------------------------------------------------------------
+
+void PartitionEditorDialog::applyAgent(const QJsonObject &data)
+{
+    const QString iid = str(data, "iid");
+    if (iid.isEmpty())
+        return;
+    const QString state = str(data, "state");
+    if (state == QLatin1String("off") || state == QLatin1String("failed")) {
+        m_agents.remove(iid);
+        if (iid == m_iid) {
+            const QString text = !str(data, "error").isEmpty() ? QStringLiteral("Режим обслуживания: %1").arg(str(data, "error"))
+                                                                : str(data, "note");
+            if (!text.isEmpty())
+                appendLog(text);
+        }
+    } else {
+        const QString before = str(m_agents.value(iid), "phase");
+        m_agents.insert(iid, data);
+        if (iid == m_iid && !str(data, "phase").isEmpty() && str(data, "phase") != before)
+            appendLog(str(data, "phase"));
+    }
+    updateAgentBar();
+    updateActions();
+}
+
+void PartitionEditorDialog::updateAgentBar()
+{
+    if (!m_agentBar)
+        return;
+    const QJsonObject agent = m_agents.value(m_iid);
+    m_agentBar->setVisible(!agent.isEmpty());
+    if (agent.isEmpty())
+        return;
+    const QString state = str(agent, "state");
+    QString text;
+    if (state == QLatin1String("ready")) {
+        const QDateTime since = QDateTime::fromSecsSinceEpoch(qint64(agent.value(QStringLiteral("since")).toDouble()));
+        text = QStringLiteral("Хост в режиме обслуживания с %1: работает из памяти, диски не подключены. "
+                              "Без связи с ядром он сам вернётся в систему через 30 минут.")
+                   .arg(since.toString(QStringLiteral("HH:mm")));
+    } else if (state == QLatin1String("leaving")) {
+        text = QStringLiteral("Хост возвращается в систему…");
+    } else {
+        text = QStringLiteral("Переход в режим обслуживания: %1…").arg(str(agent, "phase"));
+    }
+    m_agentText->setText(text);
+    m_agentLeave->setEnabled(state == QLatin1String("ready") && !isRunning());
+}
+
+void PartitionEditorDialog::enterAgent()
+{
+    if (m_iid.isEmpty() || isRunning())
+        return;
+    const QJsonObject support = m_inspect.value(QStringLiteral("agent_support")).toObject();
+    const QJsonObject network = support.value(QStringLiteral("network")).toObject();
+    QString method = str(support, "method");
+    const bool installable = !str(support, "install").isEmpty();
+    const QString how = method == QLatin1String("grub")
+                            ? QStringLiteral("одноразовым пунктом меню GRUB (перезагрузка через BIOS/UEFI)")
+                            : QStringLiteral("через kexec (без перезагрузки через BIOS/UEFI, загрузчик не меняется)");
+    QString text = QStringLiteral(
+        "Перевести хост %1 в режим обслуживания?\n\n"
+        "На хосте соберётся образ среды из памяти (его ядро, сеть, sshd и программы работы с дисками), затем хост "
+        "перезапустится в неё %2. Пользователи будут отключены, программы закрыты.\n\n"
+        "В режиме обслуживания диски не подключены: доступны изменения корня, /usr, /var и других занятых разделов. "
+        "Адрес хоста останется прежним (%3). Без связи с ядром 30 минут хост сам вернётся в систему, "
+        "выключение питания тоже возвращает систему.")
+                       .arg(m_names.value(m_iid, m_iid), method.isEmpty() ? QStringLiteral("через kexec") : how,
+                            str(network, "address"));
+    QMessageBox box(QMessageBox::Question, windowTitleText, text, QMessageBox::Yes | QMessageBox::No, this);
+    box.setDefaultButton(QMessageBox::No);
+    box.button(QMessageBox::Yes)->setText(QStringLiteral("Перезапустить"));
+    QCheckBox *install = nullptr;
+    if (installable) {
+        install = new QCheckBox(method.isEmpty() ? QStringLiteral("Установить на хост пакет kexec-tools (нужен для входа)")
+                                                 : QStringLiteral("Установить kexec-tools и войти через kexec"));
+        install->setChecked(method.isEmpty());
+        box.setCheckBox(install);
+    }
+    if (box.exec() != QMessageBox::Yes)
+        return;
+    const bool doInstall = install && install->isChecked();
+    if (method.isEmpty() && !doInstall) {
+        QMessageBox::information(this, windowTitleText,
+                                 QStringLiteral("Без kexec-tools войти нельзя: %1").arg(str(support.value(QStringLiteral("grub")).toObject(), "reason")));
+        return;
+    }
+    startAgent(false, doInstall ? QStringLiteral("kexec") : method, doInstall);
+}
+
+void PartitionEditorDialog::leaveAgent()
+{
+    if (m_iid.isEmpty() || isRunning() || m_agents.value(m_iid).isEmpty())
+        return;
+    if (!m_ops.isEmpty()) {
+        QMessageBox::information(this, windowTitleText, QStringLiteral("Сначала примените или очистите очередь."));
+        return;
+    }
+    if (QMessageBox::question(this, windowTitleText,
+                              QStringLiteral("Перезагрузить хост %1 в систему?").arg(m_names.value(m_iid, m_iid)),
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes)
+        == QMessageBox::Yes)
+        startAgent(true);
+}
+
+bool PartitionEditorDialog::startAgent(bool leave, const QString &method, bool installKexec)
+{
+    if (m_iid.isEmpty() || isRunning())
+        return false;
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    const QString action = leave ? QStringLiteral("agent_leave") : QStringLiteral("agent_enter");
+    QJsonObject body{{QStringLiteral("run_id"), runId}, {QStringLiteral("action"), action}, {QStringLiteral("iid"), m_iid}};
+    if (!leave) {
+        body.insert(QStringLiteral("confirm"), true);
+        if (!method.isEmpty())
+            body.insert(QStringLiteral("method"), method);
+        if (installKexec)
+            body.insert(QStringLiteral("install_kexec"), true);
+    }
+    m_runBody = body;
+    setRunning(runId, action);
+    m_status->setText(leave ? QStringLiteral("Возврат в систему…") : QStringLiteral("Вход в режим обслуживания…"));
+    m_tabs->setCurrentWidget(m_log);
+    appendLog(m_status->text());
+    m_connection->request("POST", QStringLiteral("/partitions/runs"), body, {}, this, [this, runId](const ApiResult &result) {
+        if (result.ok || runId != m_runId)
+            return;
+        setRunning({}, {});
+        m_status->setText(QStringLiteral("Не запущено: %1").arg(result.message));
+        appendLog(m_status->text());
+    });
+    return true;
+}
+
 // --- Закрытие ----------------------------------------------------------------------------------
 
 bool PartitionEditorDialog::confirmClose()
 {
     if (qApp->property("dnoQuitting").toBool())
         return true;
+    if (isRunning() && m_runAction.startsWith(QLatin1String("agent_"))) {
+        return QMessageBox::question(this, windowTitleText,
+                                     QStringLiteral("Хост перезагружается, ядро доведёт переход до конца без окна. Закрыть окно?"),
+                                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+    }
     if (isRunning() && m_runAction == QLatin1String("apply")) {
         return QMessageBox::question(this, windowTitleText,
                                      QStringLiteral("Операции выполняются на хосте и дойдут до конца без окна. Закрыть окно?"),

@@ -188,6 +188,8 @@ class CloneService:
         self._timers: dict[str, threading.Timer] = {}
         # Открытые образы: iid источника -> {path, data, owner, members}.
         self._images: dict[str, dict[str, Any]] = {}
+        # Хост в режиме обслуживания редактора разделов (вход туда - только временным ключом редактора).
+        self.agent_busy: Callable[[str], bool] = lambda _iid: False
 
     # ------------------------------------------------------------------ анализ в памяти
 
@@ -368,6 +370,9 @@ class CloneService:
             if action != "inspect":
                 # Образ-источник не занимается: из одного образа можно разворачивать несколько запусков.
                 lockable = [h for h in run.hosts if not h.iid.startswith("image:")]
+                agents = [h.device.name or h.iid for h in lockable if self.agent_busy(h.iid)]
+                if agents:
+                    raise Busy("Хосты в режиме обслуживания (редактор разделов): " + ", ".join(agents))
                 taken = [h.device.name or h.iid for h in lockable if h.iid in self._busy]
                 if taken:
                     raise Busy("Хосты заняты другой операцией клонирования: " + ", ".join(taken))

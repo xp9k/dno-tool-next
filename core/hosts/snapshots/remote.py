@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from core.commands.device import Device
-from core.commands.executor_base import get_credentials, key_lookup_options
+from core.commands.executor_base import CredentialsResult, get_credentials, key_lookup_options
 from core.commands.sudo_utils import should_use_sudo
 from core.context import CtxTimer
 from core.setup.transport import SetupTransport
@@ -121,10 +121,13 @@ class ConnectSettings:
 class HostConnection:
     """Одно SSH-соединение с хостом; закрытие отменяет команды в пути."""
 
-    def __init__(self, device: Device, settings: ConnectSettings, abort: threading.Event) -> None:
+    def __init__(self, device: Device, settings: ConnectSettings, abort: threading.Event,
+                 login: CredentialsResult | None = None) -> None:
         self.device = device
         self.settings = settings
         self.abort = abort
+        # Вход вместо учётных данных хоста (временный ключ root режима обслуживания): другие ключи не пробуются.
+        self.login = login
         self.ssh = None
         self.root: SetupTransport | None = None
         self.plain: SetupTransport | None = None
@@ -138,7 +141,8 @@ class HostConnection:
 
         if self.abort.is_set():
             raise Aborted()
-        creds = get_credentials(self.device)
+        creds = self.login or get_credentials(self.device)
+        lookup = {"look_for_keys": False, "allow_agent": False} if self.login else key_lookup_options()
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         timer = CtxTimer(30.0, ssh.close)
@@ -154,7 +158,7 @@ class HostConnection:
                 timeout=self.settings.connect_timeout,
                 banner_timeout=self.settings.connect_timeout,
                 auth_timeout=self.settings.auth_timeout,
-                **key_lookup_options(),
+                **lookup,
             )
         except Exception as error:  # noqa: BLE001 - причина входа уходит в окно
             ssh.close()

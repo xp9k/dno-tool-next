@@ -231,6 +231,7 @@ class CoreRuntime:
                                   self._execution_threads, self.has_stream)
         self.partitions = PartitionService(self.hub.publish, self.store.get, self.settings_store.document,
                                            self.has_stream, self.clone.host_busy)
+        self.clone.agent_busy = lambda iid: self.partitions.agents.get(iid) is not None
         self.device_info = DeviceInfoService(self.hub.publish, self.store.get, self.settings_store.raw_document,
                                              lambda: self.credentials.signature("hosts"))
         from core.services.updater import UpdateService

@@ -29,7 +29,13 @@ LIVE_BLOCKED = ("/", "/usr", "/var", "/tmp")
 ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,32}$")
 GUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 HEX_RE = re.compile(r"^(0x)?[0-9A-Fa-f]{1,2}$")
-OPS = ("table", "create", "delete", "resize", "format", "label", "uuid", "check", "name", "type", "flags")
+OPS = ("table", "create", "delete", "resize", "format", "label", "uuid", "check", "name", "type", "flags", "move")
+# Перенос папки системы на раздел: ФС с владельцами и правами Unix.
+MOVE_FSTYPES = ("ext2", "ext3", "ext4", "xfs", "btrfs")
+# Папки, которые нельзя вынести на отдельный раздел: без них система не загрузится или они не на диске.
+MOVE_DENY = ("/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/efi", "/proc",
+             "/sys", "/dev", "/run", "/tmp", "/mnt", "/media", "/lost+found", "/var/run", "/var/lock")
+MOVE_POINT_RE = re.compile(r"^(/[A-Za-z0-9_][A-Za-z0-9._+-]*)+$")
 
 # Возможности ФС: программа создания, метки (любая из), запись метки на смонтированной, увеличение,
 # уменьшение (и можно ли на смонтированной), проверка, новый UUID, наименьший размер.
@@ -193,6 +199,8 @@ class Layout:
 
     def __init__(self, inspect: dict[str, Any]) -> None:
         self.tools: dict[str, Any] = dict(inspect.get("tools") or {})
+        # Режим обслуживания: система не загружена, её папки можно переносить.
+        self.agent = bool(inspect.get("agent"))
         self.disks: list[dict[str, Any]] = []
         for raw in inspect.get("disks") or []:
             disk = {
@@ -412,6 +420,7 @@ class Layout:
         set_("name", "" if table == "gpt" else "Имя раздела есть только у таблицы GPT")
         set_("type", "Тип расширенного раздела не меняется" if part["extended"] else "")
         set_("flags", "Флаги расширенного раздела не меняются" if part["extended"] else "")
+        set_("move", self.move_reason(part))
         if part["new"]:
             set_("mount", "Раздел ещё не создан")
             set_("unmount", "Раздел ещё не создан")
@@ -434,6 +443,21 @@ class Layout:
             else:
                 set_("unmount", "")
         return result
+
+    def move_reason(self, part: dict[str, Any]) -> str:
+        """Почему на раздел нельзя перенести папку системы (пусто - можно)."""
+        if not self.agent:
+            return ("Перенос папки - в режиме обслуживания: на работающей системе файлы меняются "
+                    "во время копирования")
+        if part["extended"] or part["holders"]:
+            return "Раздел используется (LVM, RAID или расширенный раздел)"
+        if part["fstype"] not in MOVE_FSTYPES:
+            return "Нужна ФС %s (сейчас %s)" % (", ".join(MOVE_FSTYPES), part["fstype"] or "нет")
+        if self.mounted(part):
+            return "Раздел подключён"
+        if part["fstab_mount"]:
+            return "Раздел уже подключается в %s по /etc/fstab" % part["fstab_mount"]
+        return ""
 
     # ------------------------------------------------------------------ ответ
 
@@ -624,6 +648,8 @@ def op_delete(layout: Layout, op: dict[str, Any]):
     warnings = []
     if part["fstab_mount"]:
         warnings.append("Строка /etc/fstab для %s будет закомментирована" % part["fstab_mount"])
+    if part["fstype"] == "swap":
+        warnings.append("resume= загрузчика с этим разделом станет noresume: иначе загрузка ждала бы его без срока")
     disk["partitions"].remove(part)
     text = "Удалить раздел %s (%s, %s)" % (part["path"], part["fstype"] or "без ФС", size_text(part["size"]))
     step = {"do": "delete", "disk": disk["path"], "fstab": bool(part["fstab_mount"]), **_ref(part)}
@@ -778,9 +804,44 @@ def op_flags(layout: Layout, op: dict[str, Any]):
     return text, step, []
 
 
+def move_point(value: Any) -> str:
+    """Папка системы для переноса: абсолютный путь без «..», не из MOVE_DENY."""
+    raw = _text(value, "Папка", 256).strip() if isinstance(value, str) else ""
+    point = raw.rstrip("/") or ("/" if raw else "")
+    if point != "/" and (not MOVE_POINT_RE.match(point) or any(p in (".", "..") for p in point.split("/"))):
+        raise ModelError("Папка - абсолютный путь из латинских букв, цифр и знаков ._+- (например /home)")
+    for deny in MOVE_DENY:
+        if point == deny or (deny not in ("/", "/var/run", "/var/lock", "/lost+found") and point.startswith(deny + "/")):
+            raise ModelError("Папку %s нельзя перенести на отдельный раздел: без неё система не загрузится" % point
+                             if deny not in ("/proc", "/sys", "/dev", "/run", "/tmp")
+                             else "%s не лежит на диске" % point)
+    return point
+
+
+def op_move(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "move")
+    point = move_point(op.get("point"))
+    remove_old = op.get("remove_old") is True
+    warnings = []
+    for other_disk in layout.disks:
+        for other in other_disk["partitions"]:
+            if other is not part and other["fstab_mount"] == point:
+                warnings.append("%s сейчас отдельный раздел %s: его строка /etc/fstab будет закомментирована, "
+                                "данные на нём останутся" % (point, other["path"]))
+                other["fstab_mount"] = ""
+    if not warnings:
+        warnings.append("Прежняя папка будет удалена после проверки копии" if remove_old
+                        else "Прежняя папка останется рядом как %s.dno-old" % point)
+    step = {"do": "move", "disk": disk["path"], "point": point, "remove_old": remove_old, **_ref(part)}
+    part["fstab_mount"] = point
+    part["used"] = None
+    return "Перенести %s на %s (%s)" % (point, part["path"], part["fstype"]), step, warnings
+
+
 HANDLERS = {"table": op_table, "create": op_create, "delete": op_delete, "resize": op_resize,
             "format": op_format, "label": op_label, "uuid": op_uuid, "check": op_check, "name": op_name,
-            "type": op_type, "flags": op_flags}
+            "type": op_type, "flags": op_flags, "move": op_move}
 
 
 def rough_text(op: Any) -> str:
@@ -790,7 +851,8 @@ def rough_text(op: Any) -> str:
     target = op.get("part") or op.get("disk") or ""
     names = {"table": "Новая таблица", "create": "Создать раздел", "delete": "Удалить раздел",
              "resize": "Изменить размер", "format": "Форматировать", "label": "Метка ФС", "uuid": "Новый UUID",
-             "check": "Проверить ФС", "name": "Имя раздела", "type": "Тип раздела", "flags": "Флаги"}
+             "check": "Проверить ФС", "name": "Имя раздела", "type": "Тип раздела", "flags": "Флаги",
+             "move": "Перенести папку на"}
     return "%s %s" % (names.get(op.get("op"), "Операция %s" % op.get("op")), target)
 
 

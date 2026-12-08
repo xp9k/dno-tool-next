@@ -8,6 +8,9 @@
 // после предыдущих (POST /partitions/preview), «Применить» выполняет очередь на хосте
 // (/partitions/runs, события partitions.*). Подключение и отключение выполняются сразу.
 // «Загрузка EFI» открывает окно записей загрузки UEFI хоста (EfiBootDialog).
+// «Режим обслуживания» перезапускает хост в среду из памяти (агент ядра, action agent_enter): диски там
+// не подключены, поэтому доступны все действия; плашка над панелью показывает режим и возвращает хост
+// в систему (agent_leave). Состояние режима - событие partitions.agent и GET /partitions/agents.
 // Вид окна - раздел [ui.partition_editor] config.conf.
 
 #include "ui/tools/efiboot.h"
@@ -26,6 +29,7 @@ class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
 class QProgressBar;
+class QPushButton;
 class QSettings;
 class QSplitter;
 class QTabWidget;
@@ -51,7 +55,7 @@ public:
                   ColumnCount };
     enum Action { CreateAction = 0, DeleteAction, ResizeAction, FormatAction, LabelAction, NameAction, TypeAction,
                   UuidAction, CheckAction, MountAction, UnmountAction, TableAction, UndoAction, ClearAction, ApplyAction,
-                  RefreshAction, EfiAction, ActionCount };
+                  RefreshAction, EfiAction, AgentAction, MoveAction, ActionCount };
     static constexpr int KeyRole = Qt::UserRole + 80;
     static constexpr qint64 Mib = 1024 * 1024;
 
@@ -106,6 +110,13 @@ public:
     EfiBootDialog *openEfiBoot();
     EfiBootDialog *efiDialog() const { return m_efiDialog; }
 
+    // Режим обслуживания: сеанс агента хоста (событие partitions.agent), запуск входа и возврата без вопроса.
+    QJsonObject agentOf(const QString &iid) const { return m_agents.value(iid); }
+    void applyAgent(const QJsonObject &data);
+    bool startAgent(bool leave, const QString &method = {}, bool installKexec = false);
+    QWidget *agentBar() const { return m_agentBar; }
+    QPushButton *agentLeaveButton() const { return m_agentLeave; }
+
 signals:
     void runningChanged(bool running);
 
@@ -142,10 +153,14 @@ private:
     void editTypeFlags();
     void newUuid();
     void checkPartition();
+    void moveFolder();
     void mountPartition();
     void unmountPartition();
     void newTable();
     void applyQueue();
+    void enterAgent();
+    void leaveAgent();
+    void updateAgentBar();
 
     CoreConnection *m_connection;
     QSettings *m_settings = nullptr;
@@ -188,6 +203,10 @@ private:
     bool m_syncing = false;
     bool m_embedded = false;
     QPointer<EfiBootDialog> m_efiDialog;
+    QHash<QString, QJsonObject> m_agents;
+    QWidget *m_agentBar = nullptr;
+    QLabel *m_agentText = nullptr;
+    QPushButton *m_agentLeave = nullptr;
 };
 
 } // namespace dno

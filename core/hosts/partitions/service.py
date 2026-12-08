@@ -11,7 +11,10 @@
 - efi_inspect - записи загрузки EFI и файлы разделов EFI (efi-inspect скрипта), ядро помнит их так
   же, как анализ разметки: по ним efi_plan() и efi_rebuild() проверяют и дополняют состояние окна;
 - efi_apply - желаемое состояние записей (efi.plan): свежее чтение записей (изменились после того,
-  что видело окно, - отказ), замок хоста, efi-apply по шагам, затем записи заново.
+  что видело окно, - отказ), замок хоста, efi-apply по шагам, затем записи заново;
+- agent_enter - режим обслуживания (agent.py): проверка хоста, образ агента, вход (kexec или пункт
+  GRUB), ожидание агента, затем анализ; дальше все действия с хостом идут через агент;
+- agent_leave - из агента в систему, ожидание системы, уборка следов входа, затем анализ.
 
 События (у всех client_id, run_id, iid):
 - partitions.state {state, phase} - connecting, inspecting, applying, done, failed;
@@ -19,6 +22,8 @@
 - partitions.inspect {inspect, fingerprint} - анализ хоста;
 - partitions.efi {efi, fingerprint} - записи загрузки EFI хоста;
 - partitions.finished {action, ok, error, done, notes, stale} - итог (последним).
+Без client_id и run_id: partitions.agent {iid, state, phase, method, address, since, error, note} -
+состояние режима обслуживания хоста (agent.py).
 """
 
 from __future__ import annotations
@@ -39,10 +44,11 @@ from core.errors import Busy, Invalid, NotFound
 from core.hosts.clone.remote import Aborted, CloneConnection, ConnectSettings, RemoteError
 from core.hosts.clone.service import Stale
 from core.hosts.partitions import efi, model
+from core.hosts.partitions.agent import AGENT_POLL, AGENT_WINDOW, AgentSession, AgentSessions, new_session
 
 log = logging.getLogger(__name__)
 
-ACTIONS = ("inspect", "apply", "mount", "unmount", "efi_inspect", "efi_apply")
+ACTIONS = ("inspect", "apply", "mount", "unmount", "efi_inspect", "efi_apply", "agent_enter", "agent_leave")
 # Действия только для чтения: не занимают хост и прерываются вместе с окном.
 READ_ACTIONS = ("inspect", "efi_inspect")
 INSPECT_TTL = 30 * 60
@@ -51,7 +57,8 @@ RUN_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
 LEASE_TTL = 24 * 3600
 LABELS = {"inspect": "Анализ разметки", "apply": "Применение операций", "mount": "Подключение раздела",
           "unmount": "Отключение раздела", "efi_inspect": "Чтение записей загрузки EFI",
-          "efi_apply": "Изменение записей загрузки EFI"}
+          "efi_apply": "Изменение записей загрузки EFI", "agent_enter": "Вход в режим обслуживания",
+          "agent_leave": "Возврат в систему"}
 
 
 def _is_node_ref(iid: str) -> bool:
@@ -62,6 +69,14 @@ def _is_node_ref(iid: str) -> bool:
 
 def _encode(data: dict[str, Any]) -> str:
     return base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+
+class _BackInSystem(Exception):
+    """Хост загрузился обратно в систему вместо агента; connection - соединение с системой."""
+
+    def __init__(self, connection: CloneConnection) -> None:
+        super().__init__("back in system")
+        self.connection = connection
 
 
 @dataclass(eq=False)
@@ -94,6 +109,7 @@ class PartitionService:
         self._busy: dict[str, str] = {}
         self._inspections: dict[str, tuple[float, dict[str, Any]]] = {}
         self._efi: dict[str, tuple[float, dict[str, Any]]] = {}
+        self.agents = AgentSessions(publish)
 
     # ------------------------------------------------------------------ анализ в памяти
 
@@ -151,8 +167,14 @@ class PartitionService:
         return result
 
     def busy(self, iid: str) -> bool:
+        """Хост занят запуском редактора или в режиме обслуживания (клонирование его не берёт)."""
         with self._lock:
-            return iid in self._busy
+            if iid in self._busy:
+                return True
+        return self.agents.get(iid) is not None
+
+    def agent_items(self) -> dict[str, Any]:
+        return {"items": self.agents.items()}
 
     def preview(self, body: dict[str, Any]) -> dict[str, Any]:
         iid = body.get("iid")
@@ -227,6 +249,18 @@ class PartitionService:
             if point and (not isinstance(point, str) or not point.startswith("/") or len(point) > 4096
                           or "\n" in point):
                 raise Invalid("Точка подключения - абсолютный путь")
+        elif action == "agent_enter":
+            if body.get("confirm") is not True:
+                raise Invalid("Вход в режим обслуживания нужно подтвердить")
+            if body.get("method", "") not in ("", "kexec", "grub"):
+                raise Invalid("Неизвестный способ входа")
+            if self.agents.get(iid) is not None:
+                raise Invalid("Хост уже в режиме обслуживания")
+        elif action == "agent_leave":
+            if self.agents.get(iid) is None:
+                raise Invalid("Хост не в режиме обслуживания")
+        if action not in ("agent_enter", "agent_leave") and self.agents.moving(iid):
+            raise Busy("Хост перезагружается (режим обслуживания)")
         run = _Run(client_id, run_id, iid, action, device, body)
         with self._lock:
             if run_id in self._runs:
@@ -314,10 +348,12 @@ class PartitionService:
                                   "stale": False}
         try:
             self._state(run, "connecting", "Подключение")
-            connection = CloneConnection(run.device, self._connect_settings(), run.abort)
-            run.connection = connection
-            connection.open()
-            if run.action == "inspect":
+            connection = self._open(run)
+            if run.action == "agent_enter":
+                self._agent_enter(run, connection, result)
+            elif run.action == "agent_leave":
+                self._agent_leave(run, connection, result)
+            elif run.action == "inspect":
                 self._inspect(run, connection)
             elif run.action == "apply":
                 self._apply(run, connection, result)
@@ -347,6 +383,173 @@ class PartitionService:
                 self._runs.pop(run.run_id, None)
                 if self._busy.get(run.iid) == run.run_id:
                     self._busy.pop(run.iid, None)
+
+    def _connection(self, run: _Run, session: AgentSession | None = None) -> CloneConnection:
+        connection = CloneConnection(run.device, self._connect_settings(), run.abort,
+                                     login=session.login() if session is not None else None)
+        run.connection = connection
+        return connection.open()
+
+    def _open(self, run: _Run) -> CloneConnection:
+        """Соединение запуска: с хостом в режиме обслуживания - временным ключом агента. Агент не
+        отвечает, а система отвечает (сторож агента вернул хост сам) - сеанс заканчивается."""
+        session = self.agents.ready(run.iid) if run.action != "agent_enter" else None
+        if session is None:
+            return self._connection(run)
+        try:
+            return self._connection(run, session)
+        except RemoteError as error:
+            try:
+                connection = self._connection(run)
+            except RemoteError:
+                raise error from None
+            status = connection.run_script(["agent-status"], timeout=60)
+            if status.get("agent"):
+                raise error
+            self._agent_gone(session, connection, "Хост вернулся в систему сам (агент долго был без связи)")
+            return connection
+
+    def _agent_gone(self, session: AgentSession, connection: CloneConnection, note: str) -> None:
+        connection.run_quiet(["agent-cleanup", _encode({"op": session.op})], timeout=120)
+        self.agents.drop(session, phase="Хост в системе", note=note)
+
+    @staticmethod
+    def _core_address(connection: CloneConnection) -> str:
+        """Адрес ядра, с которого идёт соединение (маршрут агента к ядру)."""
+        try:
+            return str(connection.ssh.get_transport().sock.getsockname()[0])
+        except Exception:  # noqa: BLE001 - без адреса хост берёт маршрут по умолчанию
+            return ""
+
+    def _agent_enter(self, run: _Run, connection: CloneConnection, result: dict[str, Any]) -> None:
+        self._state(run, "preparing", "Проверка хоста")
+        peer = self._core_address(connection)
+        support = connection.run_script(["agent-support", _encode({"peer": peer})], timeout=120)
+        install = run.body.get("install_kexec") is True
+        method = str(run.body.get("method") or support.get("method") or ("kexec" if install else ""))
+        if not support.get("ok") or not method:
+            raise RemoteError(support.get("reason") or "Режим обслуживания на этом хосте недоступен")
+        # kexec не сработал (хост загрузился обратно в систему) - второй заход через пункт GRUB:
+        # перезагрузка через прошивку сбрасывает оборудование.
+        methods = [method]
+        if method == "kexec" and (support.get("grub") or {}).get("ok"):
+            methods.append("grub")
+        for attempt, current in enumerate(methods):
+            last = attempt == len(methods) - 1
+            back = self._agent_attempt(run, connection, result, current, peer, install and attempt == 0)
+            if back is None:
+                return
+            connection, crash = back
+            text = "Хост загрузился обратно в систему, а не в агент (%s)" % (
+                "kexec" if current == "kexec" else "GRUB")
+            if crash:
+                text += "; сбой ядра агента: " + crash
+            if last:
+                raise RemoteError(text)
+            result["notes"].append(text + ": повтор через пункт GRUB")
+
+    def _agent_attempt(self, run: _Run, connection: CloneConnection, result: dict[str, Any], method: str,
+                       peer: str, install: bool) -> tuple[CloneConnection, str] | None:
+        """Один заход в агент; None - агент на связи, иначе (соединение с системой, сбой ядра агента)."""
+        session = new_session(run.iid, "agent-" + uuid.uuid4().hex[:16], method)
+        self.agents.put(session)
+        entered = False
+        try:
+            self._state(run, "preparing", "Сборка образа агента")
+            self.agents.update(session, phase="Сборка образа агента")
+            port = run.device.port or self._connect_settings().ssh_port
+            reply = connection.run_script(["agent-prepare", _encode({
+                "op": session.op, "pubkey": session.public_key, "method": method, "port": port, "peer": peer,
+                "install_kexec": install})], timeout=3600)
+            network = reply.get("network") or {}
+            session.boot_before = str(reply.get("boot_id") or "")
+            result["notes"].append("Образ агента: %d МиБ, ядро %s, адрес %s" % (
+                int(reply.get("size") or 0) // (1024 * 1024), reply.get("kernel") or "?", network.get("address") or "?"))
+            self._state(run, "rebooting", "Вход в режим обслуживания")
+            connection.run_script(["agent-enter", _encode({"op": session.op})], timeout=60)
+            entered = True
+            self.agents.update(session, state="rebooting", address=str(network.get("address") or ""),
+                               phase="Перезапуск в агент (%s)" % ("kexec" if method == "kexec" else "GRUB"))
+        except Exception as error:
+            if not entered:
+                connection.run_quiet(["agent-cleanup", _encode({"op": session.op})], timeout=120)
+            self.agents.drop(session, state="failed", error=str(error) or type(error).__name__)
+            raise
+        connection.close()
+        try:
+            fresh = self._wait_host(run, session, agent=True)
+        except _BackInSystem as back:
+            reply = back.connection.run_quiet(["agent-cleanup", _encode({"op": session.op})], timeout=120) or {}
+            crash = str((reply or {}).get("crash") or "") if isinstance(reply, dict) else ""
+            self.agents.drop(session, state="failed", error="Хост загрузился обратно в систему")
+            return back.connection, crash
+        if fresh is None:
+            message = ("Хост не вышел на связь в режиме обслуживания за %d мин: без связи он сам вернётся в систему"
+                       " через 30 мин (или после выключения питания)" % (AGENT_WINDOW // 60))
+            self.agents.drop(session, state="failed", error=message)
+            raise RemoteError(message)
+        self.agents.update(session, state="ready", since=time.time(), phase="Агент на связи")
+        self._inspect(run, fresh, "Анализ разметки")
+        return None
+
+    def _agent_leave(self, run: _Run, connection: CloneConnection, result: dict[str, Any]) -> None:
+        session = self.agents.get(run.iid)
+        if session is None:
+            result["notes"].append("Хост уже в системе")
+            self._inspect(run, connection, "Анализ разметки")
+            return
+        self._state(run, "rebooting", "Возврат в систему")
+        self.agents.update(session, state="leaving", phase="Перезагрузка в систему")
+        connection.run_script(["agent-leave"], timeout=60)
+        connection.close()
+        fresh = self._wait_host(run, session, agent=False)
+        if fresh is None:
+            message = "Хост не вернулся в систему за %d мин" % (AGENT_WINDOW // 60)
+            self.agents.drop(session, state="failed", error=message)
+            raise RemoteError(message)
+        self._agent_gone(session, fresh, "")
+        self._inspect(run, fresh, "Анализ разметки")
+
+    def _wait_host(self, run: _Run, session: AgentSession, agent: bool) -> CloneConnection | None:
+        """Ждать агента операции (agent) или систему после него; соединение или None (не дождались).
+        Хост загрузился в систему с новым boot_id вместо агента - _BackInSystem."""
+        deadline = time.monotonic() + AGENT_WINDOW
+        if run.abort.wait(AGENT_POLL):
+            raise Aborted()
+        while time.monotonic() < deadline:
+            connection = None
+            try:
+                connection = self._connection(run, session if agent else None)
+                status = connection.run_script(["agent-status"], timeout=60)
+                mark = status.get("agent") or {}
+                if agent and mark.get("op") == session.op:
+                    session.boot_id = str(status.get("boot_id") or "")
+                    return connection
+                if not agent and not mark:
+                    return connection
+            except (RemoteError, Aborted):
+                if run.abort.is_set():
+                    raise Aborted() from None
+            if agent and connection is not None:
+                connection.close()
+                connection = None
+            if agent:
+                # Ключ агента не подошёл: хост мог загрузиться обратно в систему (сбой ядра агента).
+                try:
+                    connection = self._connection(run)
+                    status = connection.run_script(["agent-status"], timeout=60)
+                    booted = str(status.get("boot_id") or "")
+                    if not status.get("agent") and booted and session.boot_before and booted != session.boot_before:
+                        raise _BackInSystem(connection)
+                except (RemoteError, Aborted):
+                    if run.abort.is_set():
+                        raise Aborted() from None
+            if connection is not None:
+                connection.close()
+            self._state(run, "rebooting", "Ожидание хоста" if agent else "Ожидание системы")
+            if run.abort.wait(AGENT_POLL):
+                raise Aborted()
+        return None
 
     def _inspect(self, run: _Run, connection: CloneConnection, phase: str = "Анализ разметки") -> dict[str, Any]:
         self._state(run, "inspecting", phase)
