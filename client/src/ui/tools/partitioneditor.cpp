@@ -382,14 +382,6 @@ QWidget *PartitionEditorDialog::buildRight()
         }
         m_groups.append({button, members});
     };
-    // «Отменить» - первой, одним значком: последняя операция очереди убирается и с полос.
-    QAction *undo = makeAction(UndoAction, QStringLiteral("Отменить"), "ve_undo",
-                               QStringLiteral("Убрать последнюю операцию из очереди (Ctrl+Z)"));
-    undo->setShortcut(QKeySequence::Undo);
-    undo->setShortcutContext(Qt::WidgetWithChildrenShortcut);
-    addAction(undo);
-    m_toolbar->addAction(undo);
-    m_toolbar->addSeparator();
     m_toolbar->addAction(makeAction(CreateAction, QStringLiteral("Создать"), "menu_new_file",
                                     QStringLiteral("Новый раздел в выбранном свободном месте")));
     m_toolbar->addAction(makeAction(DeleteAction, QStringLiteral("Удалить"), "menu_delete",
@@ -423,6 +415,13 @@ QWidget *PartitionEditorDialog::buildRight()
     m_queueBar = new QToolBar;
     m_queueBar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_queueBar->setIconSize(QSize(16, 16));
+    // «Отменить»: последняя операция очереди убирается и с полос.
+    QAction *undo = makeAction(UndoAction, QStringLiteral("Отменить"), "ve_undo",
+                               QStringLiteral("Убрать последнюю операцию из очереди (Ctrl+Z)"));
+    undo->setShortcut(QKeySequence::Undo);
+    undo->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    addAction(undo);
+    m_queueBar->addAction(undo);
     m_queueBar->addAction(makeAction(ClearAction, QStringLiteral("Очистить"), "menu_uncheck_all",
                                      QStringLiteral("Убрать все операции из очереди")));
     m_queueBar->addAction(makeAction(ApplyAction, QStringLiteral("Применить"), "result_success",
@@ -711,21 +710,14 @@ void PartitionEditorDialog::refreshSelection()
 void PartitionEditorDialog::fitToolbar()
 {
     // Подписи кнопок, пока помещаются; на узком окне или крупном шрифте - только значки (подсказки
-    // остаются), чтобы ничего не уходило в меню переполнения. «Отменить» - всегда значок.
+    // остаются), чтобы ничего не уходило в меню переполнения.
     if (m_fittingToolbar)
         return;
     m_fittingToolbar = true;
-    const auto undoIconOnly = [this] {
-        if (auto *tool = qobject_cast<QToolButton *>(m_toolbar->widgetForAction(action(UndoAction))))
-            tool->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    };
     m_toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    undoIconOnly();
     const int needed = m_toolbar->sizeHint().width();
-    if (m_toolbar->width() < needed) {
+    if (m_toolbar->width() < needed)
         m_toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
-        undoIconOnly();
-    }
     m_fittingToolbar = false;
 }
 
