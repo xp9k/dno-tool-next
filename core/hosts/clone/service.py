@@ -87,6 +87,21 @@ LABELS = {"inspect": "Анализ разметки", "dry_run": "Проверк
           "save_image": "Сохранение образа"}
 
 
+def _measure_rate(host: Any, now: float | None = None) -> None:
+    """Скорость передачи хоста (байт/с): замер не чаще раза в секунду, сглаживание 0,6 / 0,4.
+
+    По ней окно считает скорость и оставшееся время; без неё у строки нет ни того, ни другого.
+    """
+    now = time.monotonic() if now is None else now
+    if not host.rate_at:
+        host.rate_at, host.rate_bytes = now, host.bytes_done
+        return
+    span = now - host.rate_at
+    if span >= 1.0:
+        speed = max(0.0, (host.bytes_done - host.rate_bytes) / span)
+        host.rate = speed if not host.rate else host.rate * 0.6 + speed * 0.4
+        host.rate_at, host.rate_bytes = now, host.bytes_done
+
 def _encode(data: dict[str, Any]) -> str:
     return base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode("ascii")
 
@@ -673,6 +688,7 @@ class CloneService:
         image = run.image
         parts = [s for s in run.sources if s["kind"] == "fs"]
         source.bytes_total = sum(int(s["used"] or 0) for s in parts)
+        source.rate, source.rate_at, source.rate_bytes = 0.0, 0.0, 0
         source.parts = {s["key"]: {"key": s["key"], "state": "queued", "percent": None, "device": s["path"]}
                         for s in run.sources}
         self._emit(run, source, bytes_total=source.bytes_total, bytes_done=0, partitions=list(source.parts.values()))
@@ -711,7 +727,9 @@ class CloneService:
                     source.parts[key].update(percent=round(min(100.0, share), 1))
                     used = int(next(s["used"] for s in parts if s["key"] == key) or 0)
                     source.bytes_done = base + (min(done, total) * used // total if total else 0)
-                    self._emit(run, source, bytes_done=source.bytes_done, partitions=list(source.parts.values()),
+                    _measure_rate(source)
+                    self._emit(run, source, bytes_done=source.bytes_done, rate=round(source.rate),
+                               partitions=list(source.parts.values()),
                                percent=round(source.bytes_done * 100.0 / source.bytes_total, 1)
                                if source.bytes_total else None)
 
@@ -1010,20 +1028,13 @@ class CloneService:
         return ".ssh/authorized_keys" in files
 
     def _progress(self, run: _Run, host: _Host, key: str, done: int, total: int) -> None:
+        """Ход передачи раздела key на хост: объём, скорость, проценты хоста и раздела."""
         source = next(s for s in run.sources if s["key"] == key)
         used = max(1, source["used"])
         current = min(done, used)
         finished = sum(next((s["used"] for s in run.sources if s["key"] == k), 0) for k in host.done_keys)
         host.bytes_done = finished + current
-        now = time.monotonic()
-        if host.rate_at:
-            span = now - host.rate_at
-            if span >= 1.0:
-                speed = (host.bytes_done - host.rate_bytes) / span
-                host.rate = speed if not host.rate else host.rate * 0.6 + speed * 0.4
-                host.rate_at, host.rate_bytes = now, host.bytes_done
-        else:
-            host.rate_at, host.rate_bytes = now, host.bytes_done
+        _measure_rate(host)
         percent = round(min(99.0, host.bytes_done * 100.0 / host.bytes_total), 1) if host.bytes_total else None
         host.parts[key].update(state="transferring", percent=round(min(99.0, current * 100.0 / used), 1))
         self._emit(run, host, state="transferring", phase=f"Передача {key}", percent=percent,
