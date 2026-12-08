@@ -201,6 +201,9 @@ class Layout:
         self.tools: dict[str, Any] = dict(inspect.get("tools") or {})
         # Режим обслуживания: система не загружена, её папки можно переносить.
         self.agent = bool(inspect.get("agent"))
+        # Точки /etc/fstab, чьи разделы очередь уже удалила или отформатировала: точка -> что с ней сделано.
+        # Перенос такой папки скопировал бы пустую папку точки подключения с корня, а не её данные.
+        self.lost: dict[str, str] = {}
         self.disks: list[dict[str, Any]] = []
         for raw in inspect.get("disks") or []:
             disk = {
@@ -647,7 +650,12 @@ def op_delete(layout: Layout, op: dict[str, Any]):
     _need(layout.actions(disk, part), "delete")
     warnings = []
     if part["fstab_mount"]:
-        warnings.append("Строка /etc/fstab для %s будет закомментирована" % part["fstab_mount"])
+        point = part["fstab_mount"]
+        if part["fstype"] != "swap" and point.startswith("/"):
+            warnings.append("Данные %s на этом разделе пропадут, строка /etc/fstab будет закомментирована" % point)
+            layout.lost[point] = "удаляет раздел %s" % part["path"]
+        else:
+            warnings.append("Строка /etc/fstab для %s будет закомментирована" % point)
     if part["fstype"] == "swap":
         warnings.append("resume= загрузчика с этим разделом станет noresume: иначе загрузка ждала бы его без срока")
     disk["partitions"].remove(part)
@@ -716,6 +724,9 @@ def op_format(layout: Layout, op: dict[str, Any]):
     label = _label(fstype, op.get("label"))
     warnings = []
     keep = ""
+    if part["fstab_mount"].startswith("/") and part["fstype"] != "swap":
+        warnings.append("Данные %s на этом разделе пропадут" % part["fstab_mount"])
+        layout.lost[part["fstab_mount"]] = "форматирует раздел %s" % part["path"]
     if part["fstab_mount"] and part["uuid"] and fstype not in ("ntfs", "exfat", ""):
         keep = part["uuid"]
         if fstype != part["fstype"]:
@@ -823,6 +834,10 @@ def op_move(layout: Layout, op: dict[str, Any]):
     _need(layout.actions(disk, part), "move")
     point = move_point(op.get("point"))
     remove_old = op.get("remove_old") is True
+    for lost, what in layout.lost.items():
+        if point == lost or point.startswith(lost.rstrip("/") + "/"):
+            raise ModelError("Данные %s лежали на отдельном разделе, а очередь раньше %s: перенос скопировал бы "
+                             "пустую папку точки подключения. Поставьте перенос до этой операции" % (lost, what))
     warnings = []
     for other_disk in layout.disks:
         for other in other_disk["partitions"]:

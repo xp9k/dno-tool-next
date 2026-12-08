@@ -4261,6 +4261,7 @@ def edit_fstab_comment(ctx, info, device):
     """Строки fstab удаляемого раздела закомментированы: иначе загрузка остановилась бы на нём."""
     points = edit_fstab(ctx, edit_fstab_specs(info, device), lambda m: "# dno-part %s: %s" % (ctx["op"], m.group(0)))
     if points:
+        ctx.setdefault("dropped_points", []).extend(points)
         ctx["notes"].append("Строки /etc/fstab удалённого %s закомментированы: %s" % (device, ", ".join(points)))
 
 
@@ -4831,6 +4832,17 @@ def move_copy(src, dst, total):
     return " ".join(command)
 
 
+def move_dropped_point(text, point):
+    """Строка /etc/fstab точки, закомментированная редактором (её раздел удалён): данных папки на корне нет."""
+    for line in text.splitlines():
+        match = re.match(r"^#\s*dno-part [^:]*:\s*(.*)$", line)
+        if match:
+            file_ = fstab_line_file(match.group(1)).rstrip("/")
+            if file_ and (point == file_ or point.startswith(file_ + "/")):
+                return file_
+    return ""
+
+
 def edit_move(step, ctx, dry):
     """Папка системы переносится на раздел: копия, сверка, строка /etc/fstab, прежняя папка - в сторону."""
     disk, number, device, _sector, _table = edit_locate(step, ctx)
@@ -4866,6 +4878,15 @@ def edit_move(step, ctx, dry):
                 holder = max(parents, key=lambda e: len(e["file"]), default=None)
                 if holder is None:
                     raise OpError("В /etc/fstab нет раздела, на котором лежит %s" % point)
+            dropped = [p for p in ctx.get("dropped_points", [])
+                       if p.startswith("/") and (point == p.rstrip("/") or point.startswith(p.rstrip("/") + "/"))]
+            if own is None and not dropped:
+                gone = move_dropped_point(original, point)
+                dropped = [gone] if gone else []
+            if dropped:
+                raise OpError("Данные %s лежали на отдельном разделе, его строка /etc/fstab закомментирована (раздел "
+                              "удалён): на корне осталась только пустая папка точки подключения. Система не изменена"
+                              % dropped[0])
             entry = own or holder
             source = resolve_spec(entry["spec"])
             if not source:
@@ -4880,6 +4901,9 @@ def edit_move(step, ctx, dry):
                 src = os.path.join(work, "src") + ("" if own else point[len(holder["file"].rstrip("/")):])
             if os.path.islink(src) or not os.path.isdir(src):
                 raise OpError("Папки %s нет в системе" % point)
+            if not [n for n in os.listdir(src) if n != "lost+found"]:
+                raise OpError("Папка %s пуста: переносить нечего. Если её данные лежали на отдельном разделе, "
+                              "этот раздел удалён или отформатирован. Система не изменена" % point)
             dst = os.path.join(work, "dst")
             move_mount(device, fstype, [], dst, ctx)
             extra = [n for n in os.listdir(dst) if n != "lost+found"]
