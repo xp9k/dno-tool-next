@@ -190,6 +190,7 @@ void SnapshotsDialog::buildUi()
     auto *buttons = new QDialogButtonBox;
     QPushButton *close = buttons->addButton(QStringLiteral("Закрыть"), QDialogButtonBox::RejectRole);
     connect(close, &QPushButton::clicked, this, &SnapshotsDialog::reject);
+    m_buttonBox = buttons;
     bottom->addWidget(buttons);
     layout->addLayout(bottom);
 
@@ -878,7 +879,8 @@ void SnapshotsDialog::backupClicked()
     auto *hint = new QLabel(QStringLiteral("Для каждого пользователя создаётся архив "
                                            "<каталог>/<хост>/<пользователь>_<дата>.tar.gz (права, ACL и "
                                            "расширенные атрибуты сохраняются) и рядом описание .json. "
-                                           "Пользователей выбирают в столбце «Пользователи» после «Найти снимки»."));
+                                           "Пользователей выбирают в столбце «Пользователи» после «%1».")
+                                .arg(m_scanButton->text()));
     hint->setWordWrap(true);
     form->addRow(hint);
     auto *buttons = new QDialogButtonBox;
@@ -1328,9 +1330,51 @@ void SnapshotsDialog::closeEvent(QCloseEvent *event)
     event->accept();
 }
 
+void SnapshotsDialog::setMode(Mode mode)
+{
+    m_mode = mode;
+    const bool snapshots = mode != ProfilesMode;
+    const bool profiles = mode != SnapshotsMode;
+    m_snapshotsButton->setVisible(snapshots);
+    m_profilesButton->setVisible(profiles);
+    m_tree->setColumnHidden(FsColumn, !snapshots);
+    m_tree->setColumnHidden(RootColumn, !snapshots);
+    m_tree->setColumnHidden(HomeColumn, !snapshots);
+    m_tree->setColumnHidden(UsersColumn, !profiles);
+    // Поиск один и тот же (снимки и пользователи хоста), подпись - по варианту.
+    if (mode == ProfilesMode) {
+        m_scanButton->setText(QStringLiteral("Найти пользователей"));
+        m_scanButton->setToolTip(QStringLiteral("Показать пользователей отмеченных хостов"));
+    } else {
+        m_scanButton->setText(QStringLiteral("Найти снимки"));
+        m_scanButton->setToolTip(QStringLiteral("Показать снимки / и /home на отмеченных хостах"));
+    }
+    if (!m_running)
+        m_status->setText(QStringLiteral("Отметьте хосты и нажмите «%1»").arg(m_scanButton->text()));
+    setWindowTitle(mode == ProfilesMode    ? QStringLiteral("Снимки ФС: папки пользователей")
+                   : mode == SnapshotsMode ? QStringLiteral("Снимки ФС: снимки / и /home")
+                                           : QStringLiteral("Снимки ФС"));
+}
+
+void SnapshotsDialog::setEmbedded()
+{
+    m_embedded = true;
+    setWindowFlags(Qt::Widget);
+    setWindowState(Qt::WindowNoState);
+    setSizeGripEnabled(false);
+    // Поля даёт окно-владелец.
+    if (layout())
+        layout()->setContentsMargins(0, 0, 0, 0);
+    // QDialog::showEvent иначе двигает виджет, как окно, к центру родителя.
+    setAttribute(Qt::WA_Moved);
+    // «Закрыть» и «Назад» - у окна-владельца, строку состояния оно забирает к себе.
+    m_buttonBox->hide();
+}
+
 void SnapshotsDialog::saveState()
 {
-    m_settings->setValue(QStringLiteral("geometry"), saveGeometry());
+    if (!m_embedded)
+        m_settings->setValue(QStringLiteral("geometry"), saveGeometry());
     m_settings->setValue(QStringLiteral("splitter"), m_splitter->saveState());
     m_settings->setValue(QStringLiteral("header_v2"), m_tree->header()->saveState());
     m_settings->setValue(QStringLiteral("reboot"), m_rebootAction->isChecked());
@@ -1356,6 +1400,9 @@ void SnapshotsDialog::restoreState()
         for (int column = 0; column < 6; ++column)
             header->resizeSection(column, widths[column]);
     }
+    // Скрытые столбцы задаёт вариант окна (setMode), а не сохранённый вид.
+    for (int column = 0; column < ColumnCount; ++column)
+        header->setSectionHidden(column, false);
     m_rebootAction->setChecked(m_settings->value(QStringLiteral("reboot"), true).toBool());
     m_logoutAction->setChecked(m_settings->value(QStringLiteral("logout"), true).toBool());
     QStringList targets;

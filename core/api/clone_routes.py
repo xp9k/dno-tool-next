@@ -9,7 +9,8 @@ from protocol import API_PREFIX
 from protocol.models import CLIENT_ID_HEADER
 
 
-def register_clone_routes(app: FastAPI, runtime, auth: list) -> None:
+def register_clone_routes(app: FastAPI, runtime, auth: list, owner=lambda request: None) -> None:
+    """owner(request) - пользователь программы: файлы образов пишутся и читаются от его имени."""
     def client(request: Request) -> str:
         client_id = (request.headers.get(CLIENT_ID_HEADER) or "").strip()
         if not client_id:
@@ -20,7 +21,15 @@ def register_clone_routes(app: FastAPI, runtime, auth: list) -> None:
 
     @app.post(f"{API_PREFIX}/clone/runs", status_code=202, dependencies=auth)
     def clone_start(request: Request, body: dict) -> dict:
-        return runtime.clone.start(client(request), body)
+        return runtime.clone.start(client(request), body, owner(request))
+
+    @app.post(f"{API_PREFIX}/clone/images/open", dependencies=auth)
+    def clone_image_open(request: Request, body: dict) -> dict:
+        return runtime.clone.open_image(body.get("path"), owner(request))
+
+    @app.post(f"{API_PREFIX}/clone/images/check", dependencies=auth)
+    def clone_image_check(request: Request, body: dict) -> dict:
+        return runtime.clone.check_image_folder(body.get("path"), owner(request))
 
     @app.post(f"{API_PREFIX}/clone/plan", dependencies=auth)
     def clone_plan(body: dict) -> dict:

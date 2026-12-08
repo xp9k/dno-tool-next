@@ -1,7 +1,8 @@
 #pragma once
 
-// «Клонирование разделов»: мастер переноса разделов одного хоста (источник) на много машин
-// (цели). Шаги: источник (дерево с радиокнопками, разметка полосами, выбор разделов), цели и план
+// «Клонирование разделов»: мастер переноса разделов одного хоста или образа (источник) на много машин
+// (цели) и сохранения разделов хоста в образ (папка на этом компьютере). Шаги: источник (дерево с
+// радиокнопками или открытый образ, разметка полосами, выбор разделов, действие), цели и план
 // (дерево с флажками, анализ, раскладка с правкой в ячейках), параметры (путь данных, сжатие, число
 // одновременных целей, подтверждение), выполнение (ход по хостам и разделам с анимацией, журнал).
 // Работу выполняет ядро (`/clone/runs`, `/clone/plan`, события `clone.*`); вид окна и последние
@@ -51,6 +52,8 @@ class CloneWizardDialog : public QDialog
 
 public:
     enum Page { SourcePage = 0, TargetsPage, OptionsPage, RunPage, PageCount };
+    // Вариант мастера: выбор на шаге «Источник» или заданный заранее (строки выбора источника и действия скрыты).
+    enum Variant { AnyVariant = 0, HostToHosts, HostToImage, ImageToHosts };
     enum PartColumn { PartNameColumn = 0, PartFsColumn, PartLabelColumn, PartMountColumn, PartSizeColumn, PartUsedColumn,
                       PartMethodColumn, PartStateColumn, PartColumnCount };
     enum TargetColumn { TargetHostColumn = 0 };
@@ -76,11 +79,20 @@ public:
     CloneWizardDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
 
     void handleEvent(const QString &type, const QJsonObject &data);
+    void setVariant(Variant variant);
+    Variant variant() const { return m_variant; }
+    // Окно внутри другого окна («Снимки и клонирование»): дочерний виджет, свою геометрию не хранит.
+    void setEmbedded();
 
     int currentPage() const;
     // Переход на шаг без проверки (снимки руководства, тесты).
     void setPage(int page);
     bool canGoNext() const;
+    // Шаги вперёд и назад, как кнопки мастера (их вызывает и окно-владелец со своими кнопками).
+    void goNext();
+    void goBack();
+    // «Закрыть» доступна: во время проверки и переноса окно закрывается только через «Прервать».
+    bool closeAllowed() const { return m_closeAllowed; }
 
     DeviceTreeView *sourceTree() const { return m_sourceTree; }
     DeviceTreeView *targetTree() const { return m_targetTree; }
@@ -108,6 +120,11 @@ public:
     QRadioButton *relayRadio() const { return m_relay; }
     QRadioButton *directRadio() const { return m_direct; }
     QPlainTextEdit *log() const { return m_log; }
+    QRadioButton *imageSourceRadio() const { return m_fromImage; }
+    QRadioButton *saveImageRadio() const { return m_toImage; }
+    QLineEdit *savePathEdit() const { return m_savePath; }
+    QLineEdit *saveNameEdit() const { return m_saveName; }
+    HintLabel *saveHint() const { return m_saveHint; }
     QLabel *status() const { return m_status; }
     QTextBrowser *summary() const { return m_summary; }
 
@@ -116,6 +133,15 @@ public:
     void applyPlan(const QJsonObject &plan);
     bool hasInspect(const QString &iid) const { return m_inspects.contains(iid); }
     const ClonePlan &plan() const { return m_plan; }
+    // Открытый образ как источник (ответ /clone/images/open; тесты - без ядра).
+    void applyImage(const QJsonObject &summary);
+    // Источник - образ; действие - сохранить образ (только с хоста).
+    bool imageSource() const;
+    bool saveMode() const;
+    // Итог проверки папки нового образа (ответ /clone/images/check).
+    void setSaveFolderState(bool ok, const QString &text, bool error);
+    // Запуск сохранения образа без вопросов.
+    bool startSave();
 
     QString sourceIid() const;
     QStringList selectedPartitions() const;
@@ -142,6 +168,10 @@ public:
     bool startRun(const QString &action);
     void requestPlan();
 
+signals:
+    // Сменились шаг или состояние кнопок «Назад», «Далее», «Закрыть».
+    void navigationChanged();
+
 public slots:
     void reject() override;
 
@@ -157,10 +187,11 @@ private:
     void restoreState();
     void saveState();
     bool confirmClose();
-    void goNext();
-    void goBack();
     void updateNavigation();
     void sourceChanged();
+    void sourceModeChanged();
+    void openImage(const QString &path = {});
+    void checkSaveFolder();
     void refreshSource();
     void updateSourceSelection();
     void refreshTargets();
@@ -200,6 +231,25 @@ private:
     QTreeWidget *m_parts = nullptr;
     HintLabel *m_sourceHint = nullptr;
     QTimer *m_sourceTimer = nullptr;
+    QWidget *m_sourceLeft = nullptr;
+    HintLabel *m_sourceIntro = nullptr;
+    QLabel *m_fromLabel = nullptr;
+    QLabel *m_toLabel = nullptr;
+    QRadioButton *m_fromHost = nullptr;
+    QRadioButton *m_fromImage = nullptr;
+    QLineEdit *m_imagePath = nullptr;
+    QPushButton *m_openImage = nullptr;
+    QRadioButton *m_toTargets = nullptr;
+    QRadioButton *m_toImage = nullptr;
+    QWidget *m_saveRow = nullptr;
+    QLineEdit *m_savePath = nullptr;
+    QLineEdit *m_saveName = nullptr;
+    QPushButton *m_browseSave = nullptr;
+    HintLabel *m_saveHint = nullptr;
+    QTimer *m_saveTimer = nullptr;
+    QString m_imageId;
+    bool m_saveFolderOk = false;
+    int m_saveCheckSeq = 0;
 
     QSplitter *m_targetSplitter = nullptr;
     DeviceTreeView *m_targetTree = nullptr;
@@ -218,6 +268,8 @@ private:
     QSlider *m_parallel = nullptr;
     QLabel *m_parallelValue = nullptr;
     QCheckBox *m_screen = nullptr;
+    QWidget *m_pathGroup = nullptr;
+    QWidget *m_targetOptions = nullptr;
     QTextBrowser *m_summary = nullptr;
     QCheckBox *m_confirm = nullptr;
     QCheckBox *m_reboot = nullptr;
@@ -251,6 +303,9 @@ private:
     bool m_running = false;
     bool m_finished = false;
     bool m_closing = false;
+    bool m_embedded = false;
+    bool m_closeAllowed = true;
+    Variant m_variant = AnyVariant;
     QHash<QString, QTreeWidgetItem *> m_runItems;
     QHash<QString, QHash<QString, QTreeWidgetItem *>> m_runParts;
     QHash<QString, QJsonObject> m_runStates;

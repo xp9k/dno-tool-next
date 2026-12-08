@@ -127,12 +127,19 @@ class SnapshotsDialog : public QDialog
 
 public:
     enum Column { HostColumn = 0, FsColumn, RootColumn, HomeColumn, UsersColumn, ProgressColumn, StateColumn, ColumnCount };
+    // Вариант окна: всё сразу, только снимки / и /home, только папки пользователей.
+    enum Mode { AllMode = 0, SnapshotsMode, ProfilesMode };
     static constexpr int ChoiceRole = Qt::UserRole + 60;
     static constexpr int ProgressRole = Qt::UserRole + 61;
 
     SnapshotsDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
 
     void handleEvent(const QString &type, const QJsonObject &data);
+    // Скрывает меню и столбцы другого варианта.
+    void setMode(Mode mode);
+    Mode mode() const { return m_mode; }
+    // Окно внутри другого окна («Снимки и клонирование»): дочерний виджет, свою геометрию не хранит.
+    void setEmbedded();
     // Действие по отмеченным хостам без окон подтверждения (их показывают кнопки):
     // scan, create {name, comment, targets}, restore {reboot, logout}, delete, backup {directory, skip_cache},
     // deploy {archive, user, mode, force, logout}, skel {archive, mode}. false - нечего запускать.
@@ -227,6 +234,7 @@ private:
     QAction *m_deployAction = nullptr;
     QProgressBar *m_progress = nullptr;
     QLabel *m_status = nullptr;
+    QWidget *m_buttonBox = nullptr;
     QPlainTextEdit *m_log = nullptr;
 
     QHash<QString, SnapshotHost> m_hosts;
@@ -241,6 +249,8 @@ private:
     bool m_running = false;
     bool m_syncing = false;
     bool m_closing = false;
+    bool m_embedded = false;
+    Mode m_mode = AllMode;
     QStringList m_createTargets{QStringLiteral("root")};
 };
 

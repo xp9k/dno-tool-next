@@ -50,6 +50,7 @@ class FFmpegDialog;
 class DiagnosticsDialog;
 class SnapshotsDialog;
 class CloneWizardDialog;
+class DiskToolsDialog;
 class DeviceTreeToolbar;
 class DeviceTreeView;
 class FeatureToolbar;
@@ -188,10 +189,12 @@ public:
     AboutDialog *openAbout(bool modal = true);
     FFmpegDialog *openFFmpeg(bool modal = true);
     DiagnosticsDialog *openDiagnostics(bool modal = true);
-    // «Снимки ФС»: снимки корня и /home отмеченных хостов.
-    SnapshotsDialog *openSnapshots(bool modal = false);
-    // «Клонирование разделов»: мастер переноса разделов источника на много машин; окно одно.
-    CloneWizardDialog *openCloneWizard(bool modal = false);
+    // «Снимки и клонирование»: первая страница - выбор инструмента и варианта (снимки ФС, папки
+    // пользователей, клонирование разделов с хоста на хосты, в образ, из образа); окно одно.
+    DiskToolsDialog *openDiskTools(bool modal = false);
+    // То же окно сразу с инструментом: снимки / и /home; мастер клонирования с хоста на хосты.
+    SnapshotsDialog *openSnapshots();
+    CloneWizardDialog *openCloneWizard();
     // «Обмен файлами»: модальное окно SFTP-командера; события sftp.* и terminal.* - ему.
     // modal = false - окно без ожидания (снимок окна): удаляется при закрытии.
     void openSftp(const QString &iid, bool modal = true);
@@ -327,8 +330,7 @@ private:
     QSet<QString> m_portWarnings;
     QPointer<FFmpegDialog> m_ffmpeg;
     QPointer<DiagnosticsDialog> m_diagnostics;
-    QPointer<SnapshotsDialog> m_snapshots;
-    QPointer<CloneWizardDialog> m_clone;
+    QPointer<DiskToolsDialog> m_diskTools;
     bool m_veyonAvailable = false;
     QTimer m_veyonStatusTimer;
     QAction *m_customCommandAction = nullptr;

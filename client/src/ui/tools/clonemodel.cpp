@@ -155,7 +155,8 @@ qint64 CloneInspect::freeBytes() const
 
 bool ClonePlanRow::active() const
 {
-    return action == QLatin1String("replace") || action == QLatin1String("free") || action == QLatin1String("shrink");
+    return action == QLatin1String("replace") || action == QLatin1String("free") || action == QLatin1String("shrink")
+           || action == QLatin1String("merge");
 }
 
 const ClonePlanTarget *ClonePlan::target(const QString &iid) const
@@ -242,6 +243,7 @@ ClonePlan parseClonePlan(const QJsonObject &data)
             row.disk = str(r, "disk");
             row.mount = str(r, "mount");
             row.targetMount = str(r, "target_mount");
+            row.targetFstype = str(r, "target_fstype");
             row.reason = str(r, "reason");
             row.shrink = str(r, "shrink");
             row.shrinkUnmount = strings(r.value(QStringLiteral("shrink_unmount")));
@@ -285,6 +287,8 @@ QString cloneMethodText(const QString &method)
         return QStringLiteral("Монтирование для чтения");
     if (method == QLatin1String("image"))
         return QStringLiteral("Образ раздела целиком");
+    if (method == QLatin1String("file"))
+        return QStringLiteral("Файлы из образа");
     return method;
 }
 
@@ -296,6 +300,8 @@ QString cloneActionText(const ClonePlanRow &row)
         return QStringLiteral("Создать на %1").arg(row.disk);
     if (row.action == QLatin1String("shrink"))
         return QStringLiteral("Взять у %1").arg(row.shrink);
+    if (row.action == QLatin1String("merge"))
+        return QStringLiteral("Скопировать файлы в %1").arg(row.device);
     if (row.action == QLatin1String("skip"))
         return QStringLiteral("Не переносить");
     return QStringLiteral("Нет места");
@@ -360,12 +366,15 @@ QList<PartitionDisk> clonePlanBars(const CloneInspect &inspect, const ClonePlanT
         bar.size = disk.size;
         QList<const ClonePlanRow *> created;
         QHash<QString, const ClonePlanRow *> replaced;
+        QHash<QString, const ClonePlanRow *> merged;
         QHash<QString, qint64> shrunk;
         if (plan) {
             for (const ClonePlanRow &row : plan->rows) {
                 if (!row.active())
                     continue;
-                if (row.action == QLatin1String("replace")) {
+                if (row.action == QLatin1String("merge")) {
+                    merged.insert(row.device, &row);
+                } else if (row.action == QLatin1String("replace")) {
                     replaced.insert(row.device, &row);
                 } else if (row.disk == disk.path) {
                     created.append(&row);
@@ -390,6 +399,13 @@ QList<PartitionDisk> clonePlanBars(const CloneInspect &inspect, const ClonePlanT
                     segment.text += QStringLiteral(" ") + row->targetMount;
                 segment.toolTip = QStringLiteral("%1\nБудет заменён разделом %2%3: прежние данные уничтожаются")
                                       .arg(part.path, row->key, row->image ? QStringLiteral(" (образом)") : QString());
+                for (const QString &warning : row->warnings)
+                    segment.toolTip += QLatin1Char('\n') + warning;
+                segment.selected = row->key == currentKey;
+            }
+            if (const ClonePlanRow *row = merged.value(part.path)) {
+                segment.text = QStringLiteral("%1 + %2").arg(cloneShortName(part.path), cloneShortName(row->key));
+                segment.toolTip += QStringLiteral("\nСюда скопируются файлы %1: раздел не очищается").arg(row->key);
                 for (const QString &warning : row->warnings)
                     segment.toolTip += QLatin1Char('\n') + warning;
                 segment.selected = row->key == currentKey;
@@ -453,7 +469,7 @@ QList<PartitionDisk> cloneCurrentBars(const CloneInspect &inspect, const ClonePl
     QHash<QString, QList<const ClonePlanRow *>> shrunk;
     if (plan) {
         for (const ClonePlanRow &row : plan->rows) {
-            if (row.action == QLatin1String("replace"))
+            if (row.action == QLatin1String("replace") || row.action == QLatin1String("merge"))
                 replaced.insert(row.device, &row);
             else if (row.action == QLatin1String("shrink"))
                 shrunk[row.shrink].append(&row);
@@ -469,9 +485,11 @@ QList<PartitionDisk> cloneCurrentBars(const CloneInspect &inspect, const ClonePl
                 continue;
             PartitionSegment segment = partitionSegment(part);
             if (const ClonePlanRow *row = replaced.value(part.path)) {
-                segment.replaced = true;
+                const bool merge = row->action == QLatin1String("merge");
+                segment.replaced = !merge;
                 segment.selected = row->key == currentKey;
-                segment.toolTip += QStringLiteral("\nБудет заменён разделом %1").arg(row->key);
+                segment.toolTip += merge ? QStringLiteral("\nСюда скопируются файлы %1").arg(row->key)
+                                         : QStringLiteral("\nБудет заменён разделом %1").arg(row->key);
             }
             for (const ClonePlanRow *row : shrunk.value(part.path)) {
                 segment.selected = segment.selected || row->key == currentKey;

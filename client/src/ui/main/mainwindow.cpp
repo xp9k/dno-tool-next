@@ -44,6 +44,7 @@
 #include "ui/cameras/camerasettings.h"
 #include "ui/tools/diagnostics.h"
 #include "ui/tools/clonewizard.h"
+#include "ui/tools/disktools.h"
 #include "ui/tools/snapshots.h"
 #include "ui/main/hostinfo.h"
 #include "ui/settings/nodesettings.h"
@@ -429,10 +430,8 @@ void MainWindow::setupMenu()
             [this] { openCameras(); });
     connect(add(tools, QStringLiteral("menu_topology"), QStringLiteral("Карта сети")), &QAction::triggered, this,
             [this] { openTopology(); });
-    connect(add(tools, QStringLiteral("menu_archive"), QStringLiteral("Снимки ФС")), &QAction::triggered, this,
-            [this] { openSnapshots(); });
-    connect(add(tools, QStringLiteral("info_disk"), QStringLiteral("Клонирование разделов")), &QAction::triggered, this,
-            [this] { openCloneWizard(); });
+    connect(add(tools, QStringLiteral("menu_archive"), QStringLiteral("Снимки и клонирование")), &QAction::triggered, this,
+            [this] { openDiskTools(); });
 
     QMenu *help = m_menuBar->addMenu(QStringLiteral("❓ Помощь"));
     help->setToolTipsVisible(true);
@@ -1222,17 +1221,19 @@ RemoteRecordingDialog *MainWindow::openRemoteRecording(const QString &iid)
     return dialog;
 }
 
-SnapshotsDialog *MainWindow::openSnapshots(bool modal)
+DiskToolsDialog *MainWindow::openDiskTools(bool modal)
 {
     // Окно одно: повторный вызов поднимает открытое.
-    if (m_snapshots) {
-        m_snapshots->raise();
-        m_snapshots->activateWindow();
-        return m_snapshots;
+    if (m_diskTools) {
+        m_diskTools->raise();
+        m_diskTools->activateWindow();
+        return m_diskTools;
     }
-    auto *dialog = new SnapshotsDialog(m_connection, m_tree->toApiTree(), this);
+    auto *dialog = new DiskToolsDialog(m_connection, m_tree->toApiTree(), this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    m_snapshots = dialog;
+    // Инструмент получает дерево хостов на момент своего открытия.
+    dialog->setTreeProvider([this] { return m_tree->toApiTree(); });
+    m_diskTools = dialog;
     if (modal) {
         dialog->exec();
         return nullptr;
@@ -1241,23 +1242,16 @@ SnapshotsDialog *MainWindow::openSnapshots(bool modal)
     return dialog;
 }
 
-CloneWizardDialog *MainWindow::openCloneWizard(bool modal)
+SnapshotsDialog *MainWindow::openSnapshots()
 {
-    // Окно одно: повторный вызов поднимает открытое.
-    if (m_clone) {
-        m_clone->raise();
-        m_clone->activateWindow();
-        return m_clone;
-    }
-    auto *dialog = new CloneWizardDialog(m_connection, m_tree->toApiTree(), this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    m_clone = dialog;
-    if (modal) {
-        dialog->exec();
-        return nullptr;
-    }
-    dialog->show();
-    return dialog;
+    DiskToolsDialog *tools = openDiskTools();
+    return tools ? tools->openSnapshots() : nullptr;
+}
+
+CloneWizardDialog *MainWindow::openCloneWizard()
+{
+    DiskToolsDialog *tools = openDiskTools();
+    return tools ? tools->openClone() : nullptr;
 }
 
 DiagnosticsDialog *MainWindow::openDiagnostics(bool modal)
@@ -1625,12 +1619,9 @@ void MainWindow::onEvent(const QJsonObject &event)
     } else if (type.startsWith(QLatin1String("diagnostics."))) {
         if (m_diagnostics)
             m_diagnostics->handleEvent(type, data);
-    } else if (type.startsWith(QLatin1String("snapshots."))) {
-        if (m_snapshots)
-            m_snapshots->handleEvent(type, data);
-    } else if (type.startsWith(QLatin1String("clone."))) {
-        if (m_clone)
-            m_clone->handleEvent(type, data);
+    } else if (type.startsWith(QLatin1String("snapshots.")) || type.startsWith(QLatin1String("clone."))) {
+        if (m_diskTools)
+            m_diskTools->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("pinger."))) {
         if (m_pinger)
             m_pinger->handleEvent(type, data);

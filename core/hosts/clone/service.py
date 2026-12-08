@@ -4,7 +4,14 @@
 - inspect - анализ разметки хостов (источник или цели), результат хранится в ядре INSPECT_TTL секунд;
 - dry_run - проверка без изменений: свежий анализ целей, сверка с планом, команды разметки в журнал;
 - clone - перенос: цели волнами по options.parallel (1, 2, 4, 8, 16), в волне разметка целей,
-  затем поток каждого раздела источника сразу на все цели волны, затем fstab целей.
+  затем поток каждого раздела источника сразу на все цели волны, затем fstab целей;
+- save_image - образ: потоки выбранных разделов источника в файлы папки на компьютере ядра
+  (images.py), описание образа последним.
+
+Источник - хост или открытый образ (iid "image:<...>", open_image): тогда потоки разделов читаются
+из файлов образа и идут целям через ядро. Формат потока раздела (format): tar, образ раздела или
+кадры btrfs (подтома через btrfs send), если источник btrfs с подтомами и у всех целей волны есть
+btrfs-progs (а копирование файлов - в btrfs).
 
 Путь данных (options.transport): relay - поток источника идёт через ядро и раздаётся целям
 (pump.py), direct - источник сам передаёт целям по SSH с временным ключом root, который ядро
@@ -22,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import threading
 import time
@@ -32,12 +40,15 @@ from typing import Any, Callable
 from core.commands.device import Device
 from core.context import CtxThread, CtxTimer
 from core.errors import Busy, CoreError, Invalid, NotFound
-from core.hosts.clone import keys, plan as planner
+from core.hosts.clone import images, keys, plan as planner
 from core.hosts.clone.pump import relay
 from core.hosts.clone.remote import Aborted, CloneConnection, ConnectSettings, RemoteError
 from core.services.pools import TrackedThreadPoolExecutor
 
-ACTIONS = ("inspect", "dry_run", "clone")
+log = logging.getLogger(__name__)
+
+ACTIONS = ("inspect", "dry_run", "clone", "save_image")
+ACTIVE = planner.ACTIVE
 TRANSPORTS = ("relay", "direct")
 # Целей в волне: от 1 до PARALLEL_MAX.
 PARALLEL_MAX = 32
@@ -61,7 +72,8 @@ class Stale(CoreError):
     status = 409
 
 
-LABELS = {"inspect": "Анализ разметки", "dry_run": "Проверка клонирования", "clone": "Клонирование разделов"}
+LABELS = {"inspect": "Анализ разметки", "dry_run": "Проверка клонирования", "clone": "Клонирование разделов",
+          "save_image": "Сохранение образа"}
 
 
 def _encode(data: dict[str, Any]) -> str:
@@ -130,6 +142,8 @@ class _Run:
     thread: threading.Thread | None = None
     pool: TrackedThreadPoolExecutor | None = None
     finished: bool = False
+    # Образ: источник (развёртывание) или приёмник (save_image) - {folder, data, owner, created, name}.
+    image: dict[str, Any] | None = None
 
 
 class CloneService:
@@ -146,6 +160,8 @@ class CloneService:
         self._busy: dict[str, str] = {}
         self._inspections: dict[str, tuple[float, dict[str, Any]]] = {}
         self._timers: dict[str, threading.Timer] = {}
+        # Открытые образы: iid источника -> (папка, описание, владелец).
+        self._images: dict[str, tuple[Any, dict[str, Any], Any]] = {}
 
     # ------------------------------------------------------------------ анализ в памяти
 
@@ -154,11 +170,38 @@ class CloneService:
             self._inspections[iid] = (time.monotonic(), data)
 
     def inspection(self, iid: str) -> dict[str, Any]:
+        if isinstance(iid, str) and iid.startswith("image:"):
+            with self._lock:
+                opened = self._images.get(iid)
+            if opened is None:
+                raise Stale("Образ не открыт: откройте его заново")
+            return images.image_inspect(opened[1])
         with self._lock:
             entry = self._inspections.get(iid)
         if entry is None or time.monotonic() - entry[0] > INSPECT_TTL:
             raise Stale("Анализ разметки устарел или не выполнялся: повторите анализ")
         return entry[1]
+
+    # ------------------------------------------------------------------ образы
+
+    def open_image(self, path: Any, owner: Any = None) -> dict[str, Any]:
+        """Прочитать образ из папки и запомнить его как источник; ответ - сведения и анализ для окна."""
+        folder, data = images.read_manifest(path, owner)
+        summary = images.image_summary(folder, data)
+        with self._lock:
+            self._images[summary["id"]] = (folder, data, owner)
+        return summary
+
+    @staticmethod
+    def check_image_folder(path: Any, owner: Any = None) -> dict[str, Any]:
+        return images.check_folder(path, owner)
+
+    def _image_source(self, iid: str) -> tuple[Any, dict[str, Any], Any]:
+        with self._lock:
+            opened = self._images.get(iid)
+        if opened is None:
+            raise Stale("Образ не открыт: откройте его заново")
+        return opened
 
     def _device(self, iid: str) -> Device:
         if not isinstance(iid, str) or not iid:
@@ -212,7 +255,7 @@ class CloneService:
         items = []
         for iid in targets:
             rows = plans[iid]
-            active = [r for r in rows if r["action"] in ("replace", "free", "shrink")]
+            active = [r for r in rows if r["action"] in ACTIVE]
             reason = "" if active else "Ни один раздел не помещается на цель" if any(
                 r["action"] == "none" for r in rows) else "Ничего не переносится"
             items.append({"iid": iid, "rows": rows, "ok_rows": len(active), "reason": reason})
@@ -220,7 +263,7 @@ class CloneService:
 
     # ------------------------------------------------------------------ запуск
 
-    def start(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    def start(self, client_id: str, body: dict[str, Any], owner: Any = None) -> dict[str, Any]:
         run_id = str(body.get("run_id") or "")
         action = str(body.get("action") or "")
         if not RUN_ID_RE.match(run_id):
@@ -239,11 +282,20 @@ class CloneService:
                     continue
                 hosts.append(_Host(iid, self._device(iid), "inspect"))
             run = _Run(client_id, run_id, action, hosts, options)
+        elif action == "save_image":
+            run = self._save_run(client_id, run_id, body, options, owner)
         else:
             source_iid, partitions, targets, pins, allow_reboot = self._selection(body)
             if not targets:
                 raise Invalid("Не выбраны цели")
-            source_host = _Host(source_iid, self._device(source_iid), "source")
+            image = None
+            if source_iid.startswith("image:"):
+                folder, data, image_owner = self._image_source(source_iid)
+                image = {"folder": folder, "data": data, "owner": image_owner}
+                name = data.get("name") or folder.name
+                source_host = _Host(source_iid, Device(iid=source_iid, name=f"Образ {name}", host=str(folder)), "source")
+            else:
+                source_host = _Host(source_iid, self._device(source_iid), "source")
             target_hosts = [_Host(iid, self._device(iid), "target") for iid in targets]
             result, sources, plans, inspects, source_inspect = self._compute(source_iid, partitions, targets, pins,
                                                                              allow_reboot)
@@ -257,16 +309,18 @@ class CloneService:
                 host.inspect = inspects[host.iid]
             source_host.inspect = source_inspect
             hosts = target_hosts if action == "dry_run" else [source_host] + target_hosts
-            run = _Run(client_id, run_id, action, hosts, options, source=source_host, sources=sources)
+            run = _Run(client_id, run_id, action, hosts, options, source=source_host, sources=sources, image=image)
             run.op = uuid.uuid4().hex[:16]
         with self._lock:
             if run_id in self._runs:
                 raise Invalid("Запуск с таким номером уже идёт")
             if action != "inspect":
-                taken = [h.device.name or h.iid for h in run.hosts if h.iid in self._busy]
+                # Образ-источник не занимается: из одного образа можно разворачивать несколько запусков.
+                lockable = [h for h in run.hosts if not h.iid.startswith("image:")]
+                taken = [h.device.name or h.iid for h in lockable if h.iid in self._busy]
                 if taken:
                     raise Busy("Хосты заняты другой операцией клонирования: " + ", ".join(taken))
-                for host in run.hosts:
+                for host in lockable:
                     self._busy[host.iid] = run_id
             self._runs[run_id] = run
         for host in run.hosts:
@@ -276,12 +330,52 @@ class CloneService:
         run.thread.start()
         return {"run_id": run_id, "hosts": len(run.hosts), "op": run.op}
 
+    def _save_run(self, client_id: str, run_id: str, body: dict[str, Any], options: dict[str, Any],
+                  owner: Any) -> _Run:
+        """Запуск сохранения образа: источник - хост, разделы, папка (новая или пустая) и имя."""
+        source_iid = body.get("source")
+        partitions = body.get("partitions")
+        target = body.get("image")
+        if not isinstance(source_iid, str) or not source_iid or source_iid.startswith("image:"):
+            raise Invalid("Источник образа - хост")
+        if not isinstance(partitions, list) or not partitions or any(
+                not isinstance(p, dict) or not isinstance(p.get("key"), str) for p in partitions):
+            raise Invalid("Не выбраны разделы")
+        if not isinstance(target, dict):
+            raise Invalid("image - объект {path, name}")
+        name = target.get("name") or ""
+        if not isinstance(name, str) or len(name) > 200:
+            raise Invalid("Имя образа - строка до 200 символов")
+        source_inspect = self.inspection(source_iid)
+        try:
+            sources = planner.source_rows(source_inspect, partitions)
+        except ValueError as error:
+            raise Invalid(str(error)) from None
+        if not any(s["kind"] == "fs" for s in sources):
+            raise Invalid("Не выбраны разделы с данными")
+        source_host = _Host(source_iid, self._device(source_iid), "source")
+        source_host.inspect = source_inspect
+        state = images.check_folder(target.get("path"), owner)
+        if not state["ok"]:
+            raise Invalid(state["reason"])
+        folder = images.folder_path(target.get("path"))
+        image = {"folder": folder, "owner": owner, "created": False, "name": name.strip() or folder.name, "files": []}
+        run = _Run(client_id, run_id, "save_image", [source_host], options, source=source_host, sources=sources,
+                   image=image)
+        run.op = uuid.uuid4().hex[:16]
+        return run
+
     @staticmethod
     def _options(action: str, options: Any) -> dict[str, Any]:
         if not isinstance(options, dict):
             raise Invalid("options - объект")
         if action == "inspect":
             return {}
+        if action == "save_image":
+            compression = options.get("compression", "auto")
+            if compression not in COMPRESSION:
+                raise Invalid("compression: auto или off")
+            return {"compression": compression, "transport": "relay", "parallel": 1, "screen": False}
         transport = options.get("transport", "relay")
         parallel = options.get("parallel", 4)
         compression = options.get("compression", "auto")
@@ -354,6 +448,8 @@ class CloneService:
         try:
             if run.action == "inspect":
                 self._inspect_all(run)
+            elif run.action == "save_image":
+                self._save_image(run)
             else:
                 self._clone(run)
         except Exception as error:  # noqa: BLE001 - запуск не роняет ядро
@@ -369,7 +465,7 @@ class CloneService:
             for host in run.hosts:
                 state = run.states.get(host.iid, {}).get("state")
                 # Итог переноса считается по целям: источник виден своей строкой.
-                counted = run.action == "inspect" or host.role != "source"
+                counted = run.action in ("inspect", "save_image") or host.role != "source"
                 if state == "done":
                     ok += 1 if counted else 0
                 else:
@@ -491,12 +587,14 @@ class CloneService:
         source = run.source
         for host in targets:
             used = {s["key"]: s["used"] if s["kind"] == "fs" else 0 for s in run.sources}
-            host.bytes_total = sum(used.get(r["key"], 0) for r in host.rows if r["action"] in ("replace", "free", "shrink"))
-            host.parts = {r["key"]: {"key": r["key"], "state": "queued" if r["action"] in ("replace", "free", "shrink")
+            host.bytes_total = sum(used.get(r["key"], 0) for r in host.rows if r["action"] in ACTIVE)
+            host.parts = {r["key"]: {"key": r["key"], "state": "queued" if r["action"] in ACTIVE
                                      else "skipped", "percent": None, "device": r["device"]} for r in host.rows}
             self._emit(run, host, bytes_total=host.bytes_total, bytes_done=0, partitions=list(host.parts.values()),
                        transport=run.options["transport"])
-        if not dry:
+        if not dry and run.image is not None:
+            self._emit(run, source, state="waiting", phase="Ожидание целей")
+        elif not dry:
             try:
                 connection = self._connect(run, source)
                 self._emit(run, source, state="preparing", phase="Подготовка источника")
@@ -533,8 +631,115 @@ class CloneService:
                     sent = sum(1 for h in targets if h.done_keys)
                     self._emit(run, source, state="done", phase=f"Передано на целей: {sent}", percent=100.0)
 
+    def _save_image(self, run: _Run) -> None:
+        """Образ: поток каждого выбранного раздела источника - в файл папки, описание последним."""
+        source = run.source
+        image = run.image
+        parts = [s for s in run.sources if s["kind"] == "fs"]
+        source.bytes_total = sum(int(s["used"] or 0) for s in parts)
+        source.parts = {s["key"]: {"key": s["key"], "state": "queued", "percent": None, "device": s["path"]}
+                        for s in run.sources}
+        self._emit(run, source, bytes_total=source.bytes_total, bytes_done=0, partitions=list(source.parts.values()))
+        written: dict[str, dict[str, Any]] = {}
+        try:
+            connection = self._connect(run, source)
+            self._emit(run, source, state="preparing", phase="Подготовка источника")
+            connection.install()
+            connection.run_script(["lease", run.op, str(LEASE_TTL)], timeout=60)
+            source.leased = True
+            fresh = connection.run_script(["inspect"], timeout=300)
+            self.remember(source.iid, fresh)
+            problem = planner.validate_against(source.inspect, fresh)
+            if problem:
+                raise RemoteError(problem)
+            folder, image["created"] = images.prepare_folder(str(image["folder"]), image["owner"])
+            tools = source.inspect.get("tools") or {}
+            compression = ("none" if run.options["compression"] == "off"
+                           else "zstd" if tools.get("zstd") else "gzip" if tools.get("gzip", True) else "none")
+            for index, part in enumerate(parts, 1):
+                if run.cancel.is_set() or run.hard.is_set():
+                    raise Aborted()
+                fmt = "image" if part.get("image") else self._stream_format(run, part, [])
+                name = images.stream_name(index, part, fmt, compression)
+                image["files"].append(name)
+                source.parts[part["key"]].update(state="transferring", percent=0.0)
+                self._emit(run, source, state="transferring", phase=f"Сохранение {part['key']}",
+                           partitions=list(source.parts.values()))
+                send = connection.channel(["send", _encode(self._send_params(run, part, compression, fmt))],
+                                          data_out=True, name="send")
+                sink = images.FileSink(folder / name, image["owner"])
+                done_before = sum(int(s["used"] or 0) for s in parts if s["key"] in written)
+
+                def progress(done: int, total: int, key: str = part["key"], base: int = done_before) -> None:
+                    share = done * 100.0 / total if total else 0.0
+                    source.parts[key].update(percent=round(min(100.0, share), 1))
+                    used = int(next(s["used"] for s in parts if s["key"] == key) or 0)
+                    source.bytes_done = base + (min(done, total) * used // total if total else 0)
+                    self._emit(run, source, bytes_done=source.bytes_done, partitions=list(source.parts.values()),
+                               percent=round(source.bytes_done * 100.0 / source.bytes_total, 1)
+                               if source.bytes_total else None)
+
+                result = relay(send, {"file": sink}, _AnyEvent(run.cancel, run.hard), progress)
+                if "file" not in result.replies:
+                    raise RemoteError(result.errors.get("file") or result.source_error or "Сохранение не завершилось")
+                reply = result.replies["file"]
+                written[part["key"]] = {"file": name, "format": fmt, "compression": compression,
+                                        "bytes": reply["bytes"], "sha256": reply["sha256"]}
+                source.parts[part["key"]].update(state="done", percent=100.0)
+                self._log(run, source, f"{part['key']}: сохранено {planner.size_text(reply['bytes'])} в {name}")
+            images.write_manifest(folder, self._manifest(run, written), image["owner"])
+        except Aborted:
+            self._discard_image(run)
+            self._emit(run, source, state="cancelled", phase="Отменено")
+            return
+        except (RemoteError, CoreError, OSError) as error:
+            self._discard_image(run)
+            self._fail(run, source, str(error) or "Ошибка", "Образ не сохранён")
+            return
+        finally:
+            if source.connection is not None:
+                source.connection.run_quiet(["cleanup", run.op])
+                if source.leased:
+                    source.connection.run_quiet(["unlease", run.op])
+                    source.leased = False
+        total = sum(w["bytes"] for w in written.values())
+        self._emit(run, source, state="done", phase=f"Образ сохранён: {len(written)} разд., "
+                   f"{planner.size_text(total)}", percent=100.0, bytes_done=source.bytes_total,
+                   partitions=list(source.parts.values()), image=str(image["folder"]))
+
+    def _manifest(self, run: _Run, written: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        source = run.source
+        inspect = source.inspect
+        disks = []
+        for disk in inspect.get("disks") or []:
+            parts = []
+            for part in disk.get("partitions") or []:
+                if part["key"] not in written and not part.get("swap"):
+                    continue
+                if part.get("swap") and not any(s["key"] == part["key"] for s in run.sources):
+                    continue
+                record = images.partition_record(part)
+                record["stream"] = written.get(part["key"])
+                parts.append(record)
+            if parts:
+                disks.append({"path": disk.get("path"), "model": disk.get("model") or "", "size": disk.get("size"),
+                              "table": disk.get("table"), "table_id": disk.get("table_id") or "",
+                              "partitions": parts})
+        return {"kind": images.KIND, "format": images.FORMAT, "name": run.image["name"],
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "source": {"name": source.device.name or "", "host": source.device.host or "",
+                           "hostname": inspect.get("hostname") or ""},
+                "disks": disks}
+
+    def _discard_image(self, run: _Run) -> None:
+        image = run.image
+        try:
+            images.discard(image["folder"], image["files"], image["created"], image["owner"])
+        except Exception:  # noqa: BLE001 - уборка не должна скрывать исходную ошибку
+            log.warning("Образ %s: файлы не удалены", image["folder"], exc_info=True)
+
     def _prepare_target(self, run: _Run, host: _Host, dry: bool) -> None:
-        rows = [r for r in host.rows if r["action"] in ("replace", "free", "shrink")]
+        rows = [r for r in host.rows if r["action"] in ACTIVE]
         if not rows:
             self._emit(run, host, state="done", phase="Нечего переносить", percent=100.0)
             host.failed = True
@@ -656,8 +861,19 @@ class CloneService:
             self._log(run, host, GUARD_NOTE)
         return None
 
-    def _fstab_map(self, run: _Run, host: _Host) -> dict[str, dict[str, str]]:
-        mapping: dict[str, dict[str, str]] = {"uuid": {}, "partuuid": {}, "device": {}}
+    def _fstab_map(self, run: _Run, host: _Host) -> dict[str, dict[str, Any]]:
+        mapping: dict[str, dict[str, Any]] = {"uuid": {}, "partuuid": {}, "device": {}, "subvols": {}}
+        # Номера подтомов btrfs источника: subvolid=N в копии fstab станет subvol=/путь.
+        for disk in (run.source.inspect if run.source else {}).get("disks") or []:
+            for part in disk.get("partitions") or []:
+                ids = (part.get("btrfs") or {}).get("ids")
+                if not isinstance(ids, dict) or not ids:
+                    continue
+                for key in ((part.get("uuid") or "").lower(),
+                            "PARTUUID=" + (part.get("partuuid") or "").lower() if part.get("partuuid") else "",
+                            part.get("path") or ""):
+                    if key:
+                        mapping["subvols"][key] = ids
         for source in run.sources:
             info = host.prepared.get(source["key"])
             if not info or not info.get("uuid"):
@@ -696,24 +912,55 @@ class CloneService:
             return "gzip"
         return "none"
 
-    def _send_params(self, run: _Run, source: dict[str, Any], compression: str) -> dict[str, Any]:
+    def _send_params(self, run: _Run, source: dict[str, Any], compression: str, fmt: str = "tar") -> dict[str, Any]:
         btrfs = source.get("btrfs") or {}
         return {"op": run.op, "key": source["key"], "device": source["path"], "fstype": source["fstype"],
-                "method": "image" if source.get("image") else source["method"],
+                "method": "image" if source.get("image") else source["method"], "format": fmt,
                 "mountpoint": (source.get("mountpoints") or [""])[0],
                 "majmin": source.get("majmin") or "", "used": source["used"], "compression": compression,
                 "subvolumes": btrfs.get("subvolumes") or [], "system": source.get("system")}
 
-    def _receive_params(self, run: _Run, host: _Host, source: dict[str, Any], compression: str) -> dict[str, Any]:
+    def _receive_params(self, run: _Run, host: _Host, source: dict[str, Any], compression: str,
+                        fmt: str = "tar") -> dict[str, Any]:
         btrfs = source.get("btrfs") or {}
         info = host.prepared[source["key"]]
-        return {"op": run.op, "key": source["key"], "device": info["device"], "fstype": source["fstype"],
+        row = next((r for r in host.rows if r["key"] == source["key"]), {})
+        merge = row.get("action") == "merge"
+        return {"op": run.op, "key": source["key"], "device": info["device"],
+                "fstype": (row.get("target_fstype") or source["fstype"]) if merge else source["fstype"],
                 "image": bool(source.get("image")), "size": source["size"] if source.get("image") else 0,
-                "compression": compression, "subvolumes": btrfs.get("subvolumes") or [],
-                "default_subvol": btrfs.get("default") or "", "fstab_map": self._fstab_map(run, host)}
+                "compression": compression, "format": fmt, "merge": merge,
+                "subvolumes": btrfs.get("subvolumes") or [], "readonly": btrfs.get("readonly") or [],
+                "compress": btrfs.get("compress") or "", "default_subvol": "" if merge else btrfs.get("default") or "",
+                "fstab_map": {} if merge else self._fstab_map(run, host)}
+
+    def _stream_format(self, run: _Run, part: dict[str, Any], hosts: list[_Host]) -> str:
+        """Формат потока раздела для этих целей: образ раздела, tar или кадры btrfs (send)."""
+        stream = part.get("stream") or {}
+        if stream:
+            return str(stream.get("format") or "tar")
+        if part.get("image"):
+            return "image"
+        if part.get("fstype") != "btrfs" or not (part.get("btrfs") or {}).get("subvolumes"):
+            return "tar"
+        if part.get("method") not in ("snapshot", "ro-mount"):
+            return "tar"
+        if not (run.source.inspect.get("tools") or {}).get("btrfs"):
+            return "tar"
+        for host in hosts:
+            if not (host.inspect.get("tools") or {}).get("btrfs"):
+                return "tar"
+            row = next((r for r in host.rows if r["key"] == part["key"]), {})
+            if row.get("action") == "merge" and row.get("target_fstype") != "btrfs":
+                return "tar"
+        return "send"
+
+    def _part_compression(self, run: _Run, part: dict[str, Any], compression: str) -> str:
+        stream = part.get("stream") or {}
+        return str(stream.get("compression") or "none") if stream else compression
 
     def _direct_ok(self, run: _Run, host: _Host) -> bool:
-        if run.options["transport"] != "direct" or host.relay_only:
+        if run.options["transport"] != "direct" or host.relay_only or run.image is not None:
             return False
         if not (run.source.inspect.get("tools") or {}).get("ssh"):
             return False
@@ -747,10 +994,12 @@ class CloneService:
         source = run.source
         direct_hosts = [h for h in wave if self._direct_ok(run, h)]
         compression = self._compression(run, wave)
+        # Формат потока каждого раздела - один на волну: его знают и источник, и цели (и jobs.json).
+        formats = {part["key"]: self._stream_format(run, part, wave) for part in run.sources if part["kind"] == "fs"}
         private = b""
         if direct_hosts:
             private, public = keys.generate()
-            self._authorize(run, direct_hosts, public, compression)
+            self._authorize(run, direct_hosts, public, compression, formats)
         try:
             for index, part in enumerate(run.sources):
                 if part["kind"] != "fs":
@@ -763,10 +1012,12 @@ class CloneService:
                 self._emit(run, source, state="transferring", phase=f"Передача {part['key']}", percent=None)
                 direct = [h for h in hosts if h.authorized and not h.relay_only]
                 relayed = [h for h in hosts if h not in direct]
+                fmt = formats[part["key"]]
+                part_compression = self._part_compression(run, part, compression)
                 if direct:
-                    relayed += self._direct_stream(run, index, part, direct, private, compression)
+                    relayed += self._direct_stream(run, index, part, direct, private, part_compression, fmt)
                 if relayed:
-                    self._relay_stream(run, part, relayed, compression)
+                    self._relay_stream(run, part, relayed, part_compression, fmt)
                 self._emit(run, source, state="waiting", phase="Ожидание целей")
         except Aborted:
             for host in wave:
@@ -783,13 +1034,15 @@ class CloneService:
                     host.connection.run_quiet(["authorize-remove", run.op])
                     host.authorized = False
 
-    def _authorize(self, run: _Run, hosts: list[_Host], public: str, compression: str) -> None:
+    def _authorize(self, run: _Run, hosts: list[_Host], public: str, compression: str,
+                   formats: dict[str, str]) -> None:
         sources = [a for a in run.source.inspect.get("addresses") or [] if isinstance(a, str)]
         for host in hosts:
             jobs = {}
             for index, part in enumerate(run.sources):
                 if part["kind"] == "fs" and part["key"] in host.prepared:
-                    jobs[self._job(run, host, index)] = self._receive_params(run, host, part, compression)
+                    jobs[self._job(run, host, index)] = self._receive_params(run, host, part, compression,
+                                                                             formats[part["key"]])
             expiry = keys.expiry(KEY_HOURS, (host.inspect.get("sshd") or {}).get("openssh") or "")
             try:
                 host.connection.run_script(["authorize-add", _encode({
@@ -805,14 +1058,14 @@ class CloneService:
         return f"t{self._targets(run).index(host)}p{index}"
 
     def _direct_stream(self, run: _Run, index: int, part: dict[str, Any], hosts: list[_Host], private: bytes,
-                       compression: str) -> list[_Host]:
+                       compression: str, fmt: str) -> list[_Host]:
         """Прямой поток источник -> цели; возвращает цели, которым нужен поток через ядро."""
         source = run.source
         by_job = {self._job(run, h, index): h for h in hosts}
         settings = self._connect_settings()
         targets = [{"job": job, "host": h.device.host, "port": h.device.port or settings.ssh_port,
                     "alias": f"dno-clone-{job}", "host_key": h.connection.host_key()} for job, h in by_job.items()]
-        params = dict(self._send_params(run, part, compression), targets=targets)
+        params = dict(self._send_params(run, part, compression, fmt), targets=targets)
         channel = source.connection.channel(["send-direct", _encode(params)], name="send-direct")
         for host in hosts:
             host.parts[part["key"]].update(state="transferring", percent=0.0)
@@ -855,17 +1108,18 @@ class CloneService:
                 self._part_failed(run, host, part["key"], str(result.get("error") or "Ошибка приёма"))
         return retry
 
-    def _relay_stream(self, run: _Run, part: dict[str, Any], hosts: list[_Host], compression: str) -> None:
+    def _relay_stream(self, run: _Run, part: dict[str, Any], hosts: list[_Host], compression: str,
+                      fmt: str) -> None:
         source = run.source
         channels = {}
         for host in hosts:
-            params = self._receive_params(run, host, part, compression)
+            params = self._receive_params(run, host, part, compression, fmt)
             channels[host.iid] = host.connection.channel(["receive", _encode(params)], name="receive")
             host.parts[part["key"]].update(state="transferring", percent=0.0)
             self._emit(run, host, state="transferring", phase=f"Передача {part['key']}", transport="relay",
                        partitions=list(host.parts.values()))
-        send = source.connection.channel(["send", _encode(self._send_params(run, part, compression))],
-                                         data_out=True, name="send")
+        send = self._image_reader(run, part) if run.image is not None else source.connection.channel(
+            ["send", _encode(self._send_params(run, part, compression, fmt))], data_out=True, name="send")
         by_iid = {h.iid: h for h in hosts}
 
         def progress(done: int, total: int) -> None:
@@ -892,6 +1146,13 @@ class CloneService:
             else:
                 self._part_failed(run, host, part["key"], result.errors.get(iid) or result.source_error
                                   or "Передача не завершилась")
+
+    @staticmethod
+    def _image_reader(run: _Run, part: dict[str, Any]) -> images.FileSource:
+        stream = part.get("stream") or {}
+        return images.FileSource(run.image["folder"] / stream["file"], run.image["owner"],
+                                 int(stream.get("bytes") or 0), str(stream.get("sha256") or ""),
+                                 int(part.get("used") or 0))
 
     def _part_done(self, run: _Run, host: _Host, key: str, reply: dict[str, Any]) -> None:
         host.done_keys.append(key)
@@ -966,17 +1227,31 @@ class CloneService:
             self._undo(run, host, undo_keys)
         done = [] if cancelled else list(host.done_keys)
         rows = {r["key"]: r for r in host.rows}
+        sources = {s["key"]: s for s in run.sources}
+        target_parts = {p.get("path"): p for d in host.inspect.get("disks") or [] for p in d.get("partitions") or []}
         replace, append, swaps, failed, mounts = [], [], [], [], []
         for key in done:
             row, info = rows[key], host.prepared[key]
+            compress = ((sources.get(key) or {}).get("btrfs") or {}).get("compress") or ""
+            if row["action"] == "merge":
+                # Файлы дописаны в прежнюю ФС: fstab цели не меняется.
+                continue
             if row["swap"]:
                 swaps.append({"uuid": info.get("uuid")})
             elif row["action"] == "replace":
-                replace.append({"old_uuid": row.get("old_uuid"), "device": row["device"], "uuid": info.get("uuid"),
-                                "fstype": row["fstype"]})
+                item = {"old_uuid": row.get("old_uuid"), "device": row["device"], "uuid": info.get("uuid"),
+                        "fstype": row["fstype"]}
+                # subvolid=N в строках fstab цели относились к прежнему btrfs: переводятся в пути подтомов.
+                ids = ((target_parts.get(row["device"]) or {}).get("btrfs") or {}).get("ids")
+                if row["fstype"] == "btrfs" and isinstance(ids, dict) and ids:
+                    item["subvols"] = ids
+                replace.append(item)
                 mounts += list(row.get("unmount") or row.get("hide") or [])
             elif row.get("mount"):
-                append.append({"uuid": info.get("uuid"), "mount": row["mount"], "fstype": row["fstype"]})
+                item = {"uuid": info.get("uuid"), "mount": row["mount"], "fstype": row["fstype"]}
+                if compress and row["fstype"] == "btrfs":
+                    item["compress"] = compress
+                append.append(item)
                 mounts.append(row["mount"])
         for row in host.rows:
             if row["action"] != "replace" or row["key"] in done:
@@ -1018,7 +1293,11 @@ class CloneService:
             if self._wait_boot(run, host, boot, "Перезагрузка после переноса") is None:
                 return
             self._release(run, host)
-        self._emit(run, host, state="done", phase=f"Перенесено разделов: {len(host.done_keys)}", percent=100.0,
+        merged = sum(1 for k in host.done_keys if rows[k]["action"] == "merge")
+        phase = f"Перенесено разделов: {len(host.done_keys) - merged}" if merged < len(host.done_keys) else ""
+        if merged:
+            phase = (phase + ", " if phase else "") + f"скопировано файлами: {merged}"
+        self._emit(run, host, state="done", phase=phase, percent=100.0,
                    bytes_done=host.bytes_total, warnings=list(host.warnings), partitions=list(host.parts.values()))
         self._log(run, host, "готово")
 

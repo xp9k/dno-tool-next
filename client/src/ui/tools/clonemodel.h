@@ -21,7 +21,7 @@ struct ClonePartition {
     QString fstype;
     QString label;
     QString partlabel;
-    QString method;  // snapshot, live, mounted-ro, ro-mount, image
+    QString method;  // snapshot, live, mounted-ro, ro-mount, image; у образа - file
     QString reason;
     QString role;    // system, efi, data
     QStringList mountpoints;
@@ -75,12 +75,13 @@ struct ClonePlanRow {
     QString kind;  // fs, swap
     QString fstype;
     QString label;
-    QString action;  // replace, free, shrink, skip, none
+    QString action;  // replace, free, shrink, merge, skip, none
     QString choice;
     QString device;
     QString disk;
     QString mount;
     QString targetMount;  // точка заменяемого раздела цели
+    QString targetFstype;  // ФС раздела цели, куда копируются файлы (merge)
     QString reason;
     QString shrink;
     QStringList shrinkUnmount;  // точки, от которых сжимаемый раздел отключится

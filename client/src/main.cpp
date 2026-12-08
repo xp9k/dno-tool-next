@@ -347,13 +347,16 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
         dno::TopologyMapDialog *map = window.openTopology();
         if (arg == QLatin1String("run"))
             QObject::connect(map, &dno::TopologyMapDialog::loaded, map, [map] { map->startScan(); });
+    } else if (name == QLatin1String("disktools")) {
+        // «Снимки и клонирование»: страница выбора инструмента.
+        window.openDiskTools(false);
     } else if (name == QLatin1String("clone")) {
         // «Клонирование разделов» с разметкой-образцом: первый хост дерева - источник (btrfs, EFI,
         // недоступный LVM), следующие два - цели. arg: plan - шаг «Цели и план» с планом-образцом.
-        dno::CloneWizardDialog *dialog = window.openCloneWizard(false);
+        dno::CloneWizardDialog *dialog = window.openCloneWizard();
         if (!dialog)
             return;
-        dialog->resize(1180, 700);
+        dialog->window()->resize(1180, 740);
         QStringList iids;
         std::function<void(QStandardItem *)> walk = [&](QStandardItem *parent) {
             for (int row = 0; row < parent->rowCount(); ++row) {
@@ -429,10 +432,10 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
         // «Снимки ФС» с деревом хостов снимка. arg: scan - поиск на хостах папки «Лаборатория» и выбор снимков,
         // run - затем создание снимка (ход в строках), deploy - окно развёртывания папки пользователя
         // (архивы - каталог DNO_SNAPSHOT_ARCHIVES).
-        dno::SnapshotsDialog *dialog = window.openSnapshots(false);
+        dno::SnapshotsDialog *dialog = window.openSnapshots();
         if (!dialog || arg.isEmpty())
             return;
-        dialog->resize(1100, 620);
+        dialog->window()->resize(1100, 660);
         QStandardItem *root = dialog->tree()->treeModel()->invisibleRootItem();
         for (int row = 0; row < root->rowCount(); ++row) {
             if (root->child(row)->text() == QStringLiteral("Лаборатория")) {
@@ -448,7 +451,7 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
                 if (deploy->archives()->topLevelItemCount() > 1)
                     deploy->archives()->setCurrentItem(deploy->archives()->topLevelItem(1));
             });
-            dialog->hide();
+            dialog->window()->hide();
             deploy->show();
             return;
         }

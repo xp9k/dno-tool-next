@@ -14,6 +14,10 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QGridLayout>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -211,6 +215,9 @@ QString planRowText(const ClonePlanRow &row)
                                                                           cloneSizeText(row.shrinkTo));
         if (!row.shrinkUnmount.isEmpty())
             text += QStringLiteral(", на время сжатия отключится от %1").arg(row.shrinkUnmount.join(QStringLiteral(", ")));
+    } else if (row.action == QLatin1String("merge")) {
+        return QStringLiteral("%1: файлы скопируются в %2%3, раздел не очищается").arg(
+            head, row.device, row.targetMount.isEmpty() ? QString() : QStringLiteral(" (") + row.targetMount + QLatin1Char(')'));
     } else if (row.action == QLatin1String("skip")) {
         return QStringLiteral("%1: не переносится (выбрано в плане)").arg(head);
     } else {
@@ -284,6 +291,9 @@ CloneWizardDialog::CloneWizardDialog(CoreConnection *connection, const QJsonArra
     m_settings = new QSettings(ViewState::fileName(), configfile::settingsFormat(), this);
     m_settings->beginGroup(QStringLiteral("clone"));
     restoreState();
+    m_imagePath->hide();
+    m_openImage->hide();
+    m_saveRow->hide();
     refreshSource();
     setPage(SourcePage);
 }
@@ -293,13 +303,70 @@ QWidget *CloneWizardDialog::buildSourcePage()
     auto *page = new QWidget;
     auto *layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
-    auto *intro = new HintLabel(QStringLiteral("Выберите хост-источник: его разметка будет проанализирована. "
-                                               "Отметьте разделы, которые нужно перенести на машины-цели. "
-                                               "Недоступные разделы показаны с причиной."));
-    intro->setWordWrap(true);
-    layout->addWidget(intro);
+    m_sourceIntro = new HintLabel(QStringLiteral("Выберите хост-источник (его разметка будет проанализирована) или откройте "
+                                                 "сохранённый образ. Отметьте разделы, которые нужно перенести на машины-цели "
+                                                 "или сохранить в образ. Недоступные разделы показаны с причиной."));
+    m_sourceIntro->setWordWrap(true);
+    layout->addWidget(m_sourceIntro);
+
+    auto *modes = new QGridLayout;
+    modes->setContentsMargins(0, 0, 0, 0);
+    m_fromHost = new QRadioButton(QStringLiteral("Хост"));
+    m_fromImage = new QRadioButton(QStringLiteral("Образ"));
+    auto *fromGroup = new QButtonGroup(page);
+    fromGroup->addButton(m_fromHost);
+    fromGroup->addButton(m_fromImage);
+    m_fromHost->setChecked(true);
+    m_imagePath = new QLineEdit;
+    m_imagePath->setReadOnly(true);
+    m_imagePath->setPlaceholderText(QStringLiteral("Образ не открыт"));
+    m_openImage = new QPushButton(QStringLiteral("Открыть образ…"));
+    m_openImage->setToolTip(QStringLiteral("Папка образа, сохранённого этим мастером (dno-image.json)"));
+    auto *fromRow = new QHBoxLayout;
+    fromRow->addWidget(m_fromHost);
+    fromRow->addWidget(m_fromImage);
+    fromRow->addWidget(m_imagePath, 1);
+    fromRow->addWidget(m_openImage);
+    m_fromLabel = new QLabel(QStringLiteral("Источник:"));
+    modes->addWidget(m_fromLabel, 0, 0);
+    modes->addLayout(fromRow, 0, 1);
+    m_toTargets = new QRadioButton(QStringLiteral("Перенести на машины"));
+    m_toImage = new QRadioButton(QStringLiteral("Сохранить образ"));
+    auto *toGroup = new QButtonGroup(page);
+    toGroup->addButton(m_toTargets);
+    toGroup->addButton(m_toImage);
+    m_toTargets->setChecked(true);
+    auto *toRow = new QHBoxLayout;
+    toRow->addWidget(m_toTargets);
+    toRow->addWidget(m_toImage);
+    toRow->addStretch(1);
+    m_toLabel = new QLabel(QStringLiteral("Действие:"));
+    modes->addWidget(m_toLabel, 1, 0);
+    modes->addLayout(toRow, 1, 1);
+    m_saveRow = new QWidget;
+    auto *saveLayout = new QGridLayout(m_saveRow);
+    saveLayout->setContentsMargins(0, 0, 0, 0);
+    m_savePath = new QLineEdit;
+    m_savePath->setPlaceholderText(QStringLiteral("Новая или пустая папка на этом компьютере"));
+    m_browseSave = new QPushButton(QStringLiteral("Обзор…"));
+    m_saveName = new QLineEdit;
+    m_saveName->setPlaceholderText(QStringLiteral("По имени папки"));
+    m_saveHint = new HintLabel;
+    m_saveHint->setWordWrap(true);
+    saveLayout->addWidget(new QLabel(QStringLiteral("Папка образа:")), 0, 0);
+    saveLayout->addWidget(m_savePath, 0, 1);
+    saveLayout->addWidget(m_browseSave, 0, 2);
+    saveLayout->addWidget(new QLabel(QStringLiteral("Имя образа:")), 1, 0);
+    saveLayout->addWidget(m_saveName, 1, 1, 1, 2);
+    saveLayout->addWidget(m_saveHint, 2, 1, 1, 2);
+    saveLayout->setColumnStretch(1, 1);
+    modes->addWidget(m_saveRow, 2, 0, 1, 2);
+    modes->setColumnStretch(1, 1);
+    layout->addLayout(modes);
+
     m_sourceSplitter = new QSplitter(Qt::Horizontal);
     auto *left = new QWidget;
+    m_sourceLeft = left;
     auto *leftLayout = new QVBoxLayout(left);
     leftLayout->setContentsMargins(0, 0, 0, 0);
     m_sourceSearch = new QLineEdit;
@@ -351,8 +418,33 @@ QWidget *CloneWizardDialog::buildSourcePage()
     m_sourceTimer->setInterval(300);
     connect(m_sourceTimer, &QTimer::timeout, this, &CloneWizardDialog::sourceChanged);
     connect(m_refresh, &QPushButton::clicked, this, [this] {
-        if (!sourceIid().isEmpty())
+        if (imageSource()) {
+            if (!m_imagePath->text().isEmpty())
+                openImage(m_imagePath->text());
+        } else if (!sourceIid().isEmpty()) {
             startInspect({sourceIid()}, QStringLiteral("source"));
+        }
+    });
+    connect(m_fromImage, &QRadioButton::toggled, this, &CloneWizardDialog::sourceModeChanged);
+    connect(m_toImage, &QRadioButton::toggled, this, &CloneWizardDialog::sourceModeChanged);
+    connect(m_openImage, &QPushButton::clicked, this, [this] { openImage(); });
+    m_saveTimer = new QTimer(this);
+    m_saveTimer->setSingleShot(true);
+    m_saveTimer->setInterval(400);
+    connect(m_saveTimer, &QTimer::timeout, this, &CloneWizardDialog::checkSaveFolder);
+    connect(m_savePath, &QLineEdit::textChanged, this, [this] {
+        m_saveFolderOk = false;
+        m_saveHint->clear();
+        m_saveTimer->start();
+        updateNavigation();
+    });
+    connect(m_browseSave, &QPushButton::clicked, this, [this] {
+        QString start = m_savePath->text().trimmed();
+        if (start.isEmpty())
+            start = m_settings->value(QStringLiteral("save_parent"), QDir::homePath()).toString();
+        const QString folder = QFileDialog::getExistingDirectory(this, QStringLiteral("Папка образа"), start);
+        if (!folder.isEmpty())
+            m_savePath->setText(QDir::toNativeSeparators(folder));
     });
     connect(m_parts, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem *item, int column) {
         if (m_planSyncing || column != PartNameColumn)
@@ -533,8 +625,12 @@ QWidget *CloneWizardDialog::buildOptionsPage()
     pathLayout->addWidget(m_direct);
     pathLayout->addWidget(directHint);
     layout->addWidget(path);
+    m_pathGroup = path;
 
-    auto *form = new QFormLayout;
+    // Параметры переноса на цели (при сохранении образа скрыты).
+    m_targetOptions = new QWidget;
+    auto *form = new QFormLayout(m_targetOptions);
+    form->setContentsMargins(0, 0, 0, 0);
     // Ползунок числа целей волны и его значение справа.
     auto *parallelRow = new QHBoxLayout;
     m_parallel = new QSlider(Qt::Horizontal);
@@ -555,9 +651,6 @@ QWidget *CloneWizardDialog::buildOptionsPage()
                                                       "раздаётся всем целям волны. Меньше целей - меньше нагрузка на сеть."));
     parallelHint->setWordWrap(true);
     form->addRow(QString(), parallelHint);
-    m_compress = new QCheckBox(QStringLiteral("Сжимать поток (zstd или gzip, если они есть на всех хостах волны)"));
-    m_compress->setChecked(true);
-    form->addRow(QString(), m_compress);
     m_screen = new QCheckBox(QStringLiteral("Показывать ход на экране целей"));
     form->addRow(QString(), m_screen);
     auto *screenHint = new HintLabel(QStringLiteral("Экран каждой цели переключается на текстовую консоль с этапами "
@@ -565,7 +658,10 @@ QWidget *CloneWizardDialog::buildOptionsPage()
                                                     "экран. Работающие за целью на время переноса видят консоль."));
     screenHint->setWordWrap(true);
     form->addRow(QString(), screenHint);
-    layout->addLayout(form);
+    layout->addWidget(m_targetOptions);
+    m_compress = new QCheckBox(QStringLiteral("Сжимать поток (zstd или gzip, если они есть на всех хостах волны)"));
+    m_compress->setChecked(true);
+    layout->addWidget(m_compress);
 
     m_summary = new QTextBrowser;
     m_summary->setOpenLinks(false);
@@ -668,9 +764,64 @@ void CloneWizardDialog::restoreState()
     m_compress->setChecked(m_settings->value(QStringLiteral("compression"), QStringLiteral("auto")).toString() != QLatin1String("off"));
 }
 
+void CloneWizardDialog::setVariant(Variant variant)
+{
+    m_variant = variant;
+    const bool fixed = variant != AnyVariant;
+    if (fixed) {
+        (variant == ImageToHosts ? m_fromImage : m_fromHost)->setChecked(true);
+        (variant == HostToImage ? m_toImage : m_toTargets)->setChecked(true);
+    }
+    // Заданный вариант: выбора источника и действия нет, у образа остаётся строка «Образ:» с кнопкой.
+    m_fromHost->setVisible(!fixed);
+    m_fromImage->setVisible(!fixed);
+    m_toTargets->setVisible(!fixed);
+    m_toImage->setVisible(!fixed);
+    m_toLabel->setVisible(!fixed);
+    m_fromLabel->setVisible(!fixed || variant == ImageToHosts);
+    m_fromLabel->setText(variant == ImageToHosts ? QStringLiteral("Образ:") : QStringLiteral("Источник:"));
+    switch (variant) {
+    case HostToHosts:
+        m_sourceIntro->setText(QStringLiteral("Выберите хост-источник (его разметка будет проанализирована) и отметьте "
+                                              "разделы, которые нужно перенести на машины-цели. Недоступные разделы "
+                                              "показаны с причиной."));
+        break;
+    case HostToImage:
+        m_sourceIntro->setText(QStringLiteral("Выберите хост-источник, отметьте разделы и укажите папку образа на этом "
+                                              "компьютере. Недоступные разделы показаны с причиной."));
+        break;
+    case ImageToHosts:
+        m_sourceIntro->setText(QStringLiteral("Откройте папку образа, сохранённого этим мастером, и отметьте разделы, "
+                                              "которые нужно перенести на машины-цели."));
+        break;
+    case AnyVariant:
+        break;
+    }
+    setPage(currentPage());
+}
+
+void CloneWizardDialog::setEmbedded()
+{
+    m_embedded = true;
+    setWindowFlags(Qt::Widget);
+    setWindowState(Qt::WindowNoState);
+    setSizeGripEnabled(false);
+    // Поля даёт окно-владелец.
+    if (layout())
+        layout()->setContentsMargins(0, 0, 0, 0);
+    // QDialog::showEvent иначе двигает виджет, как окно, к центру родителя.
+    setAttribute(Qt::WA_Moved);
+    // Кнопки шагов - у окна-владельца (navigationChanged), строку состояния оно забирает к себе.
+    m_back->hide();
+    m_next->hide();
+    m_next->setDefault(false);
+    m_close->hide();
+}
+
 void CloneWizardDialog::saveState()
 {
-    m_settings->setValue(QStringLiteral("geometry"), saveGeometry());
+    if (!m_embedded)
+        m_settings->setValue(QStringLiteral("geometry"), saveGeometry());
     m_settings->setValue(QStringLiteral("source_splitter"), m_sourceSplitter->saveState());
     m_settings->setValue(QStringLiteral("target_splitter"), m_targetSplitter->saveState());
     m_settings->setValue(QStringLiteral("run_splitter"), m_runSplitter->saveState());
@@ -731,7 +882,17 @@ void CloneWizardDialog::setPage(int page)
     m_stack->setCurrentIndex(page);
     static const QStringList titles{QStringLiteral("Источник"), QStringLiteral("Цели и план"),
                                     QStringLiteral("Параметры"), QStringLiteral("Выполнение")};
-    setWindowTitle(QStringLiteral("Клонирование разделов: шаг %1 из %2, %3").arg(page + 1).arg(PageCount).arg(titles.value(page)));
+    // Сохранение образа идёт без шага целей.
+    const bool save = saveMode();
+    const int step = save && page > TargetsPage ? page : page + 1;
+    setWindowTitle(QStringLiteral("Клонирование разделов: шаг %1 из %2, %3")
+                       .arg(step).arg(save ? PageCount - 1 : PageCount).arg(titles.value(page)));
+    m_pathGroup->setVisible(!save);
+    m_targetOptions->setVisible(!save);
+    m_confirm->setVisible(!save);
+    m_dryRun->setVisible(!save);
+    m_compress->setText(save ? QStringLiteral("Сжимать файлы образа (zstd, если он есть на источнике, иначе gzip)")
+                             : QStringLiteral("Сжимать поток (zstd или gzip, если они есть на всех хостах волны)"));
     if (page == TargetsPage) {
         refreshTargets();
         if (m_plan.hash.isEmpty())
@@ -761,13 +922,16 @@ bool CloneWizardDialog::canGoNext() const
         }
         return any;
     };
+    const bool sourceReady = !sourceIid().isEmpty() && m_inspects.contains(sourceIid()) && !m_selected.isEmpty();
+    const bool saveReady = m_saveFolderOk && !m_savePath->text().trimmed().isEmpty()
+                           && std::any_of(m_selected.constBegin(), m_selected.constEnd(), [](bool swap) { return !swap; });
     switch (currentPage()) {
     case SourcePage:
-        return !sourceIid().isEmpty() && m_inspects.contains(sourceIid()) && !m_selected.isEmpty();
+        return sourceReady && (!saveMode() || saveReady);
     case TargetsPage:
         return planReady();
     case OptionsPage:
-        return planReady() && m_confirm->isChecked();
+        return saveMode() ? sourceReady && saveReady : planReady() && m_confirm->isChecked();
     default:
         return false;
     }
@@ -777,12 +941,20 @@ void CloneWizardDialog::updateNavigation()
 {
     const int page = currentPage();
     m_back->setEnabled(page > SourcePage && !m_running);
-    m_next->setVisible(page != RunPage);
-    m_next->setText(page == OptionsPage ? QStringLiteral("Клонировать") : QStringLiteral("Далее >"));
+    m_next->setVisible(!m_embedded && page != RunPage);
+    m_next->setText(page != OptionsPage ? QStringLiteral("Далее >")
+                    : saveMode()        ? QStringLiteral("Сохранить образ")
+                                        : QStringLiteral("Клонировать"));
     m_next->setEnabled(canGoNext());
     m_analyze->setEnabled(!m_running && !targetIids().isEmpty());
     m_refresh->setEnabled(!m_running && !sourceIid().isEmpty());
+    m_fromHost->setEnabled(!m_running);
+    m_fromImage->setEnabled(!m_running);
+    m_openImage->setEnabled(!m_running && imageSource());
+    m_toTargets->setEnabled(!m_running);
+    m_toImage->setEnabled(!m_running && !imageSource());
     m_dryRun->setEnabled(!m_running && !m_plan.hash.isEmpty());
+    emit navigationChanged();
 }
 
 void CloneWizardDialog::goNext()
@@ -790,26 +962,138 @@ void CloneWizardDialog::goNext()
     if (!canGoNext())
         return;
     if (currentPage() == OptionsPage) {
-        cloneClicked();
+        if (!saveMode())
+            cloneClicked();
+        else if (startSave())
+            setPage(RunPage);
         return;
     }
     if (currentPage() == TargetsPage)
         m_confirm->setChecked(false);
-    setPage(currentPage() + 1);
+    setPage(currentPage() == SourcePage && saveMode() ? OptionsPage : currentPage() + 1);
 }
 
 void CloneWizardDialog::goBack()
 {
     if (m_running || currentPage() == SourcePage)
         return;
-    setPage(currentPage() == RunPage ? OptionsPage : currentPage() - 1);
+    if (currentPage() == OptionsPage && saveMode())
+        setPage(SourcePage);
+    else
+        setPage(currentPage() == RunPage ? OptionsPage : currentPage() - 1);
 }
 
 // --- Источник --------------------------------------------------------------------------------------
 
 QString CloneWizardDialog::sourceIid() const
 {
-    return m_sourceTree->singleCheckedIid();
+    return imageSource() ? m_imageId : m_sourceTree->singleCheckedIid();
+}
+
+bool CloneWizardDialog::imageSource() const
+{
+    return m_fromImage && m_fromImage->isChecked();
+}
+
+bool CloneWizardDialog::saveMode() const
+{
+    return !imageSource() && m_toImage && m_toImage->isChecked();
+}
+
+void CloneWizardDialog::sourceModeChanged()
+{
+    if (imageSource() && m_toImage->isChecked())
+        m_toTargets->setChecked(true);
+    m_sourceLeft->setVisible(!imageSource());
+    m_imagePath->setVisible(imageSource());
+    m_openImage->setVisible(imageSource());
+    m_saveRow->setVisible(saveMode());
+    if (saveMode() && !m_savePath->text().trimmed().isEmpty() && !m_saveFolderOk)
+        m_saveTimer->start();
+    sourceChanged();
+    refreshSource();
+    if (imageSource() && m_imageId.isEmpty() && !m_running)
+        m_status->setText(QStringLiteral("Откройте образ"));
+}
+
+void CloneWizardDialog::openImage(const QString &path)
+{
+    QString folder = path;
+    if (folder.isEmpty()) {
+        const QString start = m_settings->value(QStringLiteral("image_dir"), QDir::homePath()).toString();
+        folder = QFileDialog::getExistingDirectory(this, QStringLiteral("Открыть образ"), start);
+        if (folder.isEmpty())
+            return;
+        folder = QDir::toNativeSeparators(folder);
+    }
+    m_status->setText(QStringLiteral("Открытие образа…"));
+    m_connection->request("POST", QStringLiteral("/clone/images/open"), QJsonObject{{QStringLiteral("path"), folder}}, {},
+                          this, [this, folder](const ApiResult &result) {
+                              if (!result.ok) {
+                                  m_status->setText(QStringLiteral("Образ не открыт: %1").arg(result.message));
+                                  QMessageBox::warning(this, QStringLiteral("Открыть образ"),
+                                                       QStringLiteral("Образ не открыт: %1").arg(result.message));
+                                  return;
+                              }
+                              m_settings->setValue(QStringLiteral("image_dir"), QFileInfo(folder).absolutePath());
+                              applyImage(result.object());
+                          });
+}
+
+void CloneWizardDialog::applyImage(const QJsonObject &summary)
+{
+    const QString id = str(summary, "id");
+    if (id.isEmpty())
+        return;
+    const QString name = str(summary, "name");
+    const QString host = str(summary.value(QStringLiteral("source")).toObject(), "name");
+    m_imageId = id;
+    m_imagePath->setText(str(summary, "path"));
+    m_names.insert(id, host.isEmpty() ? QStringLiteral("Образ «%1»").arg(name)
+                                      : QStringLiteral("Образ «%1» с %2").arg(name, host));
+    m_inspects.insert(id, parseCloneInspect(summary.value(QStringLiteral("inspect")).toObject()));
+    m_inspectErrors.remove(id);
+    if (!m_fromImage->isChecked()) {
+        m_fromImage->setChecked(true);  // sourceModeChanged покажет образ
+    } else {
+        sourceChanged();
+        refreshSource();
+    }
+    m_status->setText(QStringLiteral("Образ открыт: разделов %1, %2")
+                          .arg(summary.value(QStringLiteral("partitions")).toInt())
+                          .arg(cloneSizeText(qint64(summary.value(QStringLiteral("bytes")).toDouble()))));
+}
+
+void CloneWizardDialog::checkSaveFolder()
+{
+    const QString path = m_savePath->text().trimmed();
+    if (path.isEmpty() || !saveMode())
+        return;
+    const int seq = ++m_saveCheckSeq;
+    m_connection->request("POST", QStringLiteral("/clone/images/check"), QJsonObject{{QStringLiteral("path"), path}}, {},
+                          this, [this, seq](const ApiResult &result) {
+                              if (seq != m_saveCheckSeq)
+                                  return;
+                              if (!result.ok) {
+                                  setSaveFolderState(false, result.message, true);
+                                  return;
+                              }
+                              const QJsonObject state = result.object();
+                              const bool ok = state.value(QStringLiteral("ok")).toBool();
+                              setSaveFolderState(ok, !ok ? str(state, "reason")
+                                                     : state.value(QStringLiteral("exists")).toBool()
+                                                         ? QStringLiteral("Папка пуста: образ запишется в неё")
+                                                         : QStringLiteral("Папка будет создана"),
+                                                 !ok);
+                          });
+}
+
+void CloneWizardDialog::setSaveFolderState(bool ok, const QString &text, bool error)
+{
+    m_saveFolderOk = ok;
+    m_saveHint->setText(error ? QStringLiteral("<span style='color:#d93025'>%1</span>").arg(text.toHtmlEscaped())
+                              : text.toHtmlEscaped());
+    updateNavigation();
 }
 
 QString CloneWizardDialog::hostName(const QString &iid) const
@@ -832,7 +1116,7 @@ void CloneWizardDialog::sourceChanged()
     m_plan = {};
     refreshSource();
     refreshTargets();
-    if (!iid.isEmpty() && !m_inspects.contains(iid))
+    if (!iid.isEmpty() && !m_inspects.contains(iid) && !iid.startsWith(QLatin1String("image:")))
         startInspect({iid}, QStringLiteral("source"));
 }
 
@@ -894,12 +1178,13 @@ void CloneWizardDialog::refreshSource()
     if (iid.isEmpty()) {
         m_sourceTitle->setText(QStringLiteral("Источник не выбран"));
         m_sourceBar->setDisks({});
-        m_sourceBar->setPlaceholder(QStringLiteral("Отметьте хост-источник в дереве слева"));
+        m_sourceBar->setPlaceholder(imageSource() ? QStringLiteral("Откройте образ кнопкой «Открыть образ…»")
+                                                  : QStringLiteral("Отметьте хост-источник в дереве слева"));
         m_planSyncing = false;
         updateNavigation();
         return;
     }
-    m_sourceTitle->setText(QStringLiteral("Источник: %1").arg(hostName(iid)));
+    m_sourceTitle->setText(imageSource() ? hostName(iid) : QStringLiteral("Источник: %1").arg(hostName(iid)));
     if (!m_inspects.contains(iid)) {
         m_sourceBar->setDisks({});
         m_sourceBar->setPlaceholder(m_inspectErrors.contains(iid)
@@ -910,7 +1195,7 @@ void CloneWizardDialog::refreshSource()
         return;
     }
     const CloneInspect &inspect = m_inspects[iid];
-    if (!inspect.hostname.isEmpty())
+    if (!inspect.hostname.isEmpty() && !imageSource())
         m_sourceTitle->setText(QStringLiteral("Источник: %1 (%2)").arg(hostName(iid), inspect.hostname));
     const QColor disabled = palette().color(QPalette::Disabled, QPalette::Text);
     for (const CloneDisk &disk : inspect.disks) {
@@ -1393,15 +1678,17 @@ void CloneWizardDialog::refreshPlanView()
         cells[PlanActionColumn]->setEditable(!m_running && row.choices.size() > 1);
         if (row.action == QLatin1String("replace"))
             cells[PlanActionColumn]->setForeground(ErrorColor);
-        if (row.action == QLatin1String("replace"))
+        if (row.action == QLatin1String("replace") || row.action == QLatin1String("merge"))
             cells[PlanDeviceColumn]->setText(row.device);
         else if (row.active())
             cells[PlanDeviceColumn]->setText(row.newTable ? QStringLiteral("%1 (новая таблица GPT)").arg(row.disk) : row.disk);
-        cells[PlanSizeColumn]->setText(row.active() ? cloneSizeText(row.size) : QString());
-        const bool replace = row.action == QLatin1String("replace");
-        cells[PlanMountColumn]->setText(replace && row.mount.isEmpty() ? row.targetMount : row.mount);
+        const bool merge = row.action == QLatin1String("merge");
+        const bool replace = row.action == QLatin1String("replace") || merge;
+        cells[PlanSizeColumn]->setText(row.active() && !merge ? cloneSizeText(row.size) : QString());
+        cells[PlanMountColumn]->setText(merge ? row.targetMount : replace && row.mount.isEmpty() ? row.targetMount : row.mount);
         cells[PlanMountColumn]->setEditable(!m_running && row.active() && !row.swap && !row.image && !replace);
         cells[PlanMountColumn]->setToolTip(row.image ? QStringLiteral("Копия образом в fstab цели не добавляется")
+                                           : merge   ? QStringLiteral("Раздел цели остаётся, где был: fstab не меняется")
                                            : replace ? QStringLiteral("Заменённый раздел подключается туда же, куда прежний")
                                                      : QStringLiteral("Куда подключить раздел на цели (fstab). Пусто - не подключать"));
         QStringList notes;
@@ -1434,6 +1721,31 @@ void CloneWizardDialog::refreshPlanBars(const QString &currentKey)
 
 void CloneWizardDialog::refreshSummary()
 {
+    if (saveMode()) {
+        QString html = QStringLiteral("<p><b>Образ хоста %1</b> в папку %2</p><ul>")
+                           .arg(hostName(sourceIid()).toHtmlEscaped(), m_savePath->text().trimmed().toHtmlEscaped());
+        qint64 total = 0;
+        const CloneInspect inspect = m_inspects.value(sourceIid());
+        for (const QString &key : selectedPartitions()) {
+            const ClonePartition *part = inspect.partition(key);
+            if (!part)
+                continue;
+            if (m_selected.value(key)) {
+                html += QStringLiteral("<li>%1: swap (в образе только размер)</li>").arg(key.toHtmlEscaped());
+                continue;
+            }
+            const qint64 used = part->method == QLatin1String("image") ? part->size : part->used;
+            total += std::max<qint64>(0, used);
+            html += QStringLiteral("<li>%1 (%2): %3, %4</li>")
+                        .arg(key.toHtmlEscaped(), part->fstype.toHtmlEscaped(), cloneSizeText(used),
+                             cloneMethodText(part->method).toHtmlEscaped());
+        }
+        html += QStringLiteral("</ul><p>Данных: %1 (файлы образа меньше при сжатии). Разделы источника не меняются: "
+                               "btrfs на записи читается со временного снимка.</p>")
+                    .arg(cloneSizeText(total));
+        m_summary->setHtml(html);
+        return;
+    }
     QString html = QStringLiteral("<p><b>Источник:</b> %1; разделов: %2; целей: %3</p>")
                        .arg(hostName(sourceIid()).toHtmlEscaped())
                        .arg(m_selected.size())
@@ -1449,6 +1761,9 @@ void CloneWizardDialog::refreshSummary()
             if (row.action == QLatin1String("replace")) {
                 ++destroyed;
                 line += QStringLiteral("<span style='color:#d93025'>%1 будет уничтожен и заменён</span>").arg(row.device.toHtmlEscaped());
+            } else if (row.action == QLatin1String("merge")) {
+                line += QStringLiteral("файлы скопируются в %1 (раздел не очищается, совпадающие файлы заменятся)")
+                            .arg(row.device.toHtmlEscaped());
             } else if (row.action == QLatin1String("free")) {
                 line += QStringLiteral("новый раздел %1 на %2").arg(cloneSizeText(row.size), row.disk.toHtmlEscaped());
             } else if (row.action == QLatin1String("shrink")) {
@@ -1463,7 +1778,7 @@ void CloneWizardDialog::refreshSummary()
             }
             if (row.image && row.active())
                 line += QStringLiteral(", образом");
-            if (!row.mount.isEmpty() && row.active())
+            if (!row.mount.isEmpty() && row.active() && row.action != QLatin1String("merge"))
                 line += QStringLiteral(", подключение %1").arg(row.mount.toHtmlEscaped());
             html += QStringLiteral("<li>%1</li>").arg(line);
         }
@@ -1497,7 +1812,8 @@ void CloneWizardDialog::setRunning(bool running)
     m_runProgress->setFlowing(transfer);
     m_abort->setEnabled(transfer);
     // Во время проверки и переноса окно закрывается только через «Прервать».
-    m_close->setVisible(!transfer);
+    m_closeAllowed = !transfer;
+    m_close->setVisible(!m_embedded && m_closeAllowed);
     updateNavigation();
 }
 
@@ -1579,6 +1895,45 @@ bool CloneWizardDialog::startRun(const QString &action)
     return true;
 }
 
+bool CloneWizardDialog::startSave()
+{
+    if (m_running || !saveMode() || sourceIid().isEmpty() || !m_saveFolderOk)
+        return false;
+    const QString path = m_savePath->text().trimmed();
+    QJsonObject body{{QStringLiteral("run_id"), QUuid::createUuid().toString(QUuid::Id128)},
+                     {QStringLiteral("action"), QStringLiteral("save_image")},
+                     {QStringLiteral("source"), sourceIid()},
+                     {QStringLiteral("partitions"), selectionBody().value(QStringLiteral("partitions"))},
+                     {QStringLiteral("image"), QJsonObject{{QStringLiteral("path"), path},
+                                                            {QStringLiteral("name"), m_saveName->text().trimmed()}}},
+                     {QStringLiteral("options"), QJsonObject{{QStringLiteral("compression"),
+                                                              m_compress->isChecked() ? QStringLiteral("auto") : QStringLiteral("off")}}}};
+    m_settings->setValue(QStringLiteral("save_parent"), QFileInfo(path).absolutePath());
+    m_runId = body.value(QStringLiteral("run_id")).toString();
+    m_runAction = QStringLiteral("save_image");
+    m_finished = false;
+    m_runStates.clear();
+    buildRunTree();
+    m_runProgress->setValue(0);
+    m_log->appendPlainText(QStringLiteral("--- Сохранение образа: %1").arg(path));
+    m_runStatus->setText(QStringLiteral("Сохранение образа…"));
+    m_status->setText(m_runStatus->text());
+    m_saveFolderOk = false;  // папка будет занята образом
+    setRunning(true);
+    const QString runId = m_runId;
+    m_connection->request("POST", QStringLiteral("/clone/runs"), body, {}, this, [this, runId](const ApiResult &result) {
+        if (result.ok || runId != m_runId)
+            return;
+        m_log->appendPlainText(QStringLiteral("Ошибка запуска: %1").arg(result.message));
+        m_runStatus->setText(QStringLiteral("Ошибка запуска: %1").arg(result.message));
+        m_status->setText(m_runStatus->text());
+        m_runId.clear();
+        setRunning(false);
+        checkSaveFolder();
+    });
+    return true;
+}
+
 void CloneWizardDialog::abortRun()
 {
     if (!m_running || m_runId.isEmpty())
@@ -1594,6 +1949,21 @@ void CloneWizardDialog::buildRunTree()
     m_runTree->clear();
     m_runItems.clear();
     m_runParts.clear();
+    if (m_runAction == QLatin1String("save_image")) {
+        auto *source = new QTreeWidgetItem(m_runTree);
+        source->setText(RunHostColumn, QStringLiteral("%1 (источник образа)").arg(hostName(sourceIid())));
+        m_runItems.insert(sourceIid(), source);
+        for (const QString &key : selectedPartitions()) {
+            if (m_selected.value(key))
+                continue;
+            auto *part = new QTreeWidgetItem(source);
+            part->setText(RunHostColumn, key);
+            part->setText(RunPhaseColumn, QStringLiteral("В очереди"));
+            m_runParts[sourceIid()].insert(key, part);
+        }
+        source->setExpanded(true);
+        return;
+    }
     if (m_runAction == QLatin1String("clone")) {
         auto *source = new QTreeWidgetItem(m_runTree);
         source->setText(RunHostColumn, QStringLiteral("%1 (источник)").arg(hostName(sourceIid())));
@@ -1607,7 +1977,10 @@ void CloneWizardDialog::buildRunTree()
             if (!row.active())
                 continue;
             auto *part = new QTreeWidgetItem(item);
-            part->setText(RunHostColumn, QStringLiteral("%1 -> %2").arg(row.key, row.action == QLatin1String("replace") ? row.device : row.disk));
+            const bool onPartition = row.action == QLatin1String("replace") || row.action == QLatin1String("merge");
+            part->setText(RunHostColumn, QStringLiteral("%1 -> %2%3").arg(row.key, onPartition ? row.device : row.disk,
+                                                                          row.action == QLatin1String("merge")
+                                                                              ? QStringLiteral(" (файлы)") : QString()));
             part->setText(RunPhaseColumn, QStringLiteral("В очереди"));
             m_runParts[target.iid].insert(row.key, part);
         }
@@ -1754,6 +2127,14 @@ void CloneWizardDialog::applyRunItem(const QJsonObject &item)
 
 void CloneWizardDialog::updateRunTotals()
 {
+    if (m_runAction == QLatin1String("save_image")) {
+        const QJsonObject state = m_runStates.value(sourceIid());
+        const QString status = str(state, "state");
+        m_runProgress->setValue(Terminal.contains(status) ? 1000 : int(state.value(QStringLiteral("percent")).toDouble() * 10));
+        if (m_running)
+            m_runStatus->setText(str(state, "phase").isEmpty() ? QStringLiteral("Сохранение образа…") : str(state, "phase"));
+        return;
+    }
     double sum = 0;
     int count = 0;
     int done = 0;
@@ -1798,8 +2179,16 @@ void CloneWizardDialog::onFinished(const QJsonObject &data)
     }
     m_finished = true;
     updateRunTotals();
-    const QString title = m_runAction == QLatin1String("clone") ? QStringLiteral("Клонирование") : QStringLiteral("Проверка");
-    const QString text = aborted ? QStringLiteral("%1 прервано: успешно %2, с ошибкой %3").arg(title).arg(ok).arg(failed)
+    if (m_runAction == QLatin1String("save_image"))
+        checkSaveFolder();
+    const QString title = m_runAction == QLatin1String("clone")        ? QStringLiteral("Клонирование")
+                          : m_runAction == QLatin1String("save_image") ? QStringLiteral("Сохранение образа")
+                                                                       : QStringLiteral("Проверка");
+    const QString text = m_runAction == QLatin1String("save_image")
+                             ? (ok ? QStringLiteral("Образ сохранён: %1").arg(m_savePath->text().trimmed())
+                                   : aborted ? QStringLiteral("Сохранение образа прервано")
+                                             : QStringLiteral("Образ не сохранён: %1").arg(str(m_runStates.value(sourceIid()), "error")))
+                         : aborted ? QStringLiteral("%1 прервано: успешно %2, с ошибкой %3").arg(title).arg(ok).arg(failed)
                                  : QStringLiteral("%1 завершено: успешно %2, с ошибкой %3").arg(title).arg(ok).arg(failed);
     m_runStatus->setText(text);
     m_status->setText(text);

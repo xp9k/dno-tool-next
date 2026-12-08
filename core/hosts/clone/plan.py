@@ -2,7 +2,8 @@
 
 Вход - ответы "inspect" скрипта хоста. Для каждой цели и каждого выбранного раздела
 источника считается действие: заменить раздел цели с той же меткой или точкой монтирования,
-занять свободную область, взять место у другого раздела цели (сжатие) или ничего. Сжатие:
+занять свободную область, взять место у другого раздела цели (сжатие), скопировать файлы в
+существующую ФС раздела цели без очистки (merge, только по выбору оператора) или ничего. Сжатие:
 btrfs - на лету, ext2/3/4 - сразу (смонтированный отключается на время сжатия, программы на нём
 завершаются), ext с точкой, без которой система не работает, - при перезагрузке.
 Оператор может закрепить выбор ячейки (pins); закреплённые строки раскладываются первыми.
@@ -28,6 +29,8 @@ LIVE_BLOCKED = ("/", "/usr", "/var", "/tmp")
 # Не заменяются и с перезагрузкой: корень и /usr (его монтирует initramfs).
 REBOOT_BLOCKED = ("/", "/usr")
 EXT = ("ext2", "ext3", "ext4")
+# Действия, при которых раздел переносится.
+ACTIVE = ("replace", "free", "shrink", "merge")
 ESP_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 # Типы разделов для копии образом, если таблицы источника и цели разные.
 DATA_FS = ("ntfs", "exfat", "vfat", "msdos")
@@ -108,7 +111,7 @@ def source_rows(inspect: dict[str, Any], selection: list[dict[str, Any]]) -> lis
                 "uuid": part.get("uuid") or "", "partuuid": part.get("partuuid") or "", "path": part.get("path") or "",
                 "method": part.get("method") or "", "majmin": part.get("majmin") or "",
                 "mountpoints": list(part.get("mountpoints") or []), "system": bool(part.get("system")),
-                "btrfs": part.get("btrfs") or {},
+                "btrfs": part.get("btrfs") or {}, "stream": part.get("stream") or {},
             })
     return rows
 
@@ -281,14 +284,19 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
         "old_uuid": "", "new_table": False, "warnings": [], "reason": "", "choices": [],
         "swap": source["kind"] == "swap", "role": source.get("role") or "data",
         "unmount": [], "hide": [], "reboot": False, "offline": False, "image": image, "part_type": "",
-        "keep_uuid": False, "shrink": "", "shrink_fstype": "", "shrink_unmount": [],
+        "keep_uuid": False, "shrink": "", "shrink_fstype": "", "shrink_unmount": [], "target_fstype": "",
     }
-    tool = MKFS_TOOL.get(source["fstype"] or "")
-    if not image and tools and tool and not tools.get(tool):
-        row["reason"] = f"На цели нет {tool.replace('_', '.')}"
+    blocked = _stream_reason(source, tools)
+    if blocked:
+        row["reason"] = blocked
         row["choices"] = [{"value": "skip", "text": "Не переносить", "enabled": True, "reason": ""}]
         row["action"] = "none"
         return row
+    tool = MKFS_TOOL.get(source["fstype"] or "")
+    # Без mkfs этой ФС новый раздел не создать, но файлы в существующую ФС скопировать можно.
+    no_mkfs = f"На цели нет {tool.replace('_', '.')}" if not image and tools and tool and not tools.get(tool) else ""
+    replace_parts = [] if no_mkfs else parts
+    regions = [] if no_mkfs else state.regions
     default_mount = source["mount"] if source["mount"] and source["mount"] not in SYSTEM_MOUNTS \
         and source["mount"] not in fstab_mounts else ""
     if source["kind"] == "swap" or image:
@@ -296,7 +304,7 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
     choices: list[dict[str, Any]] = []
     auto = None
     # 1. Замена раздела цели.
-    for disk, part in parts:
+    for disk, part in replace_parts:
         reason = _replaceable(disk, part)
         if part["path"] in state.used_parts or part["path"] in state.shrink:
             continue
@@ -341,7 +349,7 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
         if auto is None and _matches(source, part):
             auto = value
     # 2. Свободные области.
-    for region in state.regions:
+    for region in regions:
         disk = disks.get(region.disk) or {}
         if _dos_full(disk, state):
             continue
@@ -352,8 +360,8 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
             text += " (новая таблица GPT)"
         choices.append({"value": f"free:{region.disk}:{region.origin}", "enabled": True, "reason": "", "text": text})
     if auto is None:
-        best = [r for r in state.regions if r.size >= desired and not _dos_full(disks.get(r.disk) or {}, state)]
-        fits = [r for r in state.regions if r.size >= need and not _dos_full(disks.get(r.disk) or {}, state)]
+        best = [r for r in regions if r.size >= desired and not _dos_full(disks.get(r.disk) or {}, state)]
+        fits = [r for r in regions if r.size >= need and not _dos_full(disks.get(r.disk) or {}, state)]
         if best:
             region = min(best, key=lambda r: r.size)
             auto = f"free:{region.disk}:{region.origin}"
@@ -364,7 +372,7 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
     quiet: list[str] = []
     rebooting: list[str] = []
     offline = target.get("offline") or {}
-    for disk, part in sorted(parts, key=lambda item: not item[1].get("system")):
+    for disk, part in sorted(replace_parts, key=lambda item: not item[1].get("system")):
         if part["path"] in state.used_parts:
             continue
         mode, why = _shrink_mode(disk, part)
@@ -404,12 +412,17 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
     if auto is None:
         # Сам по себе план не отключает занятые точки: это выбирает оператор в ячейке.
         auto = (quiet or rebooting or [None])[0]
+    # 4. Копирование файлов в существующую ФС (план сам его не выбирает).
+    choices += _merge_choices(source, parts, state)
     choices.append({"value": "skip", "text": "Не переносить", "enabled": True, "reason": ""})
     row["choices"] = choices
     enabled = {c["value"] for c in choices if c["enabled"]}
     choice = pin if pin in enabled else auto
     if pin and pin not in enabled:
         row["warnings"].append("Прежний выбор больше недоступен: план пересчитан")
+    if choice is None and no_mkfs:
+        row["reason"] = no_mkfs
+        return row
     if choice is None:
         row["reason"] = f"Нет места для раздела (нужно не меньше {size_text(need)})"
         disabled = [c for c in choices if not c["enabled"]]
@@ -450,6 +463,22 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
             row["warnings"].append(f"Цель перезагрузится до переноса ({', '.join(mounts)} не подключится) и после него")
         if image and int(part.get("size") or 0) > desired:
             row["warnings"].append(f"Образ меньше раздела {part['path']}: остаток раздела не используется")
+        return row
+    if action == "merge":
+        disk, part = next((d, p) for d, p in parts if p["path"] == ref)
+        state.used_parts.add(ref)
+        mounts = list(part.get("mountpoints") or [])
+        row.update(action="merge", device=ref, disk=disk["path"], size=int(part.get("size") or 0),
+                   number=int(part.get("number") or 0), target_fstype=part.get("fstype") or "",
+                   target_mount=part.get("fstab_mount") or (mounts[0] if mounts else ""))
+        row["warnings"].append(f"Файлы источника допишутся в {ref}: совпадающие по имени заменятся, "
+                               "остальные данные раздела сохранятся")
+        avail = part.get("avail")
+        if isinstance(avail, int) and avail < int(source.get("used") or 0):
+            row["warnings"].append(f"На {ref} свободно {size_text(avail)}, данные источника занимают "
+                                   f"{size_text(source.get('used'))}: места может не хватить")
+        if mounts:
+            row["warnings"].append(f"{ref} смонтирован ({', '.join(mounts)}): файлы пишутся в работающую систему")
         return row
     if action == "free":
         disk_path, _, origin = ref.rpartition(":")
@@ -501,6 +530,53 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
         return row
     row["reason"] = "Неизвестный выбор"
     return row
+
+
+def _stream_reason(source: dict, tools: dict) -> str:
+    """Чего цели не хватает, чтобы принять раздел из образа (распаковка, приём btrfs), или пусто."""
+    stream = source.get("stream") or {}
+    if not stream or not tools:
+        return ""
+    compression = stream.get("compression") or "none"
+    if compression in ("zstd", "gzip") and not tools.get(compression):
+        return f"На цели нет {compression}: раздел в образе сжат им"
+    if stream.get("format") == "send" and not tools.get("btrfs"):
+        return "На цели нет btrfs (btrfs-progs): раздел в образе сохранён потоком btrfs"
+    return ""
+
+
+def _merge_choices(source: dict, parts, state: _State) -> list[dict[str, Any]]:
+    """Пункты «Скопировать файлы в ...»: существующие ФС цели, куда можно дописать файлы."""
+    if source["kind"] != "fs" or source.get("image"):
+        return []
+    btrfs = source.get("btrfs") or {}
+    nested = source["fstype"] == "btrfs" and bool(btrfs.get("subvolumes"))
+    stream = (source.get("stream") or {}).get("format") or ""
+    choices = []
+    for disk, part in parts:
+        fstype = part.get("fstype") or ""
+        path = part["path"]
+        if fstype not in SUPPORTED or path in state.used_parts or path in state.shrink:
+            continue
+        if disk.get("removable") or disk.get("ro") or part.get("extended") or part.get("holders"):
+            continue
+        mounts = list(part.get("mountpoints") or [])
+        reason = ""
+        if part.get("mounted_ro"):
+            reason = "Раздел смонтирован только для чтения"
+        elif part.get("system") or any(mount_blocked(m, LIVE_BLOCKED) for m in mounts):
+            reason = f"Раздел работающей системы ({', '.join(mounts) or '/'}): файлы в него не копируются"
+        elif part.get("avail") is None:
+            reason = "Раздел не удалось прочитать при анализе"
+        elif fstype == "btrfs" and part.get("btrfs_devices", 1) > 1:
+            reason = "btrfs на нескольких устройствах"
+        elif nested and fstype != "btrfs":
+            reason = "В разделе источника есть подтома btrfs: файлы копируются только в btrfs"
+        elif stream == "send" and fstype != "btrfs":
+            reason = "Раздел в образе сохранён потоком btrfs: файлы копируются только в btrfs"
+        choices.append({"value": f"merge:{path}", "enabled": not reason, "reason": reason,
+                        "text": f"Скопировать файлы в {_part_text(part)}"})
+    return choices
 
 
 def _image_type(source: dict, disk: dict) -> str:
@@ -590,6 +666,10 @@ def steps_for(rows: list[dict[str, Any]], kinds: dict[str, str] | None = None) -
             else:
                 steps.append({"do": "shrink_ext", "unmount": list(row.get("shrink_unmount") or []), **step})
     for row in rows:
+        if row["action"] == "merge":
+            steps.append({"do": "merge", "key": row["key"], "device": row["device"], "disk": row["disk"],
+                          "fstype": row.get("target_fstype") or ""})
+            continue
         if row["action"] not in ("replace", "free", "shrink"):
             continue
         common = {"key": row["key"], "fstype": "" if row["swap"] else row["fstype"], "label": row["label"],

@@ -11,10 +11,12 @@
 - lease <op> <секунд> / unlease <op> - замок хоста на время операции;
 - prepare <json> - шаги цели: новая таблица GPT, сжатие btrfs на лету, сжатие ext2/3/4 без
   перезагрузки, создание и замена разделов, файловые системы (dry_run - только список команд);
-- send <json> - поток tar раздела источника в stdout (со сжатием); раздел с ФС, которую скрипт
-  не разбирает (ntfs, LUKS, без ФС), идёт образом целиком;
+- send <json> - поток раздела источника в stdout (со сжатием): tar, а btrfs с подтомами при
+  format=send - кадры (tar верхнего тома и "btrfs send" каждого подтома, см. FrameWriter); раздел
+  с ФС, которую скрипт не разбирает (ntfs, LUKS, без ФС), идёт образом целиком;
 - receive <json> - приём потока в новую ФС цели (образ - прямо в раздел), правка fstab внутри
-  копии и UUID в настройках загрузчика копии раздела EFI;
+  копии и UUID в настройках загрузчика копии раздела EFI; merge - файлы дописываются в
+  существующую ФС раздела без очистки (совпадающие заменяются, остальное остаётся);
 - finalize <json> - fstab самой цели (замены, новые точки, swap), снятие замка;
 - authorize-add/authorize-remove, direct-entry, send-direct - прямая передача источник -> цели
   по временному ключу root (принудительная команда, параметры приёма только из jobs.json цели);
@@ -113,6 +115,13 @@ VCONSOLE_SETUP = ("/usr/lib/systemd/systemd-vconsole-setup", "/lib/systemd/syste
 LIVE_EXCLUDES = ("./proc/*", "./sys/*", "./dev/*", "./run/*", "./tmp/*")
 ALWAYS_EXCLUDES = ("./.dno-clone-*", "./.dno-snapshots", "./lost+found/*")
 SKIP_SUBVOLS = (".snapshots", ".dno-snapshots")
+# Параметр сжатия btrfs, который переносится на копию (монтирование цели и fstab).
+COMPRESS_RE = re.compile(r"^compress(-force)?(=[a-z0-9:]{1,16})?$")
+# Кадры потока btrfs: тип (H - описание элемента, D - данные, E - конец элемента, Z - конец потока)
+# и длина; элементы - "tar" верхнего тома и "send" подтомов.
+FRAME_HEAD = struct.Struct(">cI")
+FRAME_MAX = 1024 * 1024
+NAME_RE = re.compile(r"^[0-9A-Za-z_.-]{1,64}$")
 REASONS = {
     "LVM2_member": "Физический том LVM",
     "linux_raid_member": "Участник программного RAID",
@@ -431,6 +440,8 @@ def parse_mountinfo(text):
             "fstype": parts[sep + 1],
             "source": _unescape(parts[sep + 2]),
             "ro": "ro" in options,
+            # Параметры точки и параметры ФС (у btrfs там compress=...).
+            "options": options + (parts[sep + 3].split(",") if len(parts) > sep + 3 else []),
         })
     return mounts
 
@@ -450,7 +461,8 @@ def parse_fstab(text):
         parts = line.split()
         if len(parts) < 3:
             continue
-        entries.append({"spec": parts[0], "file": _unescape(parts[1]), "vfstype": parts[2]})
+        entries.append({"spec": parts[0], "file": _unescape(parts[1]), "vfstype": parts[2],
+                        "options": parts[3] if len(parts) > 3 else "defaults"})
     return entries
 
 
@@ -590,25 +602,31 @@ def partition_path(disk, number):
     return "%s%s%d" % (base, "p" if base[-1:].isdigit() else "", number)
 
 
-def fstab_mount(entries, part):
+def fstab_entry(entries, part):
+    """Строка fstab раздела или None."""
     for entry in entries:
         spec = entry["spec"]
         key, _, value = spec.partition("=")
         if key == "UUID" and value and value.lower() == part["uuid"].lower():
-            return entry["file"]
+            return entry
         if key == "PARTUUID" and value and value.lower() == part["partuuid"]:
-            return entry["file"]
+            return entry
         if key == "LABEL" and value and value == part["label"]:
-            return entry["file"]
+            return entry
         if key == "PARTLABEL" and value and value == part["partlabel"]:
-            return entry["file"]
+            return entry
         if spec == part["path"]:
-            return entry["file"]
+            return entry
         if part["uuid"] and spec == "/dev/disk/by-uuid/" + part["uuid"]:
-            return entry["file"]
+            return entry
         if part["partuuid"] and spec == "/dev/disk/by-partuuid/" + part["partuuid"]:
-            return entry["file"]
-    return ""
+            return entry
+    return None
+
+
+def fstab_mount(entries, part):
+    entry = fstab_entry(entries, part)
+    return entry["file"] if entry else ""
 
 
 def classify(part):
@@ -865,10 +883,52 @@ def parse_subvolumes(list_text, default_text):
     return paths, default, skipped
 
 
-def btrfs_subvolumes(top):
+def parse_subvolume_ids(list_text):
+    """Номера подтомов по выводу "btrfs subvolume list": {"256": "home", ...}."""
+    ids = {}
+    for line in list_text.splitlines():
+        match = re.match(r"^ID\s+(\d+)\s.*?\spath\s+(.+)$", line.strip())
+        if not match:
+            continue
+        path = match.group(2).strip()
+        if path.startswith("<FS_TREE>/"):
+            path = path[len("<FS_TREE>/"):]
+        ids[match.group(1)] = path
+    return ids
+
+
+def compress_option(options):
+    """Сжатие btrfs из параметров монтирования: "compress=zstd:3", "compress-force=lzo" или пусто."""
+    found = ""
+    for item in options or []:
+        key, _, value = item.partition("=")
+        if key in ("compress", "compress-force"):
+            found = "" if value in ("no", "none", "false") else item
+        elif key == "nocompress":
+            found = ""
+    return found if COMPRESS_RE.match(found) else ""
+
+
+def btrfs_info(top, compress=""):
+    """Подтома (пути и номера), подтом по умолчанию, только для чтения, пропущенные, сжатие."""
     listing = run(["btrfs", "subvolume", "list", top], timeout=120, check=False).stdout
     default = run(["btrfs", "subvolume", "get-default", top], timeout=60, check=False).stdout
-    return parse_subvolumes(listing, default)
+    readonly = run(["btrfs", "subvolume", "list", "-r", top], timeout=120, check=False).stdout
+    subvols, default_path, skipped = parse_subvolumes(listing, default)
+    ids = parse_subvolume_ids(listing)
+    ro = sorted(set(parse_subvolume_ids(readonly).values()) & set(subvols))
+    return {"subvolumes": subvols, "default": default_path, "skipped": skipped, "ids": ids, "readonly": ro,
+            "compress": compress}
+
+
+def btrfs_compress(part, mounts, entries):
+    """Сжатие btrfs раздела: из его монтирований, иначе из строки fstab."""
+    for mount in mounts:
+        found = compress_option(mount.get("options"))
+        if found:
+            return found
+    entry = fstab_entry(entries, part)
+    return compress_option((entry or {}).get("options", "").split(",")) if entry else ""
 
 
 def tool_flags():
@@ -934,9 +994,10 @@ def snapshots_busy():
     return False
 
 
-def enrich(disks, mountinfo_text):
+def enrich(disks, mountinfo_text, fstab_text=""):
     """Занятость разделов, btrfs и временное монтирование несмонтированных ФС."""
     mounts = parse_mountinfo(mountinfo_text)
+    entries = parse_fstab(fstab_text)
     scratch = posixpath.join(RUN_DIR, "inspect-%d" % os.getpid())
     for disk in disks:
         for part in disk["partitions"]:
@@ -955,8 +1016,7 @@ def enrich(disks, mountinfo_text):
                         options = "subvolid=5" + (",ro" if part["mounted_ro"] else "")
                         with TempMount(part["path"], scratch, options) as top:
                             part.update(btrfs_usage(top))
-                            subvols, default, skipped = btrfs_subvolumes(top)
-                            part["btrfs"] = {"subvolumes": subvols, "default": default, "skipped": skipped}
+                            part["btrfs"] = btrfs_info(top, btrfs_compress(part, own, entries))
                     except OpError as error:
                         part["mount_error"] = str(error)
                 continue
@@ -966,8 +1026,7 @@ def enrich(disks, mountinfo_text):
                     part["used"], part["avail"] = statvfs_usage(path)
                     if fstype == "btrfs":
                         part.update(btrfs_usage(path))
-                        subvols, default, skipped = btrfs_subvolumes(path)
-                        part["btrfs"] = {"subvolumes": subvols, "default": default, "skipped": skipped}
+                        part["btrfs"] = btrfs_info(path, btrfs_compress(part, [], entries))
             except OpError as error:
                 part["mount_error"] = str(error)
         for part in disk["partitions"]:
@@ -1014,7 +1073,7 @@ def inspect():
     mountinfo = read_text("/proc/self/mountinfo")
     fstab = read_text("/etc/fstab")
     disks = build_inventory(nodes, tables, mountinfo, read_text("/proc/swaps"), fstab, holders)
-    enrich(disks, mountinfo)
+    enrich(disks, mountinfo, fstab)
     annotate_users(disks)
     return {
         "fstab_mounts": [entry["file"] for entry in parse_fstab(fstab)],
@@ -1603,6 +1662,18 @@ def prepare(params):
                 commands += shrink_btrfs(step, no_tell, dry, ctx)
             elif kind == "shrink_ext":
                 commands += shrink_ext(step, no_tell, dry, ctx)
+            elif kind == "merge":
+                # Файлы допишутся в существующую ФС: раздел не трогается, только проверяется.
+                device = step["device"]
+                commands.append("копирование файлов в %s (раздел не очищается)" % device)
+                if not dry:
+                    if not node_majmin(device):
+                        raise OpError("Нет устройства %s" % device)
+                    info = blkid(device)
+                    if step.get("fstype") and info.get("fstype") and info["fstype"] != step["fstype"]:
+                        raise OpError("Файловая система %s изменилась после анализа" % device)
+                    info.update(created=False, merge=True, disk=step.get("disk") or "", number=0)
+                    rows[step["key"]] = info
             elif kind in ("create", "replace"):
                 device, cmds = make_partition(step, no_tell, dry, created, wiped, ctx)
                 commands += cmds
@@ -1822,7 +1893,8 @@ def undo(params):
     restored = []
     for item in params.get("items") or []:
         device = item.get("device") or ""
-        if not device or device_busy(device):
+        # Раздел, куда дописывались файлы, не очищается никогда: его данные остаются.
+        if not device or is_true(item.get("merge")) or device_busy(device):
             continue
         if not item.get("created") and restore_partition(params["op"], device):
             restored.append(device)
@@ -2056,13 +2128,17 @@ class Source:
         if majmin_changed(device, p.get("majmin")):
             raise OpError("Устройство %s изменилось после анализа" % device)
         if fstype == "btrfs":
-            options = "subvolid=5" + (",ro" if method in ("ro-mount", "mounted-ro") else "")
+            # Поток btrfs send идёт только из снимков только для чтения: несмонтированный раздел
+            # для их создания подключается на запись (снимки удаляются в close).
+            send = p.get("format") == "send" and method in ("snapshot", "ro-mount")
+            readonly = method in ("ro-mount", "mounted-ro") and not send
+            options = "subvolid=5" + (",ro" if readonly else "")
             top = TempMount(device, posixpath.join(self.directory, "src-top"), options)
             top.__enter__()
             self.mounts.append(top)
             self._save()
-            subvols = [s for s in p.get("subvolumes") or [] if isinstance(s, str) and s and ".." not in s.split("/")]
-            if method == "snapshot":
+            subvols = safe_subvols(p.get("subvolumes"))
+            if method == "snapshot" or send:
                 self.snapdir = posixpath.join(top.path, ".dno-clone-" + check_op(p["op"]))
                 os.makedirs(self.snapdir, 0o700, exist_ok=True)
                 self._save()
@@ -2112,6 +2188,125 @@ class Source:
 
 def read_chunk(stream):
     return stream.read1(CHUNK) if hasattr(stream, "read1") else stream.read(CHUNK)
+
+
+def safe_subvols(values):
+    """Пути подтомов от верхнего тома без выхода за его пределы."""
+    return [s for s in values or [] if isinstance(s, str) and s and not s.startswith("/")
+            and ".." not in s.split("/")]
+
+
+class FrameWriter:
+    """Кадры потока btrfs: описание элемента, его данные кусками, конец элемента, конец потока."""
+
+    def __init__(self, write):
+        self.write = write
+
+    def record(self, kind, payload=b""):
+        self.write(FRAME_HEAD.pack(kind, len(payload)) + payload)
+
+    def header(self, item):
+        self.record(b"H", json.dumps(item, ensure_ascii=False).encode("utf-8"))
+
+    def data(self, chunk):
+        for offset in range(0, len(chunk), FRAME_MAX):
+            self.record(b"D", chunk[offset:offset + FRAME_MAX])
+
+    def end(self):
+        self.record(b"E")
+
+    def finish(self):
+        self.record(b"Z")
+
+
+def read_exact(read, size, start=False):
+    """Ровно size байт; конец потока посреди кадра - ошибка (в начале потока - «поток пуст»)."""
+    parts = []
+    left = size
+    while left:
+        data = read(left)
+        if not data:
+            if start and left == size:
+                raise OpError("Поток данных пуст: источник ничего не передал")
+            raise OpError("Поток данных оборвался")
+        parts.append(data)
+        left -= len(data)
+    return b"".join(parts)
+
+
+def read_frames(read):
+    """Кадры потока: (тип, данные) до кадра Z включительно."""
+    first = True
+    while True:
+        kind, size = FRAME_HEAD.unpack(read_exact(read, FRAME_HEAD.size, start=first))
+        first = False
+        if kind not in (b"H", b"D", b"E", b"Z") or size > FRAME_MAX:
+            raise OpError("Неверный поток данных")
+        yield kind, read_exact(read, size) if size else b""
+        if kind == b"Z":
+            return
+
+
+def pump_process(proc, frames, done, total, last):
+    """Вывод процесса кадрами данных; ответ - (передано, время последнего хода)."""
+    try:
+        while True:
+            data = read_chunk(proc.stdout)
+            if not data:
+                break
+            frames.data(data)
+            done += len(data)
+            if time.time() - last > 0.5:
+                emit_progress(done, max(total, done))
+                last = time.time()
+    except BaseException:
+        proc.kill()
+        raise
+    return done, last
+
+
+def log_tail(log):
+    log.seek(0)
+    tail = [line.strip() for line in log.read().splitlines() if line.strip()][-3:]
+    log.close()
+    return " ".join(tail)
+
+
+def produce_send(params, source, packer, directory, pids, total, xattrs, acls):
+    """Поток btrfs: подтома командой "btrfs send" (родители раньше вложенных), затем tar верхнего тома
+    (без подтомов: у них свои номера устройств). Каждый подтом отправляется целиком: "-c" без "-p"
+    требует найти родителя среди источников общих данных и для несвязанных подтомов отказывает."""
+    frames = FrameWriter(packer.write)
+    done = 0
+    last = 0.0
+    for prefix, path in source.items:
+        if not prefix:
+            continue
+        frames.header({"kind": "send", "path": prefix, "name": posixpath.basename(path)})
+        log = open(posixpath.join(directory, "send.err"), "w+")
+        proc = subprocess.Popen(["btrfs", "send", path], stdout=subprocess.PIPE, stderr=log)
+        pids.add(proc)
+        done, last = pump_process(proc, frames, done, total, last)
+        code = proc.wait()
+        tail = log_tail(log)
+        if code != 0:
+            raise OpError("btrfs send %s: %s" % (prefix, tail or "код %d" % code))
+        frames.end()
+    top = next((path for prefix, path in source.items if not prefix), None)
+    if top:
+        frames.header({"kind": "tar", "path": ""})
+        log = open(posixpath.join(directory, "tar.err"), "w+")
+        tar = subprocess.Popen(tar_create_command(top, "", "btrfs", False, xattrs, acls), stdout=subprocess.PIPE,
+                               stderr=log)
+        pids.add(tar)
+        done, last = pump_process(tar, frames, done, total, last)
+        code = tar.wait()
+        tail = log_tail(log)
+        if code != 0:
+            raise OpError("tar: %s" % (tail or "код %d" % code))
+        frames.end()
+    frames.finish()
+    return done
 
 
 class Packer:
@@ -2222,6 +2417,14 @@ def produce(params, sink, pids):
         last = 0.0
         phase("Передача")
         emit_progress(0, total)
+        if params.get("format") == "send":
+            # Приёмник ждёт кадры: без снимков (смонтирован только для чтения) поток не подменяется tar.
+            if params["fstype"] != "btrfs" or not source.snapshots:
+                raise OpError("Поток btrfs send невозможен: нет снимков подтомов")
+            done = produce_send(params, source, packer, directory, pids, total, xattrs, acls)
+            packer.close()
+            emit_progress(done, max(total, done))
+            return {"bytes": done, "warnings": warnings}
         live_root = params.get("method") == "live" and (params.get("mountpoint") or "") == "/"
         for prefix, path in source.items:
             log = open(posixpath.join(directory, "tar.err"), "w+")
@@ -2284,11 +2487,15 @@ def send(params):
 def rewrite_fstab(text, mapping):
     """Спецификации разделов источника -> разделы цели; комментарии и столбцы сохраняются.
 
-    mapping: {"uuid": {старый: новый}, "partuuid": {старый: новый}, "device": {путь: "UUID=новый"}}.
+    mapping: {"uuid": {старый: новый}, "partuuid": {старый: новый}, "device": {путь: "UUID=новый"},
+    "subvols": {ключ раздела источника: {номер подтома: путь}}} (ключ - UUID в нижнем регистре,
+    "PARTUUID=" + PARTUUID или путь устройства): subvolid=N у строк btrfs становится subvol=/путь,
+    номера подтомов у копии другие.
     Ответ: (текст, предупреждения о строках, которые ведут на разделы, которых нет на цели)."""
     uuids = {k.lower(): v for k, v in (mapping.get("uuid") or {}).items()}
     partuuids = {k.lower(): v for k, v in (mapping.get("partuuid") or {}).items()}
     devices = dict(mapping.get("device") or {})
+    subvols = mapping.get("subvols") or {}
     out = []
     warnings = []
     for line in text.splitlines(True):
@@ -2300,6 +2507,25 @@ def rewrite_fstab(text, mapping):
         new = None
         known = True
         key, _, value = spec.partition("=")
+        if key == "UUID":
+            old_key = value.lower()
+        elif key == "PARTUUID":
+            old_key = "PARTUUID=" + value.lower()
+        elif spec.startswith("/dev/disk/by-uuid/"):
+            old_key = spec.rsplit("/", 1)[1].lower()
+        elif spec.startswith("/dev/disk/by-partuuid/"):
+            old_key = "PARTUUID=" + spec.rsplit("/", 1)[1].lower()
+        else:
+            old_key = spec
+        rest = match.group(5)
+        ids = subvols.get(old_key)
+        columns = re.match(r"^(\s+)(\S+)(\s+)(\S+)(.*)$", rest, re.S)
+        if isinstance(ids, dict) and columns and columns.group(2) == "btrfs":
+            options, unknown = subvolid_to_path(columns.group(4), ids)
+            if unknown:
+                warnings.append("fstab копии: subvolid=%s (%s) - такого подтома у источника нет"
+                                % (unknown, _unescape(match.group(4))))
+            rest = columns.group(1) + columns.group(2) + columns.group(3) + options + columns.group(5)
         if key == "UUID" and value:
             new = "UUID=" + uuids[value.lower()] if value.lower() in uuids else None
             known = new is not None
@@ -2318,12 +2544,40 @@ def rewrite_fstab(text, mapping):
             new = devices.get(spec)
             known = new is not None
         if new:
-            out.append(match.group(1) + new + match.group(3) + match.group(4) + match.group(5))
+            out.append(match.group(1) + new + match.group(3) + match.group(4) + rest)
             continue
         if not known:
             warnings.append("fstab копии: %s (%s) - раздела нет на цели" % (spec, _unescape(match.group(4))))
-        out.append(line)
+        out.append(match.group(1) + spec + match.group(3) + match.group(4) + rest)
     return "".join(out), warnings
+
+
+def subvolid_to_path(options, ids):
+    """subvolid=N в параметрах монтирования btrfs -> subvol=/путь по номерам подтомов ids.
+
+    Если путь уже указан (subvol=), номер просто убирается: у копии номера другие. Верхний том
+    (5) одинаков у всех. Ответ: (параметры, номер, которого нет в ids, или пустая строка)."""
+    items = options.split(",")
+    if not any(item.startswith("subvolid=") for item in items):
+        return options, ""
+    has_path = any(item.startswith("subvol=") for item in items)
+    out = []
+    unknown = ""
+    for item in items:
+        if item.startswith("subvolid="):
+            number = item[len("subvolid="):]
+            if number == "5":
+                out.append(item)
+            elif has_path:
+                continue
+            elif number in ids:
+                out.append("subvol=/" + str(ids[number]).lstrip("/"))
+            else:
+                unknown = number
+                out.append(item)
+            continue
+        out.append(item)
+    return ",".join(out), unknown
 
 
 def fix_copied_fstab(root, subvols, mapping):
@@ -2471,82 +2725,267 @@ def receive_image(params, stdin_fd=0):
             "partuuid": info["partuuid"]}
 
 
+class StreamInput:
+    """Принимаемый поток: распаковка (если есть) и чтение кусками; total - принято байтов из stdin."""
+
+    def __init__(self, compression, stdin_fd, pids, meter):
+        self.fd = stdin_fd
+        self.meter = meter
+        self.total = 0
+        self.errors = []
+        self.dec = None
+        self.thread = None
+        command = decompressor(compression or "none")
+        if command:
+            self.dec = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            pids.add(self.dec)
+            self.thread = threading.Thread(target=self._feed, daemon=True)
+            self.thread.start()
+
+    def _take(self, size):
+        data = os.read(self.fd, size)
+        self.total += len(data)
+        self.meter.tick(self.total)
+        return data
+
+    def _feed(self):
+        try:
+            while True:
+                data = self._take(CHUNK)
+                if not data:
+                    break
+                self.dec.stdin.write(data)
+        except Exception as error:  # noqa: BLE001 - причина уходит итогом приёма
+            self.errors.append(error)
+        finally:
+            try:
+                self.dec.stdin.close()
+            except OSError:
+                pass
+
+    def read(self, size):
+        if self.dec is not None:
+            return self.dec.stdout.read(size)
+        return self._take(size)
+
+    def finish(self):
+        """Дочитать хвост и проверить распаковку."""
+        while self.read(CHUNK):
+            pass
+        if self.dec is not None:
+            self.thread.join()
+            if self.dec.wait() != 0:
+                raise OpError("Распаковка сжатого потока завершилась с кодом %d" % self.dec.returncode)
+            if self.errors:
+                raise OpError("Приём потока: %s" % self.errors[0])
+        self.meter.tick(self.total, final=True)
+
+    def kill(self):
+        if self.dec is not None and self.dec.poll() is None:
+            self.dec.kill()
+
+
+def place_subvolume(src, final, merge):
+    """Принятый подтом (только для чтения) -> снимок на запись на его месте; при дописывании в
+    существующий каталог - копия файлов (общие данные через reflink)."""
+    parent = posixpath.dirname(final)
+    if not os.path.isdir(parent):
+        os.makedirs(parent, 0o755)
+    if os.path.lexists(final):
+        if os.path.islink(final) or not os.path.isdir(final):
+            raise OpError("%s: на цели это не каталог" % final)
+        if not merge and not os.listdir(final):
+            # Пустой каталог на месте вложенного подтома в копии родителя.
+            os.rmdir(final)
+        else:
+            run(["cp", "-a", "--reflink=auto", src + "/.", final + "/"], timeout=86400)
+            return
+    run(["btrfs", "subvolume", "snapshot", src, final], timeout=600)
+
+
+def drop_staging(staging):
+    """Удалить принятые подтома и каталог приёма."""
+    if not os.path.isdir(staging):
+        return
+    for name in sorted(os.listdir(staging)):
+        path = posixpath.join(staging, name)
+        if run(["btrfs", "subvolume", "delete", path], timeout=600, check=False).returncode != 0 and os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+    try:
+        os.rmdir(staging)
+    except OSError:
+        pass
+
+
+def receive_frames(params, root, stream, directory, pids, merge, xattrs, acls):
+    """Кадры потока btrfs в смонтированный верхний том root: подтома через "btrfs receive" во временный
+    каталог и снимком на место, верхний том - tar. Принятые подтома удаляются в конце (снимки на
+    местах делят с ними данные)."""
+    staging = posixpath.join(root, ".dno-clone-recv-" + check_op(params.get("op")))
+    proc = log = item = None
+    try:
+        for kind, payload in read_frames(stream.read):
+            if kind == b"H":
+                if proc is not None:
+                    raise OpError("Неверный поток данных: элемент не закончен")
+                try:
+                    item = json.loads(payload.decode("utf-8"))
+                except ValueError:
+                    raise OpError("Неверный поток данных")
+                if not isinstance(item, dict):
+                    raise OpError("Неверный поток данных")
+                if item.get("kind") == "send":
+                    if not safe_subvols([item.get("path")]) or not NAME_RE.match(str(item.get("name") or "")):
+                        raise OpError("Неверный поток данных: путь подтома")
+                    os.makedirs(staging, 0o700, exist_ok=True)
+                    command = ["btrfs", "receive", staging]
+                elif item.get("kind") == "tar":
+                    command = tar_extract_command(root, "btrfs", xattrs, acls)
+                else:
+                    raise OpError("Неверный поток данных: элемент %s" % item.get("kind"))
+                log = open(posixpath.join(directory, "receive-item.err"), "w+")
+                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=log)
+                pids.add(proc)
+            elif kind == b"D":
+                if proc is None:
+                    raise OpError("Неверный поток данных: данные без элемента")
+                try:
+                    proc.stdin.write(payload)
+                except OSError:
+                    proc.wait()
+                    name = "btrfs receive %s" % item.get("path") if item.get("kind") == "send" else "tar"
+                    raise OpError("%s: %s" % (name, log_tail(log) or "приём прерван"))
+            elif kind == b"E":
+                if proc is None:
+                    raise OpError("Неверный поток данных: конец без элемента")
+                proc.stdin.close()
+                code = proc.wait()
+                tail = log_tail(log)
+                proc = None
+                if code != 0:
+                    name = "btrfs receive %s" % item.get("path") if item.get("kind") == "send" else "tar"
+                    raise OpError("%s: %s" % (name, tail or "код %d" % code))
+                if item.get("kind") == "send":
+                    place_subvolume(posixpath.join(staging, item["name"]), posixpath.join(root, item["path"]), merge)
+            elif kind == b"Z" and proc is not None:
+                raise OpError("Неверный поток данных: элемент не закончен")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        drop_staging(staging)
+
+
+def mark_readonly(root, paths):
+    """Подтома, которые у источника только для чтения, становятся такими и на цели."""
+    warnings = []
+    for path in safe_subvols(paths):
+        target = posixpath.join(root, path)
+        if os.path.isdir(target) and run(["btrfs", "property", "set", "-ts", target, "ro", "true"], timeout=60,
+                                         check=False).returncode != 0:
+            warnings.append("Подтом %s не удалось сделать только для чтения" % path)
+    return warnings
+
+
 def receive_into(params, stdin_fd=0):
-    """Принять поток tar в раздел params["device"] (ФС уже создана); образ - прямо в раздел."""
+    """Принять поток в раздел params["device"]: в новую ФС (создана разметкой) или с merge - дописать
+    файлы в существующую ФС (раздел может быть смонтирован; он не очищается и при ошибке). Образ -
+    прямо в раздел."""
     if is_true(params.get("image")):
         return receive_image(params, stdin_fd)
     op = check_op(params.get("op"))
     directory = op_dir(op)
     device, fstype = params["device"], params["fstype"]
-    reason = device_busy(device)
-    if reason:
-        raise OpError(reason)
+    merge = is_true(params.get("merge"))
+    fmt = params.get("format") or "tar"
+    if merge:
+        if not node_majmin(device):
+            raise OpError("Нет устройства %s" % device)
+        mounts = mounts_of(parse_mountinfo(read_text("/proc/self/mountinfo")), device, node_majmin(device))
+        if mounts and all(m["ro"] for m in mounts):
+            raise OpError("Раздел %s смонтирован только для чтения" % device)
+    else:
+        reason = device_busy(device)
+        if reason:
+            raise OpError(reason)
+    if fmt == "send" and fstype != "btrfs":
+        raise OpError("Поток btrfs можно принять только в btrfs")
+    options = "rw"
+    if fstype == "btrfs":
+        options += ",subvolid=5"
+        compress = params.get("compress") or ""
+        if not merge and COMPRESS_RE.match(compress) and compress:
+            # Данные источника были сжаты: копия пишется с тем же сжатием, иначе занимала бы больше.
+            options += "," + compress
     safe = re.sub(r"[^0-9A-Za-z]", "_", device)
     pids = Pids(directory, "receive-" + safe)
-    dst = TempMount(device, posixpath.join(directory, "dst-" + safe), "rw", fstype)
+    dst = TempMount(device, posixpath.join(directory, "dst-" + safe), options, fstype)
     ok = False
-    total = 0
-    screen_write("Приём раздела %s в %s" % (params.get("key") or "", device))
+    screen_write("%s раздела %s в %s" % ("Копирование файлов" if merge else "Приём", params.get("key") or "", device))
     meter = ScreenMeter("Принято " + device)
-    tar = dec = None
+    stream = None
     try:
         dst.__enter__()
-        subvols = [s for s in params.get("subvolumes") or [] if isinstance(s, str) and s and ".." not in s.split("/")]
-        if fstype == "btrfs":
+        subvols = safe_subvols(params.get("subvolumes"))
+        help_text = run(["tar", "--help"], timeout=30, check=False).stdout
+        xattrs, acls = "--xattrs" in help_text, "--acls" in help_text
+        if fstype == "btrfs" and fmt != "send":
             for path in sorted(subvols, key=lambda s: (s.count("/"), s)):
                 target = posixpath.join(dst.path, path)
+                if merge and os.path.lexists(target):
+                    continue
                 os.makedirs(posixpath.dirname(target), exist_ok=True)
                 run(["btrfs", "subvolume", "create", target], timeout=120)
-        help_text = run(["tar", "--help"], timeout=30, check=False).stdout
-        command = tar_extract_command(dst.path, fstype, "--xattrs" in help_text, "--acls" in help_text)
-        log = open(posixpath.join(directory, "untar-%s.err" % safe), "w+")
-        dec_cmd = decompressor(params.get("compression") or "none")
-        if dec_cmd:
-            dec = subprocess.Popen(dec_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            pids.add(dec)
-            tar = subprocess.Popen(command, stdin=dec.stdout, stderr=log)
-            dec.stdout.close()
-            feed = dec.stdin
+        stream = StreamInput(params.get("compression"), stdin_fd, pids, meter)
+        if fmt == "send":
+            receive_frames(params, dst.path, stream, directory, pids, merge, xattrs, acls)
+            stream.finish()
         else:
-            tar = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=log)
-            feed = tar.stdin
-        pids.add(tar)
-        while True:
-            data = os.read(stdin_fd, CHUNK)
-            if not data:
-                break
-            total += len(data)
-            feed.write(data)
-            meter.tick(total)
-        feed.close()
-        meter.tick(total, final=True)
-        if dec is not None and dec.wait() != 0:
-            raise OpError("Распаковка сжатого потока завершилась с кодом %d" % dec.returncode)
-        code = tar.wait()
-        log.seek(0)
-        tail = [line.strip() for line in log.read().splitlines() if line.strip()][-3:]
-        log.close()
-        if code != 0:
-            raise OpError("tar: %s" % (" ".join(tail) or "код %d" % code))
-        if total == 0:
-            raise OpError("Поток данных пуст: источник ничего не передал")
+            log = open(posixpath.join(directory, "untar-%s.err" % safe), "w+")
+            tar = subprocess.Popen(tar_extract_command(dst.path, fstype, xattrs, acls), stdin=subprocess.PIPE,
+                                   stderr=log)
+            pids.add(tar)
+            broken = False
+            try:
+                while True:
+                    data = stream.read(CHUNK)
+                    if not data:
+                        break
+                    tar.stdin.write(data)
+                tar.stdin.close()
+            except BrokenPipeError:
+                # tar завершился сам (ошибка записи, нет места): причина - в его выводе.
+                broken = True
+            except BaseException:
+                tar.kill()
+                raise
+            code = tar.wait()
+            tail = log_tail(log)
+            if code != 0 or broken:
+                raise OpError("tar: %s" % (tail or "код %d" % code))
+            stream.finish()
+            if stream.total == 0:
+                raise OpError("Поток данных пуст: источник ничего не передал")
         warnings = []
-        default = params.get("default_subvol") or ""
-        if fstype == "btrfs" and default and default in subvols:
-            run(["btrfs", "subvolume", "set-default", posixpath.join(dst.path, default)], timeout=60)
-        warnings += fix_copied_fstab(dst.path, subvols if fstype == "btrfs" else [], params.get("fstab_map") or {})
-        notes = fix_boot_configs(dst.path, params.get("fstab_map") or {}) if fstype == "vfat" else []
+        notes = []
+        if not merge:
+            default = params.get("default_subvol") or ""
+            if fstype == "btrfs" and default and default in subvols:
+                run(["btrfs", "subvolume", "set-default", posixpath.join(dst.path, default)], timeout=60)
+            if fstype == "btrfs":
+                warnings += mark_readonly(dst.path, params.get("readonly"))
+            warnings += fix_copied_fstab(dst.path, subvols if fstype == "btrfs" else [], params.get("fstab_map") or {})
+            notes = fix_boot_configs(dst.path, params.get("fstab_map") or {}) if fstype == "vfat" else []
         run(["sync"], timeout=600, check=False)
         ok = True
         screen_write("Раздел %s готов" % device)
-        return {"key": params.get("key"), "device": device, "bytes": total, "warnings": warnings, "notes": notes}
+        return {"key": params.get("key"), "device": device, "bytes": stream.total, "warnings": warnings,
+                "notes": notes}
     finally:
-        for proc in (tar, dec):
-            if proc is not None and proc.poll() is None:
-                proc.kill()
+        if stream is not None:
+            stream.kill()
         dst.close()
         pids.close()
-        if not ok and not device_busy(device):
+        if not ok and not merge and not device_busy(device):
             # Недописанная ФС не должна остаться пригодной к монтированию.
             run(["wipefs", "-a", device], timeout=120, check=False)
 
@@ -2592,8 +3031,23 @@ def update_target_fstab(text, replace, append, swaps):
                 norm = spec.lower()
             if norm in olds:
                 fstype = item.get("fstype") or match.group(6)
+                rest = match.group(7)
+                columns = re.match(r"^(\s+)(\S+)(.*)$", rest, re.S)
+                if columns:
+                    options = columns.group(2)
+                    if fstype != match.group(6):
+                        # Параметры прежней ФС новой не подходят (subvol= у ext4, errors= у btrfs).
+                        keep = [o for o in options.split(",") if o in ("nofail", "noauto") or o.startswith(HIDE_TAG)]
+                        options = ",".join([fstab_options(fstype)[0].split(",")[0]] + keep)
+                    elif fstype == "btrfs" and isinstance(item.get("subvols"), dict):
+                        # Номера подтомов прежней ФС цели -> пути: у новой ФС номера другие.
+                        options, unknown = subvolid_to_path(options, item["subvols"])
+                        if unknown:
+                            warnings.append("fstab цели: subvolid=%s (%s) - подтом прежней ФС не найден"
+                                            % (unknown, _unescape(match.group(4))))
+                    rest = columns.group(1) + options + columns.group(3)
                 lines[index] = "%s%s%s%s%s%s%s" % (match.group(1), "UUID=" + item["uuid"], match.group(3),
-                                                   match.group(4), match.group(5), fstype, match.group(7))
+                                                   match.group(4), match.group(5), fstype, rest)
     for item in append or []:
         mount = item.get("mount") or ""
         if not mount.startswith("/") or re.search(r"\s", mount):
@@ -2602,6 +3056,9 @@ def update_target_fstab(text, replace, append, swaps):
             warnings.append("Точка %s уже есть в fstab цели: строка не добавлена" % mount)
             continue
         options, tail = fstab_options(item.get("fstype"))
+        compress = item.get("compress") or ""
+        if item.get("fstype") == "btrfs" and compress and COMPRESS_RE.match(compress):
+            options += "," + compress
         lines.append("UUID=%s %s %s %s %s\n" % (item["uuid"], mount, item.get("fstype"), options, tail))
         mounts.add(mount)
     for item in swaps or []:
@@ -3330,6 +3787,9 @@ def cleanup(op):
     directory = posixpath.join(RUN_DIR, op)
     mounts = [m["target"] for m in parse_mountinfo(read_text("/proc/self/mountinfo"))
               if m["target"].startswith(directory + "/")]
+    for target in mounts:
+        # Подтома, принятые до прерывания потока btrfs, не должны остаться на цели.
+        drop_staging(posixpath.join(target, ".dno-clone-recv-" + op))
     for target in sorted(mounts, key=len, reverse=True):
         if run(["umount", target], timeout=120, check=False).returncode != 0:
             run(["umount", "-l", target], timeout=60, check=False)
