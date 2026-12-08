@@ -348,6 +348,10 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
 
     register_clone_routes(app, runtime, auth, lambda request: client_user(request))
 
+    from core.api.partition_routes import register_partition_routes
+
+    register_partition_routes(app, runtime, auth)
+
     from core.api.daemon_routes import register_daemon_routes
 
     register_daemon_routes(app, runtime, auth)

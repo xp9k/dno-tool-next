@@ -210,6 +210,11 @@ class CloneService:
             raise Stale("Анализ разметки устарел или не выполнялся: повторите анализ", stale)
         return out
 
+    def host_busy(self, iid: str) -> bool:
+        """Хост занят запуском клонирования (не анализом)."""
+        with self._lock:
+            return iid in self._busy
+
     # ------------------------------------------------------------------ образы
 
     def open_image(self, path: Any, owner: Any = None) -> dict[str, Any]:

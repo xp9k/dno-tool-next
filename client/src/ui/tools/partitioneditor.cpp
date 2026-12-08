@@ -1,0 +1,1544 @@
+#include "ui/tools/partitioneditor.h"
+
+#include "core/coreconnection.h"
+#include "protocol/configfile.h"
+#include "ui/common/hintlabel.h"
+#include "ui/common/icons.h"
+#include "ui/common/viewstate.h"
+#include "ui/main/devicetree.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QInputDialog>
+#include <QJsonDocument>
+#include <QKeySequence>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSettings>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QTabWidget>
+#include <QTime>
+#include <QTimer>
+#include <QToolBar>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QUuid>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace dno {
+
+namespace {
+
+QString str(const QJsonObject &object, const char *key)
+{
+    return object.value(QLatin1String(key)).toString();
+}
+
+qint64 num(const QJsonObject &object, const char *key)
+{
+    return qint64(object.value(QLatin1String(key)).toDouble());
+}
+
+QString sizeText(qint64 value)
+{
+    constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+    if (value < 0)
+        return QStringLiteral("?");
+    if (value >= qint64(gib))
+        return QStringLiteral("%1 ГиБ").arg(QString::number(value / gib, 'f', 1).replace(QLatin1Char('.'), QLatin1Char(',')));
+    if (value >= PartitionEditorDialog::Mib)
+        return QStringLiteral("%1 МиБ").arg(value / PartitionEditorDialog::Mib);
+    return QStringLiteral("%1 КиБ").arg(std::max<qint64>(1, value / 1024));
+}
+
+QString fsTitle(const QString &fstype)
+{
+    return fstype.isEmpty() ? QStringLiteral("без ФС") : fstype;
+}
+
+void collectNames(const QJsonArray &nodes, QHash<QString, QString> &names)
+{
+    for (const QJsonValue &value : nodes) {
+        const QJsonObject node = value.toObject();
+        if (str(node, "kind") == QLatin1String("host")) {
+            const QJsonObject host = node.value(QStringLiteral("host")).toObject();
+            const QString name = str(host, "name");
+            names.insert(str(host, "iid"), name.isEmpty() ? str(host, "host") : name);
+        } else {
+            collectNames(node.value(QStringLiteral("children")).toArray(), names);
+        }
+    }
+}
+
+const QString windowTitleText = QStringLiteral("Редактор разделов");
+
+// Окно размера и места раздела: свободно перед, размер, свободно после (МиБ); для нового раздела -
+// ещё ФС, метка, имя и тип.
+class PartitionSizeDialog : public QDialog
+{
+public:
+    struct Range {
+        qint64 low = 0;       // начало доступного места
+        qint64 high = 0;      // конец доступного места
+        qint64 start = 0;     // начало раздела сейчас
+        qint64 size = 0;      // размер сейчас
+        qint64 minSize = Mib;
+        qint64 maxSize = 0;
+        bool move = true;
+    };
+    static constexpr qint64 Mib = PartitionEditorDialog::Mib;
+
+    PartitionSizeDialog(const QString &title, const Range &range, QWidget *parent) : QDialog(parent), m_range(range)
+    {
+        setWindowTitle(title);
+        auto *layout = new QVBoxLayout(this);
+        m_form = new QFormLayout;
+        layout->addLayout(m_form);
+        const auto spin = [](qint64 max) {
+            auto *box = new QSpinBox;
+            box->setRange(0, int(std::min<qint64>(max, 2147483647)));
+            box->setSuffix(QStringLiteral(" МиБ"));
+            box->setAccelerated(true);
+            return box;
+        };
+        const qint64 total = (range.high - range.low) / Mib;
+        m_before = spin(total);
+        m_size = spin(total);
+        m_after = spin(total);
+        m_initBefore = (range.start - range.low) / Mib;
+        m_initSize = range.size / Mib;
+        m_size->setMinimum(int(std::max<qint64>(1, (range.minSize + Mib - 1) / Mib)));
+        m_size->setMaximum(int(std::max<qint64>(m_size->minimum(), range.maxSize / Mib)));
+        m_before->setValue(int(m_initBefore));
+        m_size->setValue(int(m_initSize));
+        m_before->setEnabled(range.move);
+        syncAfter();
+        m_form->addRow(QStringLiteral("Свободно перед:"), m_before);
+        m_form->addRow(QStringLiteral("Размер:"), m_size);
+        m_form->addRow(QStringLiteral("Свободно после:"), m_after);
+        m_limits = new HintLabel(QStringLiteral("Наименьший размер %1, наибольший %2, место %3%4")
+                                     .arg(sizeText(qint64(m_size->minimum()) * Mib), sizeText(qint64(m_size->maximum()) * Mib),
+                                          sizeText(range.high - range.low),
+                                          range.move ? QString() : QStringLiteral(" (раздел не перемещается)")));
+        m_form->addRow(QString(), m_limits);
+        connect(m_before, &QSpinBox::valueChanged, this, [this] {
+            if (m_sync)
+                return;
+            m_sync = true;
+            const int room = int((m_range.high - m_range.low) / Mib) - m_before->value();
+            if (m_size->value() > room)
+                m_size->setValue(std::max(m_size->minimum(), room));
+            if (m_before->value() + m_size->value() > (m_range.high - m_range.low) / Mib)
+                m_before->setValue(int((m_range.high - m_range.low) / Mib) - m_size->value());
+            syncAfter();
+            m_sync = false;
+        });
+        connect(m_size, &QSpinBox::valueChanged, this, [this] {
+            if (m_sync)
+                return;
+            m_sync = true;
+            const int total = int((m_range.high - m_range.low) / Mib);
+            if (m_before->value() + m_size->value() > total)
+                m_before->setValue(std::max(0, total - m_size->value()));
+            syncAfter();
+            m_sync = false;
+        });
+        connect(m_after, &QSpinBox::valueChanged, this, [this] {
+            if (m_sync)
+                return;
+            m_sync = true;
+            const int total = int((m_range.high - m_range.low) / Mib);
+            const int size = std::clamp(total - m_before->value() - m_after->value(), m_size->minimum(), m_size->maximum());
+            m_size->setValue(size);
+            syncAfter();
+            m_sync = false;
+        });
+        m_extra = new QFormLayout;
+        layout->addLayout(m_extra);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    }
+
+    QFormLayout *extra() const { return m_extra; }
+    QSpinBox *sizeBox() const { return m_size; }
+    QSpinBox *beforeBox() const { return m_before; }
+
+    // Начало и размер в байтах: неизменённые поля сохраняют точные прежние значения.
+    qint64 start() const
+    {
+        return m_before->value() == m_initBefore ? m_range.start : m_range.low + qint64(m_before->value()) * Mib;
+    }
+    qint64 size() const
+    {
+        const qint64 total = (m_range.high - m_range.low) / Mib;
+        if (m_size->value() == m_initSize && m_before->value() == m_initBefore)
+            return m_range.size;
+        // Раздел до конца места: конец - точная граница места.
+        if (m_before->value() + m_size->value() == total)
+            return m_range.high - start();
+        return qint64(m_size->value()) * Mib;
+    }
+
+private:
+    void syncAfter()
+    {
+        const bool was = m_after->blockSignals(true);
+        m_after->setValue(int(std::max<qint64>(0, (m_range.high - m_range.low) / Mib - m_before->value() - m_size->value())));
+        m_after->blockSignals(was);
+    }
+
+    Range m_range;
+    QFormLayout *m_form = nullptr;
+    QFormLayout *m_extra = nullptr;
+    QSpinBox *m_before = nullptr;
+    QSpinBox *m_size = nullptr;
+    QSpinBox *m_after = nullptr;
+    HintLabel *m_limits = nullptr;
+    qint64 m_initBefore = 0;
+    qint64 m_initSize = 0;
+    bool m_sync = false;
+};
+
+QComboBox *fsCombo(const QJsonArray &formats, const QString &current)
+{
+    auto *combo = new QComboBox;
+    for (const QJsonValue &value : formats) {
+        const QString fs = value.toString();
+        combo->addItem(fs.isEmpty() ? QStringLiteral("Без ФС (очистить)") : fs, fs);
+    }
+    const int index = combo->findData(current);
+    combo->setCurrentIndex(index >= 0 ? index : 0);
+    return combo;
+}
+
+QComboBox *typeCombo(const QJsonArray &types, const QString &currentKey)
+{
+    auto *combo = new QComboBox;
+    combo->addItem(QStringLiteral("По файловой системе"), QString());
+    for (const QJsonValue &value : types) {
+        const QJsonObject type = value.toObject();
+        combo->addItem(str(type, "text"), str(type, "key"));
+    }
+    const int index = combo->findData(currentKey);
+    combo->setCurrentIndex(index >= 0 ? index : 0);
+    return combo;
+}
+
+} // namespace
+
+PartitionEditorDialog::PartitionEditorDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent)
+    : QDialog(parent), m_connection(connection)
+{
+    setSizeGripEnabled(true);
+    setWindowTitle(windowTitleText);
+    setMinimumSize(820, 540);
+    resize(1220, 780);
+    collectNames(tree, m_names);
+
+    auto *layout = new QVBoxLayout(this);
+    auto *intro = new HintLabel(QStringLiteral(
+        "Отметьте хост в дереве: его разметка читается по SSH. Операции копятся в очереди и сразу видны на полосах; "
+        "на хосте они выполняются только по «Применить». Подключение и отключение раздела выполняются сразу."));
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+
+    m_split = new QSplitter(Qt::Horizontal);
+    auto *left = new QWidget;
+    auto *leftLayout = new QVBoxLayout(left);
+    leftLayout->setContentsMargins(0, 0, 0, 0);
+    m_search = new QLineEdit;
+    m_search->setPlaceholderText(QStringLiteral("Поиск хоста"));
+    m_search->setClearButtonEnabled(true);
+    m_hosts = new DeviceTreeView;
+    m_hosts->setReadOnly(true);
+    m_hosts->setSingleCheck(true);
+    m_hosts->loadSnapshot(tree);
+    leftLayout->addWidget(m_search);
+    leftLayout->addWidget(m_hosts, 1);
+    connect(m_search, &QLineEdit::textChanged, m_hosts, &DeviceTreeView::applyFilter);
+    m_split->addWidget(left);
+    m_split->addWidget(buildRight());
+    m_split->setStretchFactor(0, 0);
+    m_split->setStretchFactor(1, 1);
+    m_split->setSizes({260, 960});
+    layout->addWidget(m_split, 1);
+
+    auto *bottom = new QHBoxLayout;
+    m_status = new QLabel(QStringLiteral("Отметьте хост"));
+    m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    bottom->addWidget(m_status, 1);
+    m_closeRow = new QPushButton(QStringLiteral("Закрыть"));
+    connect(static_cast<QPushButton *>(m_closeRow), &QPushButton::clicked, this, &PartitionEditorDialog::reject);
+    bottom->addWidget(m_closeRow);
+    layout->addLayout(bottom);
+
+    m_hostTimer = new QTimer(this);
+    m_hostTimer->setSingleShot(true);
+    m_hostTimer->setInterval(300);
+    connect(m_hostTimer, &QTimer::timeout, this, &PartitionEditorDialog::hostChanged);
+    connect(m_hosts, &DeviceTreeView::checkedChanged, this, [this] {
+        if (!m_syncing && m_hosts->singleCheckedIid() != m_iid)
+            m_hostTimer->start();
+    });
+
+    m_settings = new QSettings(ViewState::fileName(), configfile::settingsFormat(), this);
+    m_settings->beginGroup(QStringLiteral("partition_editor"));
+    const QByteArray split = m_settings->value(QStringLiteral("splitter")).toByteArray();
+    if (!split.isEmpty())
+        m_split->restoreState(split);
+    const QByteArray vsplit = m_settings->value(QStringLiteral("vsplitter")).toByteArray();
+    if (!vsplit.isEmpty())
+        m_vsplit->restoreState(vsplit);
+    const QByteArray header = m_settings->value(QStringLiteral("header")).toByteArray();
+    if (!header.isEmpty())
+        m_table->header()->restoreState(header);
+    rebuild();
+}
+
+QAction *PartitionEditorDialog::makeAction(Action id, const QString &text, const char *icon, const QString &tip)
+{
+    auto *action = new QAction(text, this);
+    if (icon && *icon) {
+        action->setIcon(icons::icon(QLatin1String(icon)));
+        action->setProperty("dnoIconKey", QLatin1String(icon));
+    }
+    action->setToolTip(tip);
+    action->setProperty("dnoBaseTip", tip);
+    m_actions.insert(id, action);
+    return action;
+}
+
+QWidget *PartitionEditorDialog::buildRight()
+{
+    auto *right = new QWidget;
+    auto *layout = new QVBoxLayout(right);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto *head = new QHBoxLayout;
+    m_title = new QLabel;
+    QFont bold = m_title->font();
+    bold.setBold(true);
+    m_title->setFont(bold);
+    head->addWidget(m_title);
+    // «Обновить» - значок рядом с хостом: перечитывает разметку того, что подписано слева от него.
+    QAction *refresh = makeAction(RefreshAction, QStringLiteral("Обновить"), "menu_refresh",
+                                  QStringLiteral("Прочитать разметку хоста заново"));
+    m_refreshButton = new QToolButton;
+    m_refreshButton->setDefaultAction(refresh);
+    m_refreshButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_refreshButton->setAutoRaise(true);
+    m_refreshButton->setIconSize(QSize(16, 16));
+    head->addWidget(m_refreshButton);
+    head->addStretch(1);
+    m_progress = new QProgressBar;
+    m_progress->setRange(0, 0);
+    m_progress->setMaximumWidth(160);
+    m_progress->setTextVisible(false);
+    m_progress->hide();
+    head->addWidget(m_progress);
+    layout->addLayout(head);
+
+    m_toolbar = new QToolBar;
+    m_toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_toolbar->setIconSize(QSize(16, 16));
+    // Кнопка-меню группы: пункты - действия, кнопка выключена, когда выключены все пункты.
+    const auto group = [this](const QString &text, const char *icon, const QList<QAction *> &items) {
+        auto *menu = new QMenu(this);
+        for (QAction *item : items) {
+            if (item)
+                menu->addAction(item);
+            else
+                menu->addSeparator();
+        }
+        auto *button = new QAction(text, this);
+        button->setIcon(icons::icon(QLatin1String(icon)));
+        button->setProperty("dnoIconKey", QLatin1String(icon));
+        button->setMenu(menu);
+        m_toolbar->addAction(button);
+        if (auto *tool = qobject_cast<QToolButton *>(m_toolbar->widgetForAction(button)))
+            tool->setPopupMode(QToolButton::InstantPopup);
+        QList<QAction *> members;
+        for (QAction *item : items) {
+            if (item)
+                members.append(item);
+        }
+        m_groups.append({button, members});
+    };
+    // «Отменить» - первой, одним значком: последняя операция очереди убирается и с полос.
+    QAction *undo = makeAction(UndoAction, QStringLiteral("Отменить"), "ve_undo",
+                               QStringLiteral("Убрать последнюю операцию из очереди (Ctrl+Z)"));
+    undo->setShortcut(QKeySequence::Undo);
+    undo->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    addAction(undo);
+    m_toolbar->addAction(undo);
+    m_toolbar->addSeparator();
+    m_toolbar->addAction(makeAction(CreateAction, QStringLiteral("Создать"), "menu_new_file",
+                                    QStringLiteral("Новый раздел в выбранном свободном месте")));
+    m_toolbar->addAction(makeAction(DeleteAction, QStringLiteral("Удалить"), "menu_delete",
+                                    QStringLiteral("Удалить выбранный раздел")));
+    group(QStringLiteral("Изменить"), "menu_edit_path",
+          {makeAction(ResizeAction, QStringLiteral("Размер и место…"), "menu_edit_path",
+                      QStringLiteral("Изменить размер раздела или переместить его")),
+           makeAction(FormatAction, QStringLiteral("Форматировать…"), "info_disk",
+                      QStringLiteral("Создать на разделе новую файловую систему")),
+           makeAction(CheckAction, QStringLiteral("Проверить ФС"), "scan_analyze",
+                      QStringLiteral("Проверить и исправить файловую систему"))});
+    group(QStringLiteral("Свойства"), "menu_info",
+          {makeAction(LabelAction, QStringLiteral("Метка файловой системы…"), "menu_rename",
+                      QStringLiteral("Изменить метку ФС")),
+           makeAction(NameAction, QStringLiteral("Имя раздела…"), "", QStringLiteral("Имя раздела в таблице GPT")),
+           makeAction(TypeAction, QStringLiteral("Тип и флаги…"), "menu_settings",
+                      QStringLiteral("Тип раздела и флаги в таблице разделов")),
+           makeAction(UuidAction, QStringLiteral("Новый UUID"), "", QStringLiteral("Новый UUID файловой системы")),
+           nullptr,
+           makeAction(TableAction, QStringLiteral("Новая таблица разделов…"), "info_storage",
+                      QStringLiteral("Создать на выбранном диске пустую таблицу GPT или MBR"))});
+    group(QStringLiteral("Подключение"), "menu_folder",
+          {makeAction(MountAction, QStringLiteral("Подключить"), "menu_folder",
+                      QStringLiteral("Подключить раздел сразу (по /etc/fstab или в выбранную точку)")),
+           makeAction(UnmountAction, QStringLiteral("Отключить"), "menu_hide",
+                      QStringLiteral("Отключить раздел или подкачку сразу"))});
+    layout->addWidget(m_toolbar);
+    m_toolbar->installEventFilter(this);
+    fitToolbar();
+    // Действия очереди - у вкладок очереди и журнала: на узком окне панель разделов прячет хвост в меню.
+    m_queueBar = new QToolBar;
+    m_queueBar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_queueBar->setIconSize(QSize(16, 16));
+    m_queueBar->addAction(makeAction(ClearAction, QStringLiteral("Очистить"), "menu_uncheck_all",
+                                     QStringLiteral("Убрать все операции из очереди")));
+    m_queueBar->addAction(makeAction(ApplyAction, QStringLiteral("Применить"), "result_success",
+                                     QStringLiteral("Выполнить очередь операций на хосте")));
+
+    connect(action(CreateAction), &QAction::triggered, this, &PartitionEditorDialog::createPartition);
+    connect(action(DeleteAction), &QAction::triggered, this, &PartitionEditorDialog::deletePartition);
+    connect(action(ResizeAction), &QAction::triggered, this, &PartitionEditorDialog::resizePartition);
+    connect(action(FormatAction), &QAction::triggered, this, &PartitionEditorDialog::formatPartition);
+    connect(action(LabelAction), &QAction::triggered, this, &PartitionEditorDialog::editLabel);
+    connect(action(NameAction), &QAction::triggered, this, &PartitionEditorDialog::editName);
+    connect(action(TypeAction), &QAction::triggered, this, &PartitionEditorDialog::editTypeFlags);
+    connect(action(UuidAction), &QAction::triggered, this, &PartitionEditorDialog::newUuid);
+    connect(action(CheckAction), &QAction::triggered, this, &PartitionEditorDialog::checkPartition);
+    connect(action(MountAction), &QAction::triggered, this, &PartitionEditorDialog::mountPartition);
+    connect(action(UnmountAction), &QAction::triggered, this, &PartitionEditorDialog::unmountPartition);
+    connect(action(TableAction), &QAction::triggered, this, &PartitionEditorDialog::newTable);
+    connect(action(UndoAction), &QAction::triggered, this, &PartitionEditorDialog::undoOperation);
+    connect(action(ClearAction), &QAction::triggered, this, &PartitionEditorDialog::clearOperations);
+    connect(action(ApplyAction), &QAction::triggered, this, &PartitionEditorDialog::applyQueue);
+    connect(action(RefreshAction), &QAction::triggered, this, &PartitionEditorDialog::startInspect);
+
+    m_bar = new PartitionBarWidget;
+    m_bar->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_barScroll = new QScrollArea;
+    m_barScroll->setWidget(m_bar);
+    m_barScroll->setWidgetResizable(true);
+    m_barScroll->setFrameShape(QFrame::NoFrame);
+    m_barScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_barScroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    layout->addWidget(m_barScroll);
+    connect(m_bar, &PartitionBarWidget::segmentClicked, this, &PartitionEditorDialog::selectKey);
+    connect(m_bar, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        const QString key = m_bar->keyAt(pos);
+        if (key.isEmpty())
+            return;
+        selectKey(key);
+        showMenu(m_bar->mapToGlobal(pos));
+    });
+
+    m_vsplit = new QSplitter(Qt::Vertical);
+    m_table = new QTreeWidget;
+    m_table->setColumnCount(ColumnCount);
+    m_table->setHeaderLabels({QStringLiteral("Раздел"), QStringLiteral("ФС"), QStringLiteral("Метка"),
+                              QStringLiteral("Размер"), QStringLiteral("Занято"), QStringLiteral("Подключён"),
+                              QStringLiteral("Тип и имя"), QStringLiteral("Флаги")});
+    m_table->setUniformRowHeights(true);
+    m_table->setAlternatingRowColors(true);
+    m_table->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_table->header()->setStretchLastSection(true);
+    m_table->setColumnWidth(NameColumn, 220);
+    connect(m_table, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
+        if (m_syncing || !item)
+            return;
+        // Таблица не перестраивается из своего же сигнала: меняются только полосы и действия.
+        m_selected = item->data(NameColumn, KeyRole).toString();
+        refreshSelection();
+    });
+    connect(m_table, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        if (QTreeWidgetItem *item = m_table->itemAt(pos)) {
+            selectKey(item->data(NameColumn, KeyRole).toString());
+            showMenu(m_table->viewport()->mapToGlobal(pos));
+        }
+    });
+    connect(m_table, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *item) {
+        const QString key = item->data(NameColumn, KeyRole).toString();
+        if (key.startsWith(QLatin1String("free:")) && action(CreateAction)->isEnabled())
+            createPartition();
+        else if (!key.startsWith(QLatin1String("disk:")) && action(ResizeAction)->isEnabled())
+            resizePartition();
+    });
+    m_vsplit->addWidget(m_table);
+
+    auto *lower = new QWidget;
+    auto *lowerLayout = new QVBoxLayout(lower);
+    lowerLayout->setContentsMargins(0, 0, 0, 0);
+    m_hint = new HintLabel;
+    m_hint->setWordWrap(true);
+    m_hint->hide();
+    lowerLayout->addWidget(m_hint);
+    m_tabs = new QTabWidget;
+    m_queue = new QListWidget;
+    m_queue->setWordWrap(true);
+    m_log = new QPlainTextEdit;
+    m_log->setReadOnly(true);
+    m_log->setMaximumBlockCount(5000);
+    m_tabs->addTab(m_queue, QStringLiteral("Очередь"));
+    m_tabs->addTab(m_log, QStringLiteral("Журнал"));
+    m_tabs->setCornerWidget(m_queueBar, Qt::TopRightCorner);
+    lowerLayout->addWidget(m_tabs, 1);
+    m_vsplit->addWidget(lower);
+    m_vsplit->setStretchFactor(0, 3);
+    m_vsplit->setStretchFactor(1, 2);
+    layout->addWidget(m_vsplit, 1);
+    return right;
+}
+
+void PartitionEditorDialog::setEmbedded()
+{
+    m_embedded = true;
+    setWindowFlags(Qt::Widget);
+    setWindowState(Qt::WindowNoState);
+    setSizeGripEnabled(false);
+    if (layout())
+        layout()->setContentsMargins(0, 0, 0, 0);
+    // QDialog::showEvent иначе двигает виджет, как окно, к центру родителя.
+    setAttribute(Qt::WA_Moved);
+    m_closeRow->hide();
+}
+
+// --- Хост и анализ ---------------------------------------------------------------------------
+
+void PartitionEditorDialog::hostChanged()
+{
+    const QString iid = m_hosts->singleCheckedIid();
+    if (iid == m_iid)
+        return;
+    if (isRunning()) {
+        // Работа с прежним хостом идёт: выбор применится после неё.
+        m_hostTimer->start();
+        return;
+    }
+    if (!m_ops.isEmpty()) {
+        const auto answer = QMessageBox::question(
+            this, windowTitleText,
+            QStringLiteral("В очереди %1 операций для прежнего хоста. Убрать их и открыть другой хост?").arg(m_ops.size()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            m_syncing = true;
+            if (QStandardItem *item = m_hosts->hostItem(m_iid))
+                item->setCheckState(Qt::Checked);
+            m_syncing = false;
+            return;
+        }
+    }
+    m_iid = iid;
+    m_inspect = {};
+    m_fingerprint.clear();
+    m_preview = {};
+    m_ops = {};
+    m_selected.clear();
+    m_log->clear();
+    rebuild();
+    if (!iid.isEmpty())
+        startInspect();
+}
+
+bool PartitionEditorDialog::startInspect()
+{
+    if (m_iid.isEmpty() || isRunning())
+        return false;
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    setRunning(runId, QStringLiteral("inspect"));
+    m_status->setText(QStringLiteral("Анализ разметки…"));
+    m_connection->request("POST", QStringLiteral("/partitions/runs"),
+                          QJsonObject{{QStringLiteral("run_id"), runId}, {QStringLiteral("action"), QStringLiteral("inspect")},
+                                      {QStringLiteral("iid"), m_iid}},
+                          {}, this, [this, runId](const ApiResult &result) {
+                              if (result.ok || runId != m_runId)
+                                  return;
+                              m_status->setText(QStringLiteral("Анализ не запущен: %1").arg(result.message));
+                              setRunning({}, {});
+                          });
+    return true;
+}
+
+void PartitionEditorDialog::applyInspect(const QString &iid, const QJsonObject &inspect, const QString &fingerprint)
+{
+    if (iid != m_iid) {
+        // Данные пришли не от окна (тесты, снимки): хост отмечается в дереве.
+        m_syncing = true;
+        if (QStandardItem *item = m_hosts->hostItem(iid))
+            item->setCheckState(Qt::Checked);
+        m_syncing = false;
+        m_iid = iid;
+        m_ops = {};
+    }
+    m_hostTimer->stop();
+    const bool changed = !m_fingerprint.isEmpty() && fingerprint != m_fingerprint;
+    m_inspect = inspect;
+    m_fingerprint = fingerprint;
+    if (changed && !m_ops.isEmpty())
+        appendLog(QStringLiteral("Разметка хоста изменилась: очередь проверена заново"));
+    requestPreview();
+}
+
+void PartitionEditorDialog::requestPreview()
+{
+    if (m_iid.isEmpty() || m_inspect.isEmpty())
+        return;
+    const int seq = ++m_previewSeq;
+    m_connection->request("POST", QStringLiteral("/partitions/preview"),
+                          QJsonObject{{QStringLiteral("iid"), m_iid}, {QStringLiteral("operations"), m_ops}}, {}, this,
+                          [this, seq](const ApiResult &result) {
+                              if (seq != m_previewSeq)
+                                  return;
+                              if (result.ok) {
+                                  applyPreview(result.object());
+                              } else if (result.code == QLatin1String("stale") && !isRunning()) {
+                                  // Ядро забыло анализ (срок хранения): разметка читается заново.
+                                  startInspect();
+                              } else {
+                                  m_status->setText(QStringLiteral("Очередь не проверена: %1").arg(result.message));
+                              }
+                          });
+}
+
+void PartitionEditorDialog::applyPreview(const QJsonObject &preview)
+{
+    m_preview = preview;
+    if (!isRunning()) {
+        const bool ok = preview.value(QStringLiteral("ok")).toBool(true);
+        m_status->setText(m_ops.isEmpty() ? QStringLiteral("Разметка прочитана")
+                          : ok             ? QStringLiteral("Операций в очереди: %1").arg(m_ops.size())
+                                           : QStringLiteral("В очереди ошибка: исправьте или отмените операцию"));
+    }
+    rebuild();
+}
+
+// --- Вид ---------------------------------------------------------------------------------------
+
+QJsonObject PartitionEditorDialog::diskOf(const QString &key) const
+{
+    for (const QJsonValue &value : m_preview.value(QStringLiteral("disks")).toArray()) {
+        const QJsonObject disk = value.toObject();
+        const QString path = str(disk, "path");
+        if (key == QLatin1String("disk:") + path || key.startsWith(QLatin1String("free:") + path + QLatin1Char(':')))
+            return disk;
+        for (const QJsonValue &part : disk.value(QStringLiteral("partitions")).toArray()) {
+            if (str(part.toObject(), "key") == key)
+                return disk;
+        }
+    }
+    return {};
+}
+
+QJsonObject PartitionEditorDialog::selectedPartition() const
+{
+    for (const QJsonValue &part : diskOf(m_selected).value(QStringLiteral("partitions")).toArray()) {
+        if (str(part.toObject(), "key") == m_selected)
+            return part.toObject();
+    }
+    return {};
+}
+
+QJsonObject PartitionEditorDialog::selectedFree() const
+{
+    for (const QJsonValue &free : diskOf(m_selected).value(QStringLiteral("free")).toArray()) {
+        if (str(free.toObject(), "key") == m_selected)
+            return free.toObject();
+    }
+    return {};
+}
+
+QString PartitionEditorDialog::selectedKey() const
+{
+    return m_selected;
+}
+
+void PartitionEditorDialog::selectKey(const QString &key)
+{
+    m_selected = key;
+    const bool was = m_syncing;
+    m_syncing = true;
+    for (QTreeWidgetItemIterator it(m_table); *it; ++it) {
+        if ((*it)->data(NameColumn, KeyRole).toString() == key) {
+            m_table->setCurrentItem(*it);
+            m_table->scrollToItem(*it);
+            break;
+        }
+    }
+    m_syncing = was;
+    refreshSelection();
+}
+
+void PartitionEditorDialog::refreshSelection()
+{
+    for (PartitionDisk &disk : m_barDisks) {
+        for (PartitionSegment &segment : disk.segments)
+            segment.selected = segment.key == m_selected;
+    }
+    m_bar->setDisks(m_barDisks);
+    updateActions();
+}
+
+void PartitionEditorDialog::fitToolbar()
+{
+    // Подписи кнопок, пока помещаются; на узком окне или крупном шрифте - только значки (подсказки
+    // остаются), чтобы ничего не уходило в меню переполнения. «Отменить» - всегда значок.
+    if (m_fittingToolbar)
+        return;
+    m_fittingToolbar = true;
+    const auto undoIconOnly = [this] {
+        if (auto *tool = qobject_cast<QToolButton *>(m_toolbar->widgetForAction(action(UndoAction))))
+            tool->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    };
+    m_toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    undoIconOnly();
+    const int needed = m_toolbar->sizeHint().width();
+    if (m_toolbar->width() < needed) {
+        m_toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        undoIconOnly();
+    }
+    m_fittingToolbar = false;
+}
+
+bool PartitionEditorDialog::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_toolbar && (event->type() == QEvent::Resize || event->type() == QEvent::FontChange))
+        QTimer::singleShot(0, this, &PartitionEditorDialog::fitToolbar);
+    return QDialog::eventFilter(watched, event);
+}
+
+void PartitionEditorDialog::fitBars()
+{
+    // Полосы не сжимаются под таблицу и очередь: высота по содержимому, до трёх дисков без прокрутки,
+    // дальше - прокрутка внутри области.
+    const int rows = std::max<qsizetype>(1, m_barDisks.size());
+    const int full = m_bar->sizeHint().height();
+    const int perRow = full / rows;
+    const int shown = rows <= 3 ? full : perRow * 3 + perRow / 2;
+    m_barScroll->setVerticalScrollBarPolicy(rows <= 3 ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded);
+    m_barScroll->setFixedHeight(shown);
+}
+
+void PartitionEditorDialog::rebuild()
+{
+    const QString host = m_names.value(m_iid, m_iid);
+    const QString hostname = str(m_inspect, "hostname");
+    m_title->setText(m_iid.isEmpty() ? QStringLiteral("Хост не выбран")
+                     : hostname.isEmpty() || hostname == host ? QStringLiteral("Хост: %1").arg(host)
+                                                              : QStringLiteral("Хост: %1 (%2)").arg(host, hostname));
+    const QJsonArray disks = m_preview.value(QStringLiteral("disks")).toArray();
+    // Выбор, которого больше нет (раздел удалён очередью), переходит на диск.
+    if (!m_selected.isEmpty() && diskOf(m_selected).isEmpty())
+        m_selected.clear();
+    if (m_selected.isEmpty() && !disks.isEmpty())
+        m_selected = QLatin1String("disk:") + str(disks.first().toObject(), "path");
+
+    QList<PartitionDisk> bars;
+    m_table->clear();
+    QTreeWidgetItem *current = nullptr;
+    const QColor muted = HintLabel::hintColor(palette());
+    for (const QJsonValue &value : disks) {
+        const QJsonObject disk = value.toObject();
+        const QString path = str(disk, "path");
+        const QString table = str(disk, "table");
+        const QString tableText = table == QLatin1String("gpt") ? QStringLiteral("GPT")
+                                  : table == QLatin1String("dos") ? QStringLiteral("MBR")
+                                                                  : QStringLiteral("нет таблицы");
+        PartitionDisk bar;
+        bar.size = num(disk, "size");
+        bar.title = QStringLiteral("%1  %2  %3  %4").arg(path, str(disk, "model"), sizeText(bar.size), tableText).simplified();
+        auto *diskItem = new QTreeWidgetItem(m_table);
+        diskItem->setText(NameColumn, path);
+        diskItem->setText(FsColumn, tableText);
+        diskItem->setText(LabelColumn, str(disk, "model"));
+        diskItem->setText(SizeColumn, sizeText(bar.size));
+        diskItem->setIcon(NameColumn, icons::icon(QStringLiteral("info_storage")));
+        diskItem->setData(NameColumn, KeyRole, QLatin1String("disk:") + path);
+        QFont bold = diskItem->font(NameColumn);
+        bold.setBold(true);
+        diskItem->setFont(NameColumn, bold);
+        if (!str(disk, "reason").isEmpty())
+            diskItem->setToolTip(NameColumn, str(disk, "reason"));
+        if (m_selected == QLatin1String("disk:") + path)
+            current = diskItem;
+
+        struct Row {
+            qint64 start;
+            QJsonObject item;
+            bool free;
+        };
+        QList<Row> rows;
+        for (const QJsonValue &part : disk.value(QStringLiteral("partitions")).toArray())
+            rows.append({num(part.toObject(), "start"), part.toObject(), false});
+        for (const QJsonValue &free : disk.value(QStringLiteral("free")).toArray())
+            rows.append({num(free.toObject(), "start"), free.toObject(), true});
+        std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.start < b.start; });
+        for (const Row &row : std::as_const(rows)) {
+            const QJsonObject &item = row.item;
+            const QString key = str(item, "key");
+            auto *line = new QTreeWidgetItem(diskItem);
+            line->setData(NameColumn, KeyRole, key);
+            PartitionSegment segment;
+            segment.key = key;
+            segment.start = row.start;
+            segment.size = num(item, "size");
+            segment.selected = key == m_selected;
+            if (row.free) {
+                line->setText(NameColumn, QStringLiteral("свободно"));
+                line->setText(SizeColumn, sizeText(segment.size));
+                for (int column = 0; column < ColumnCount; ++column)
+                    line->setForeground(column, muted);
+                segment.kind = PartitionSegment::Free;
+                segment.text = sizeText(segment.size);
+                segment.toolTip = QStringLiteral("Свободно %1").arg(sizeText(segment.size));
+            } else {
+                const bool isNew = item.value(QStringLiteral("new")).toBool();
+                const QString fstype = str(item, "fstype");
+                const QStringList mounts = item.value(QStringLiteral("mountpoints")).toVariant().toStringList();
+                const QStringList pending = item.value(QStringLiteral("pending")).toVariant().toStringList();
+                const QStringList flags = item.value(QStringLiteral("flags")).toVariant().toStringList();
+                const qint64 used = item.value(QStringLiteral("used")).isDouble() ? num(item, "used") : -1;
+                QString name = str(item, "path");
+                if (isNew)
+                    name += QStringLiteral(" (новый)");
+                line->setText(NameColumn, name);
+                line->setText(FsColumn, fsTitle(fstype));
+                line->setText(LabelColumn, str(item, "label"));
+                line->setText(SizeColumn, sizeText(segment.size));
+                line->setText(UsedColumn, used >= 0 && !isNew ? sizeText(used) : QString());
+                QStringList shown = mounts;
+                if (item.value(QStringLiteral("swap_active")).toBool())
+                    shown.append(QStringLiteral("[SWAP]"));
+                line->setText(MountColumn, shown.join(QStringLiteral(", ")));
+                QString type = str(item, "type_name");
+                if (!str(item, "name").isEmpty())
+                    type += QStringLiteral(", «%1»").arg(str(item, "name"));
+                line->setText(TypeColumn, type);
+                line->setText(FlagsColumn, flags.join(QStringLiteral(", ")));
+                QStringList tip{QStringLiteral("%1, %2, %3").arg(str(item, "path"), fsTitle(fstype), sizeText(segment.size))};
+                if (!str(item, "label").isEmpty())
+                    tip.append(QStringLiteral("Метка: %1").arg(str(item, "label")));
+                if (!str(item, "uuid").isEmpty())
+                    tip.append(QStringLiteral("UUID: %1").arg(str(item, "uuid")));
+                if (!shown.isEmpty())
+                    tip.append(QStringLiteral("Подключён: %1").arg(shown.join(QStringLiteral(", "))));
+                if (!str(item, "fstab_mount").isEmpty())
+                    tip.append(QStringLiteral("В /etc/fstab: %1").arg(str(item, "fstab_mount")));
+                const QStringList users = item.value(QStringLiteral("users")).toVariant().toStringList();
+                if (!users.isEmpty())
+                    tip.append(QStringLiteral("Используют: %1").arg(users.join(QStringLiteral(", "))));
+                if (!pending.isEmpty())
+                    tip.append(QStringLiteral("В очереди: ") + pending.join(QStringLiteral("; ")));
+                for (int column = 0; column < ColumnCount; ++column)
+                    line->setToolTip(column, tip.join(QLatin1Char('\n')));
+                if (!pending.isEmpty() || isNew) {
+                    QFont italic = line->font(NameColumn);
+                    italic.setItalic(true);
+                    for (int column = 0; column < ColumnCount; ++column)
+                        line->setFont(column, italic);
+                }
+                if (!mounts.isEmpty() || item.value(QStringLiteral("swap_active")).toBool())
+                    line->setIcon(NameColumn, icons::icon(QStringLiteral("menu_folder")));
+                segment.kind = isNew ? PartitionSegment::Created : PartitionSegment::Partition;
+                segment.fstype = fstype;
+                segment.used = isNew ? -1 : used;
+                segment.unavailable = item.value(QStringLiteral("extended")).toBool()
+                                      || !item.value(QStringLiteral("holders")).toArray().isEmpty();
+                segment.replaced = !pending.isEmpty() && !isNew;
+                segment.text = QStringLiteral("%1 %2").arg(name.section(QLatin1Char('/'), -1), fsTitle(fstype));
+                segment.toolTip = tip.join(QLatin1Char('\n'));
+            }
+            bar.segments.append(segment);
+            if (key == m_selected)
+                current = line;
+        }
+        bars.append(bar);
+    }
+    m_table->expandAll();
+    if (current) {
+        const bool was = m_syncing;
+        m_syncing = true;
+        m_table->setCurrentItem(current);
+        m_table->scrollToItem(current);
+        m_syncing = was;
+    }
+    m_barDisks = bars;
+    m_bar->setDisks(bars);
+    fitBars();
+    m_bar->setPlaceholder(m_iid.isEmpty() ? QStringLiteral("Отметьте хост в дереве слева")
+                          : isRunning()    ? QStringLiteral("Чтение разметки…")
+                                           : QStringLiteral("Разметка не прочитана"));
+
+    // Очередь: текст операции, предупреждения, ошибка проверки.
+    m_queue->clear();
+    const QJsonArray checked = m_preview.value(QStringLiteral("operations")).toArray();
+    for (int index = 0; index < m_ops.size(); ++index) {
+        const QJsonObject info = index < checked.size() ? checked.at(index).toObject() : QJsonObject();
+        QString text = str(info, "text");
+        if (text.isEmpty())
+            text = QStringLiteral("Операция %1").arg(str(m_ops.at(index).toObject(), "op"));
+        auto *item = new QListWidgetItem(QStringLiteral("%1. %2").arg(index + 1).arg(text), m_queue);
+        QStringList tip = info.value(QStringLiteral("warnings")).toVariant().toStringList();
+        const QString error = str(info, "error");
+        if (!error.isEmpty()) {
+            item->setText(item->text() + QStringLiteral(": ") + error);
+            item->setIcon(icons::icon(QStringLiteral("result_failure")));
+            tip.prepend(error);
+        } else if (!tip.isEmpty()) {
+            item->setIcon(icons::icon(QStringLiteral("result_warning")));
+        } else {
+            item->setIcon(icons::icon(QStringLiteral("result_pending")));
+        }
+        item->setToolTip(tip.join(QLatin1Char('\n')));
+    }
+    m_tabs->setTabText(0, m_ops.isEmpty() ? QStringLiteral("Очередь") : QStringLiteral("Очередь (%1)").arg(m_ops.size()));
+
+    QStringList hints = m_inspect.value(QStringLiteral("warnings")).toVariant().toStringList();
+    QStringList warnings;
+    for (const QJsonValue &value : checked)
+        warnings += value.toObject().value(QStringLiteral("warnings")).toVariant().toStringList();
+    warnings.removeDuplicates();
+    hints += warnings;
+    m_hint->setText(hints.join(QLatin1Char('\n')));
+    m_hint->setVisible(!hints.isEmpty());
+    updateActions();
+}
+
+void PartitionEditorDialog::updateActions()
+{
+    const bool running = isRunning();
+    const bool loaded = !m_preview.isEmpty();
+    const QJsonObject part = selectedPartition();
+    const QJsonObject free = selectedFree();
+    const QJsonObject disk = diskOf(m_selected);
+    const QJsonObject actions = part.value(QStringLiteral("actions")).toObject();
+    const auto set = [this, running, loaded](Action id, bool applicable, const QString &reason) {
+        QAction *item = action(id);
+        const QString base = item->property("dnoBaseTip").toString();
+        item->setEnabled(!running && loaded && applicable && reason.isEmpty());
+        item->setToolTip(applicable && !reason.isEmpty() ? base + QLatin1Char('\n') + reason : base);
+    };
+    const bool isPart = !part.isEmpty();
+    const auto reason = [&](const char *name) { return str(actions, name); };
+    QString createReason = str(free, "create");
+    set(CreateAction, !free.isEmpty(), createReason);
+    set(DeleteAction, isPart, reason("delete"));
+    set(ResizeAction, isPart, reason("resize"));
+    set(FormatAction, isPart, reason("format"));
+    set(LabelAction, isPart, reason("label"));
+    set(NameAction, isPart, reason("name"));
+    set(TypeAction, isPart, reason("type"));
+    set(UuidAction, isPart, reason("uuid"));
+    set(CheckAction, isPart, reason("check"));
+    // Подключение и отключение выполняются сразу: с очередью - только после неё.
+    const QString queued = m_ops.isEmpty() ? QString() : QStringLiteral("Сначала примените или очистите очередь");
+    set(MountAction, isPart, reason("mount").isEmpty() ? queued : reason("mount"));
+    set(UnmountAction, isPart, reason("unmount").isEmpty() ? queued : reason("unmount"));
+    set(TableAction, !disk.isEmpty(), str(disk, "table_reason"));
+    set(UndoAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
+    set(ClearAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
+    const bool ok = m_preview.value(QStringLiteral("ok")).toBool(true);
+    set(ApplyAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста")
+                           : !ok           ? QStringLiteral("В очереди ошибка")
+                                           : QString());
+    action(RefreshAction)->setEnabled(!running && !m_iid.isEmpty());
+    m_hosts->setEnabled(!running);
+    for (const auto &[button, members] : std::as_const(m_groups))
+        button->setEnabled(std::any_of(members.begin(), members.end(), [](QAction *item) { return item->isEnabled(); }));
+}
+
+void PartitionEditorDialog::showMenu(const QPoint &globalPos)
+{
+    // Порядок и группы - как на панели.
+    QMenu menu(this);
+    const QList<QList<Action>> groups{{CreateAction, DeleteAction},
+                                      {ResizeAction, FormatAction, CheckAction},
+                                      {LabelAction, NameAction, TypeAction, UuidAction, TableAction},
+                                      {MountAction, UnmountAction}};
+    for (const QList<Action> &ids : groups) {
+        if (!menu.actions().isEmpty() && !menu.actions().constLast()->isSeparator())
+            menu.addSeparator();
+        for (Action id : ids) {
+            if (action(id)->isEnabled())
+                menu.addAction(action(id));
+        }
+    }
+    if (!menu.actions().isEmpty() && menu.actions().constLast()->isSeparator())
+        menu.removeAction(menu.actions().constLast());
+    if (!menu.actions().isEmpty())
+        menu.exec(globalPos);
+}
+
+// --- Очередь -----------------------------------------------------------------------------------
+
+QString PartitionEditorDialog::nextId()
+{
+    return QStringLiteral("n%1").arg(m_nextId++);
+}
+
+void PartitionEditorDialog::addOperation(const QJsonObject &op)
+{
+    m_ops.append(op);
+    m_tabs->setCurrentWidget(m_queue);
+    rebuild();
+    requestPreview();
+}
+
+void PartitionEditorDialog::undoOperation()
+{
+    if (m_ops.isEmpty() || isRunning())
+        return;
+    m_ops.removeLast();
+    rebuild();
+    requestPreview();
+}
+
+void PartitionEditorDialog::clearOperations()
+{
+    if (m_ops.isEmpty() || isRunning())
+        return;
+    m_ops = {};
+    rebuild();
+    requestPreview();
+}
+
+void PartitionEditorDialog::createPartition()
+{
+    const QJsonObject free = selectedFree();
+    const QJsonObject disk = diskOf(m_selected);
+    if (free.isEmpty())
+        return;
+    PartitionSizeDialog::Range range;
+    range.low = range.start = num(free, "start");
+    range.high = range.low + num(free, "size");
+    range.size = range.high - range.low;
+    range.maxSize = range.size;
+    range.minSize = Mib;
+    PartitionSizeDialog dialog(QStringLiteral("Новый раздел на %1").arg(str(disk, "path")), range, this);
+    const QJsonArray formats = m_preview.value(QStringLiteral("formats")).toArray();
+    QComboBox *fs = fsCombo(formats, QStringLiteral("ext4"));
+    auto *label = new QLineEdit;
+    auto *name = new QLineEdit;
+    name->setMaxLength(36);
+    const QString table = str(disk, "table");
+    QComboBox *type = typeCombo(m_preview.value(QStringLiteral("types")).toObject().value(table).toArray(), QString());
+    dialog.extra()->addRow(QStringLiteral("Файловая система:"), fs);
+    dialog.extra()->addRow(QStringLiteral("Метка ФС:"), label);
+    if (table == QLatin1String("gpt"))
+        dialog.extra()->addRow(QStringLiteral("Имя раздела:"), name);
+    dialog.extra()->addRow(QStringLiteral("Тип раздела:"), type);
+    connect(fs, &QComboBox::currentIndexChanged, &dialog, [fs, label] { label->setEnabled(!fs->currentData().toString().isEmpty()); });
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    QJsonObject op{{QStringLiteral("op"), QStringLiteral("create")}, {QStringLiteral("id"), nextId()},
+                   {QStringLiteral("disk"), str(disk, "path")}, {QStringLiteral("start"), qint64(dialog.start())},
+                   {QStringLiteral("size"), qint64(dialog.size())}, {QStringLiteral("fstype"), fs->currentData().toString()}};
+    if (label->isEnabled() && !label->text().trimmed().isEmpty())
+        op.insert(QStringLiteral("label"), label->text().trimmed());
+    if (table == QLatin1String("gpt") && !name->text().trimmed().isEmpty())
+        op.insert(QStringLiteral("name"), name->text().trimmed());
+    if (!type->currentData().toString().isEmpty())
+        op.insert(QStringLiteral("type"), type->currentData().toString());
+    m_selected = QStringLiteral("new:") + op.value(QStringLiteral("id")).toString();
+    addOperation(op);
+}
+
+void PartitionEditorDialog::deletePartition()
+{
+    const QJsonObject part = selectedPartition();
+    if (part.isEmpty())
+        return;
+    addOperation({{QStringLiteral("op"), QStringLiteral("delete")}, {QStringLiteral("part"), str(part, "key")}});
+}
+
+void PartitionEditorDialog::resizePartition()
+{
+    const QJsonObject part = selectedPartition();
+    const QJsonObject info = part.value(QStringLiteral("actions")).toObject().value(QStringLiteral("resize_info")).toObject();
+    if (part.isEmpty() || info.isEmpty())
+        return;
+    PartitionSizeDialog::Range range;
+    range.low = num(info, "min_start");
+    range.high = num(info, "max_end");
+    range.start = num(part, "start");
+    range.size = num(part, "size");
+    range.minSize = num(info, "min_size");
+    range.maxSize = num(info, "max_size");
+    range.move = info.value(QStringLiteral("move")).toBool();
+    if (!range.move)
+        range.high = std::min(range.high, range.start + std::max(range.maxSize, range.size));
+    PartitionSizeDialog dialog(QStringLiteral("Размер и место %1").arg(str(part, "path")), range, this);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    if (dialog.start() == range.start && dialog.size() == range.size)
+        return;
+    addOperation({{QStringLiteral("op"), QStringLiteral("resize")}, {QStringLiteral("part"), str(part, "key")},
+                  {QStringLiteral("start"), qint64(dialog.start())}, {QStringLiteral("size"), qint64(dialog.size())}});
+}
+
+void PartitionEditorDialog::formatPartition()
+{
+    const QJsonObject part = selectedPartition();
+    if (part.isEmpty())
+        return;
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Форматировать %1").arg(str(part, "path")));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout;
+    QComboBox *fs = fsCombo(m_preview.value(QStringLiteral("formats")).toArray(), str(part, "fstype"));
+    auto *label = new QLineEdit(str(part, "label"));
+    form->addRow(QStringLiteral("Файловая система:"), fs);
+    form->addRow(QStringLiteral("Метка ФС:"), label);
+    layout->addLayout(form);
+    auto *warning = new HintLabel(QStringLiteral("Все данные раздела будут удалены."));
+    layout->addWidget(warning);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(fs, &QComboBox::currentIndexChanged, &dialog, [fs, label] { label->setEnabled(!fs->currentData().toString().isEmpty()); });
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    QJsonObject op{{QStringLiteral("op"), QStringLiteral("format")}, {QStringLiteral("part"), str(part, "key")},
+                   {QStringLiteral("fstype"), fs->currentData().toString()}};
+    if (label->isEnabled() && !label->text().trimmed().isEmpty())
+        op.insert(QStringLiteral("label"), label->text().trimmed());
+    addOperation(op);
+}
+
+void PartitionEditorDialog::editLabel()
+{
+    const QJsonObject part = selectedPartition();
+    if (part.isEmpty())
+        return;
+    bool ok = false;
+    const QString text = QInputDialog::getText(this, QStringLiteral("Метка ФС %1").arg(str(part, "path")),
+                                               QStringLiteral("Метка (пусто - убрать):"), QLineEdit::Normal,
+                                               str(part, "label"), &ok);
+    if (ok && text.trimmed() != str(part, "label"))
+        addOperation({{QStringLiteral("op"), QStringLiteral("label")}, {QStringLiteral("part"), str(part, "key")},
+                      {QStringLiteral("label"), text.trimmed()}});
+}
+
+void PartitionEditorDialog::editName()
+{
+    const QJsonObject part = selectedPartition();
+    if (part.isEmpty())
+        return;
+    bool ok = false;
+    const QString text = QInputDialog::getText(this, QStringLiteral("Имя раздела %1").arg(str(part, "path")),
+                                               QStringLiteral("Имя в таблице GPT (пусто - убрать):"), QLineEdit::Normal,
+                                               str(part, "name"), &ok);
+    if (ok && text.trimmed() != str(part, "name"))
+        addOperation({{QStringLiteral("op"), QStringLiteral("name")}, {QStringLiteral("part"), str(part, "key")},
+                      {QStringLiteral("name"), text.trimmed().left(36)}});
+}
+
+void PartitionEditorDialog::editTypeFlags()
+{
+    const QJsonObject part = selectedPartition();
+    const QJsonObject disk = diskOf(m_selected);
+    if (part.isEmpty())
+        return;
+    const QString table = str(disk, "table");
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Тип и флаги %1").arg(str(part, "path")));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout;
+    auto *type = new QComboBox;
+    for (const QJsonValue &value : m_preview.value(QStringLiteral("types")).toObject().value(table).toArray()) {
+        const QJsonObject item = value.toObject();
+        type->addItem(QStringLiteral("%1 (%2)").arg(str(item, "text"), str(item, "code")), str(item, "key"));
+    }
+    type->addItem(QStringLiteral("Другой…"), QStringLiteral("raw"));
+    auto *raw = new QLineEdit;
+    raw->setPlaceholderText(table == QLatin1String("gpt") ? QStringLiteral("GUID типа") : QStringLiteral("Код типа (две цифры)"));
+    const QString currentKey = str(part, "type_key");
+    int index = type->findData(currentKey);
+    if (index < 0) {
+        index = type->count() - 1;
+        raw->setText(str(part, "type"));
+    }
+    type->setCurrentIndex(index);
+    raw->setEnabled(type->currentData().toString() == QLatin1String("raw"));
+    connect(type, &QComboBox::currentIndexChanged, &dialog,
+            [type, raw] { raw->setEnabled(type->currentData().toString() == QLatin1String("raw")); });
+    form->addRow(QStringLiteral("Тип раздела:"), type);
+    form->addRow(QString(), raw);
+    layout->addLayout(form);
+    const QStringList current = part.value(QStringLiteral("flags")).toVariant().toStringList();
+    QList<QCheckBox *> boxes;
+    for (const QJsonValue &value : m_preview.value(QStringLiteral("flags")).toObject().value(table).toArray()) {
+        const QJsonObject flag = value.toObject();
+        auto *box = new QCheckBox(str(flag, "text"));
+        box->setProperty("flagKey", str(flag, "key"));
+        box->setChecked(current.contains(str(flag, "key")));
+        layout->addWidget(box);
+        boxes.append(box);
+    }
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    const QString key = type->currentData().toString();
+    const QString value = key == QLatin1String("raw") ? QStringLiteral("raw:") + raw->text().trimmed() : key;
+    const bool typeChanged = key == QLatin1String("raw") ? raw->text().trimmed().compare(str(part, "type"), Qt::CaseInsensitive) != 0
+                                                         : key != currentKey;
+    QStringList flags;
+    for (QCheckBox *box : std::as_const(boxes)) {
+        if (box->isChecked())
+            flags.append(box->property("flagKey").toString());
+    }
+    QStringList before = current;
+    before.sort();
+    QStringList after = flags;
+    after.sort();
+    if (typeChanged)
+        m_ops.append(QJsonObject{{QStringLiteral("op"), QStringLiteral("type")}, {QStringLiteral("part"), str(part, "key")},
+                                 {QStringLiteral("type"), value}});
+    if (before != after)
+        m_ops.append(QJsonObject{{QStringLiteral("op"), QStringLiteral("flags")}, {QStringLiteral("part"), str(part, "key")},
+                                 {QStringLiteral("flags"), QJsonArray::fromStringList(flags)}});
+    if (typeChanged || before != after) {
+        m_tabs->setCurrentWidget(m_queue);
+        rebuild();
+        requestPreview();
+    }
+}
+
+void PartitionEditorDialog::newUuid()
+{
+    const QJsonObject part = selectedPartition();
+    if (!part.isEmpty())
+        addOperation({{QStringLiteral("op"), QStringLiteral("uuid")}, {QStringLiteral("part"), str(part, "key")}});
+}
+
+void PartitionEditorDialog::checkPartition()
+{
+    const QJsonObject part = selectedPartition();
+    if (!part.isEmpty())
+        addOperation({{QStringLiteral("op"), QStringLiteral("check")}, {QStringLiteral("part"), str(part, "key")}});
+}
+
+void PartitionEditorDialog::newTable()
+{
+    const QJsonObject disk = diskOf(m_selected);
+    if (disk.isEmpty())
+        return;
+    const QStringList items{QStringLiteral("GPT (рекомендуется)"), QStringLiteral("MBR (старые компьютеры с BIOS)")};
+    bool ok = false;
+    const QString choice = QInputDialog::getItem(this, QStringLiteral("Новая таблица разделов"),
+                                                 QStringLiteral("Таблица для %1. Все разделы диска и данные на них будут "
+                                                                "удалены.").arg(str(disk, "path")),
+                                                 items, 0, false, &ok);
+    if (!ok)
+        return;
+    addOperation({{QStringLiteral("op"), QStringLiteral("table")}, {QStringLiteral("disk"), str(disk, "path")},
+                  {QStringLiteral("label"), choice == items.first() ? QStringLiteral("gpt") : QStringLiteral("dos")}});
+}
+
+// --- Подключение -------------------------------------------------------------------------------
+
+void PartitionEditorDialog::mountPartition()
+{
+    const QJsonObject part = selectedPartition();
+    if (part.isEmpty())
+        return;
+    QString point;
+    if (str(part, "fstype") != QLatin1String("swap") && str(part, "fstab_mount").isEmpty()) {
+        bool ok = false;
+        const QString suggested = QStringLiteral("/mnt/%1").arg(str(part, "label").isEmpty()
+                                                                    ? str(part, "path").section(QLatin1Char('/'), -1)
+                                                                    : str(part, "label"));
+        point = QInputDialog::getText(this, QStringLiteral("Подключить %1").arg(str(part, "path")),
+                                      QStringLiteral("Строки в /etc/fstab для раздела нет. Точка подключения (каталог "
+                                                     "создаётся):"),
+                                      QLineEdit::Normal, suggested, &ok).trimmed();
+        if (!ok || point.isEmpty())
+            return;
+    }
+    startMount(false, str(part, "path"), point);
+}
+
+void PartitionEditorDialog::unmountPartition()
+{
+    const QJsonObject part = selectedPartition();
+    if (part.isEmpty())
+        return;
+    const bool swap = part.value(QStringLiteral("swap_active")).toBool();
+    const QStringList users = part.value(QStringLiteral("users")).toVariant().toStringList();
+    QString text = swap ? QStringLiteral("Выключить подкачку на %1?").arg(str(part, "path"))
+                        : QStringLiteral("Отключить %1 (%2)?").arg(str(part, "path"),
+                                                                    part.value(QStringLiteral("mountpoints")).toVariant().toStringList().join(QStringLiteral(", ")));
+    if (!users.isEmpty())
+        text += QStringLiteral("\nРаздел используют: %1.").arg(users.join(QStringLiteral(", ")));
+    if (QMessageBox::question(this, windowTitleText, text, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        == QMessageBox::Yes)
+        startMount(true, str(part, "path"));
+}
+
+bool PartitionEditorDialog::startMount(bool unmount, const QString &device, const QString &point, bool force)
+{
+    if (m_iid.isEmpty() || isRunning() || device.isEmpty())
+        return false;
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    QJsonObject body{{QStringLiteral("run_id"), runId},
+                     {QStringLiteral("action"), unmount ? QStringLiteral("unmount") : QStringLiteral("mount")},
+                     {QStringLiteral("iid"), m_iid}, {QStringLiteral("device"), device}};
+    if (!point.isEmpty())
+        body.insert(QStringLiteral("point"), point);
+    if (force)
+        body.insert(QStringLiteral("force"), true);
+    m_runBody = body;
+    setRunning(runId, body.value(QStringLiteral("action")).toString());
+    m_status->setText(unmount ? QStringLiteral("Отключение %1…").arg(device) : QStringLiteral("Подключение %1…").arg(device));
+    appendLog(m_status->text());
+    m_connection->request("POST", QStringLiteral("/partitions/runs"), body, {}, this, [this, runId](const ApiResult &result) {
+        if (result.ok || runId != m_runId)
+            return;
+        m_status->setText(QStringLiteral("Не запущено: %1").arg(result.message));
+        setRunning({}, {});
+    });
+    return true;
+}
+
+// --- Применение --------------------------------------------------------------------------------
+
+void PartitionEditorDialog::applyQueue()
+{
+    if (m_ops.isEmpty() || isRunning())
+        return;
+    QStringList lines;
+    QStringList warnings;
+    const QJsonArray checked = m_preview.value(QStringLiteral("operations")).toArray();
+    for (int index = 0; index < checked.size(); ++index) {
+        const QJsonObject info = checked.at(index).toObject();
+        lines.append(QStringLiteral("%1. %2").arg(index + 1).arg(str(info, "text")));
+        warnings += info.value(QStringLiteral("warnings")).toVariant().toStringList();
+    }
+    warnings.removeDuplicates();
+    QString text = QStringLiteral("Выполнить на хосте %1 операции:\n\n%2").arg(m_names.value(m_iid, m_iid), lines.join(QLatin1Char('\n')));
+    if (!warnings.isEmpty())
+        text += QStringLiteral("\n\nВнимание:\n") + warnings.join(QLatin1Char('\n'));
+    text += QStringLiteral("\n\nОперации с разделами могут привести к потере данных. Сбой питания во время изменения "
+                           "размера или перемещения портит раздел. Продолжить?");
+    QMessageBox box(QMessageBox::Warning, windowTitleText, text, QMessageBox::Yes | QMessageBox::No, this);
+    box.setDefaultButton(QMessageBox::No);
+    box.button(QMessageBox::Yes)->setText(QStringLiteral("Применить"));
+    if (box.exec() != QMessageBox::Yes)
+        return;
+    startApply();
+}
+
+bool PartitionEditorDialog::startApply()
+{
+    if (m_ops.isEmpty() || isRunning() || m_iid.isEmpty())
+        return false;
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    const QJsonObject body{{QStringLiteral("run_id"), runId}, {QStringLiteral("action"), QStringLiteral("apply")},
+                           {QStringLiteral("iid"), m_iid}, {QStringLiteral("operations"), m_ops},
+                           {QStringLiteral("fingerprint"), m_fingerprint}, {QStringLiteral("confirm"), true}};
+    m_runBody = body;
+    setRunning(runId, QStringLiteral("apply"));
+    m_status->setText(QStringLiteral("Выполнение операций…"));
+    m_tabs->setCurrentWidget(m_log);
+    appendLog(QStringLiteral("Применение очереди: %1 операций").arg(m_ops.size()));
+    m_connection->request("POST", QStringLiteral("/partitions/runs"), body, {}, this, [this, runId](const ApiResult &result) {
+        if (result.ok || runId != m_runId)
+            return;
+        setRunning({}, {});
+        m_status->setText(QStringLiteral("Не запущено: %1").arg(result.message));
+        appendLog(m_status->text());
+        if (result.code == QLatin1String("stale"))
+            startInspect();
+    });
+    return true;
+}
+
+void PartitionEditorDialog::setRunning(const QString &runId, const QString &action)
+{
+    const bool was = isRunning();
+    m_runId = runId;
+    m_runAction = action;
+    m_progress->setVisible(!runId.isEmpty());
+    updateActions();
+    if (was != isRunning())
+        emit runningChanged(isRunning());
+}
+
+void PartitionEditorDialog::appendLog(const QString &text)
+{
+    m_log->appendPlainText(QStringLiteral("[%1] %2").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), text));
+}
+
+void PartitionEditorDialog::handleEvent(const QString &type, const QJsonObject &data)
+{
+    if (m_runId.isEmpty() || str(data, "client_id") != m_connection->clientId() || str(data, "run_id") != m_runId)
+        return;
+    if (type == QLatin1String("partitions.state")) {
+        const QString phase = str(data, "phase");
+        if (!phase.isEmpty() && str(data, "state") != QLatin1String("failed")) {
+            m_status->setText(phase + QStringLiteral("…"));
+            if (m_runAction == QLatin1String("apply"))
+                appendLog(phase);
+        }
+    } else if (type == QLatin1String("partitions.step")) {
+        const int index = data.value(QStringLiteral("index")).toInt();
+        const QString state = str(data, "state");
+        if (QListWidgetItem *item = m_queue->item(index)) {
+            item->setIcon(icons::icon(state == QLatin1String("done")     ? QStringLiteral("result_success")
+                                      : state == QLatin1String("failed") ? QStringLiteral("result_failure")
+                                                                         : QStringLiteral("result_executing")));
+            m_queue->scrollToItem(item);
+        }
+        if (state == QLatin1String("running"))
+            appendLog(QStringLiteral("%1. %2").arg(index + 1).arg(str(data, "text")));
+        else if (state == QLatin1String("failed"))
+            appendLog(QStringLiteral("Ошибка операции %1: %2").arg(index + 1).arg(str(data, "text")));
+    } else if (type == QLatin1String("partitions.inspect")) {
+        if (str(data, "iid") == m_iid)
+            applyInspect(m_iid, data.value(QStringLiteral("inspect")).toObject(), str(data, "fingerprint"));
+    } else if (type == QLatin1String("partitions.finished")) {
+        onFinished(data);
+    }
+}
+
+void PartitionEditorDialog::onFinished(const QJsonObject &data)
+{
+    const QString action = m_runAction;
+    const QJsonObject body = m_runBody;
+    const bool ok = data.value(QStringLiteral("ok")).toBool();
+    const QString error = str(data, "error");
+    const QStringList notes = data.value(QStringLiteral("notes")).toVariant().toStringList();
+    setRunning({}, {});
+    for (const QString &note : notes)
+        appendLog(note);
+    if (action == QLatin1String("inspect")) {
+        m_status->setText(ok ? QStringLiteral("Разметка прочитана") : QStringLiteral("Анализ не удался: %1").arg(error));
+        if (!ok)
+            appendLog(m_status->text());
+        rebuild();
+        return;
+    }
+    if (action == QLatin1String("apply")) {
+        if (ok) {
+            m_status->setText(QStringLiteral("Операции выполнены"));
+            appendLog(m_status->text());
+            m_ops = {};
+        } else if (data.value(QStringLiteral("stale")).toBool()) {
+            // Разметка изменилась до начала: ничего не выполнено, очередь остаётся для проверки.
+            m_status->setText(error);
+            appendLog(error);
+        } else {
+            const int done = data.value(QStringLiteral("done")).toArray().size();
+            m_status->setText(QStringLiteral("Ошибка: %1").arg(error));
+            appendLog(QStringLiteral("Выполнено операций: %1 из %2. %3").arg(done).arg(m_ops.size()).arg(error));
+            // Выполненная часть уже на хосте: очередь опиралась на прежнюю разметку и очищается.
+            m_ops = {};
+            QMessageBox::warning(this, windowTitleText,
+                                 QStringLiteral("Выполнено операций: %1. Ошибка: %2\n\nОчередь очищена: проверьте разметку "
+                                                "и добавьте операции заново.").arg(done).arg(error));
+        }
+        requestPreview();
+        rebuild();
+        return;
+    }
+    // Подключение и отключение.
+    if (ok) {
+        m_status->setText(action == QLatin1String("unmount") ? QStringLiteral("Раздел отключён") : QStringLiteral("Раздел подключён"));
+        appendLog(m_status->text());
+        return;
+    }
+    m_status->setText(QStringLiteral("Ошибка: %1").arg(error));
+    appendLog(m_status->text());
+    if (action == QLatin1String("unmount") && !body.value(QStringLiteral("force")).toBool()) {
+        const auto answer = QMessageBox::question(
+            this, windowTitleText,
+            QStringLiteral("%1\n\nЗавершить сеансы пользователей и программы, которые держат раздел, и отключить его?").arg(error),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer == QMessageBox::Yes)
+            startMount(true, str(body, "device"), {}, true);
+    } else {
+        QMessageBox::warning(this, windowTitleText, error);
+    }
+}
+
+// --- Закрытие ----------------------------------------------------------------------------------
+
+bool PartitionEditorDialog::confirmClose()
+{
+    if (qApp->property("dnoQuitting").toBool())
+        return true;
+    if (isRunning() && m_runAction == QLatin1String("apply")) {
+        return QMessageBox::question(this, windowTitleText,
+                                     QStringLiteral("Операции выполняются на хосте и дойдут до конца без окна. Закрыть окно?"),
+                                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+    }
+    if (!m_ops.isEmpty()) {
+        return QMessageBox::question(this, windowTitleText,
+                                     QStringLiteral("В очереди %1 невыполненных операций. Закрыть окно без них?").arg(m_ops.size()),
+                                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+    }
+    return true;
+}
+
+void PartitionEditorDialog::saveState()
+{
+    m_settings->setValue(QStringLiteral("splitter"), m_split->saveState());
+    m_settings->setValue(QStringLiteral("vsplitter"), m_vsplit->saveState());
+    m_settings->setValue(QStringLiteral("header"), m_table->header()->saveState());
+}
+
+void PartitionEditorDialog::reject()
+{
+    if (!confirmClose())
+        return;
+    if (isRunning() && m_runAction == QLatin1String("inspect"))
+        m_connection->request("POST", QStringLiteral("/partitions/runs/%1/cancel").arg(m_runId), QJsonObject(), {},
+                              m_connection, [](const ApiResult &) {});
+    saveState();
+    QDialog::reject();
+}
+
+void PartitionEditorDialog::closeEvent(QCloseEvent *event)
+{
+    if (!confirmClose()) {
+        event->ignore();
+        return;
+    }
+    saveState();
+    event->accept();
+}
+
+} // namespace dno

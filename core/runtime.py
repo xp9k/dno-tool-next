@@ -51,6 +51,7 @@ from core.hosts.recording.service import RecordingService
 from core.net.pinger import PingerService
 from core.hosts.diagnostics.service import DiagnosticsService
 from core.hosts.clone.service import CloneService
+from core.hosts.partitions.service import PartitionService
 from core.hosts.snapshots.service import SnapshotService
 from core.cameras.recording import CameraRecordingService
 from core.cameras.store import CameraStore
@@ -228,6 +229,8 @@ class CoreRuntime:
                                          self._execution_threads)
         self.clone = CloneService(self.hub.publish, self.store.get, self.settings_store.document,
                                   self._execution_threads, self.has_stream)
+        self.partitions = PartitionService(self.hub.publish, self.store.get, self.settings_store.document,
+                                           self.has_stream, self.clone.host_busy)
         self.device_info = DeviceInfoService(self.hub.publish, self.store.get, self.settings_store.raw_document,
                                              lambda: self.credentials.signature("hosts"))
         from core.services.updater import UpdateService
@@ -568,6 +571,7 @@ class CoreRuntime:
         self.diagnostics.stop()
         self.snapshots.stop()
         self.clone.stop()
+        self.partitions.stop()
         self.cameras.shutdown()
         self.media_diagnostics.stop()
         self.topology.stop()
@@ -910,6 +914,7 @@ class CoreRuntime:
         self.diagnostics.cancel_client(client_id)
         self.snapshots.cancel_client(client_id)
         self.clone.client_gone(client_id)
+        self.partitions.client_gone(client_id)
         self.topology.cancel_client(client_id)
         self.updates.cancel_client(client_id)
 

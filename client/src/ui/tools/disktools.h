@@ -1,9 +1,9 @@
 #pragma once
 
-// «Снимки и клонирование»: одно окно для снимков ФС и клонирования разделов. Первая страница -
-// выбор инструмента и варианта работы (снимки / и /home, папки пользователей, перенос разделов с
-// хоста на хосты, сохранение образа, перенос из образа), затем выбранный инструмент
-// (`SnapshotsDialog` или `CloneWizardDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Закрыть»
+// «Снимки и клонирование»: одно окно для снимков ФС, клонирования и разметки разделов. Первая
+// страница - выбор инструмента и варианта работы (снимки / и /home, папки пользователей, перенос
+// разделов с хоста на хосты, сохранение образа, перенос из образа, редактор разделов), затем
+// выбранный инструмент (`SnapshotsDialog`, `CloneWizardDialog` или `PartitionEditorDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Закрыть»
 // общие для выбора и инструмента: у мастера они ведут по его шагам, «< Назад» с первого шага (и из
 // снимков) возвращает к выбору, закрывая инструмент с его вопросами (идущая операция). Строка
 // состояния инструмента стоит слева от кнопок. Последний выбор и вид окна - раздел [ui.disk_tools]
@@ -27,6 +27,7 @@ namespace dno {
 
 class CoreConnection;
 class CloneWizardDialog;
+class PartitionEditorDialog;
 class SnapshotsDialog;
 
 class DiskToolsDialog : public QDialog
@@ -35,19 +36,21 @@ class DiskToolsDialog : public QDialog
 
 public:
     // Варианты первой страницы; порядок - порядок пунктов.
-    enum Tool { NoTool = -1, SnapshotsTool = 0, ProfilesTool, CloneHostsTool, CloneSaveTool, CloneImageTool, ToolCount };
+    enum Tool { NoTool = -1, SnapshotsTool = 0, ProfilesTool, CloneHostsTool, CloneSaveTool, CloneImageTool,
+                PartitionEditorTool, ToolCount };
 
     DiskToolsDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
 
     // Дерево хостов для инструмента берётся при его открытии (без источника - дерево конструктора).
     void setTreeProvider(std::function<QJsonArray()> provider) { m_treeProvider = std::move(provider); }
-    // События snapshots.* и clone.* передаются открытому инструменту.
+    // События snapshots.*, clone.* и partitions.* передаются открытому инструменту.
     void handleEvent(const QString &type, const QJsonObject &data);
 
     // Открыть вариант (открытый другой инструмент закрывается с его вопросами); nullptr - отказ закрыть прежний.
     QDialog *openTool(int tool);
     SnapshotsDialog *openSnapshots(int tool = SnapshotsTool);
     CloneWizardDialog *openClone(int tool = CloneHostsTool);
+    PartitionEditorDialog *openPartitionEditor();
     // Вернуться к выбору; false - инструмент не закрылся (операция, отказ в вопросе).
     bool showChooser();
 
@@ -57,6 +60,7 @@ public:
     int currentTool() const { return m_current; }
     SnapshotsDialog *snapshots() const;
     CloneWizardDialog *clone() const;
+    PartitionEditorDialog *partitionEditor() const;
     QRadioButton *toolButton(int tool) const;
     QPushButton *backButton() const { return m_back; }
     QPushButton *nextButton() const { return m_next; }

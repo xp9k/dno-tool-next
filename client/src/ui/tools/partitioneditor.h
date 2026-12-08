@@ -1,0 +1,184 @@
+#pragma once
+
+// «Редактор разделов»: разметка дисков одного хоста по SSH. Слева дерево хостов с радиокнопками
+// (выбор хоста запускает анализ разметки), справа полосы дисков и таблица разделов, панель действий
+// (создать, удалить, изменить размер и переместить, форматировать, метка ФС, имя, тип и флаги
+// раздела, новый UUID, проверка ФС, новая таблица, подключить и отключить) и очередь операций.
+// Операции копятся в очереди и показываются на полосах сразу: каждую проверяет ядро на разметке
+// после предыдущих (POST /partitions/preview), «Применить» выполняет очередь на хосте
+// (/partitions/runs, события partitions.*). Подключение и отключение выполняются сразу.
+// Вид окна - раздел [ui.partition_editor] config.conf.
+
+#include "ui/tools/partitionbar.h"
+
+#include <QDialog>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QStringList>
+
+class QAction;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QPlainTextEdit;
+class QProgressBar;
+class QSettings;
+class QSplitter;
+class QTabWidget;
+class QTimer;
+class QToolBar;
+class QToolButton;
+class QScrollArea;
+class QTreeWidget;
+class QTreeWidgetItem;
+
+namespace dno {
+
+class CoreConnection;
+class DeviceTreeView;
+class HintLabel;
+
+class PartitionEditorDialog : public QDialog
+{
+    Q_OBJECT
+
+public:
+    enum Column { NameColumn = 0, FsColumn, LabelColumn, SizeColumn, UsedColumn, MountColumn, TypeColumn, FlagsColumn,
+                  ColumnCount };
+    enum Action { CreateAction = 0, DeleteAction, ResizeAction, FormatAction, LabelAction, NameAction, TypeAction,
+                  UuidAction, CheckAction, MountAction, UnmountAction, TableAction, UndoAction, ClearAction, ApplyAction,
+                  RefreshAction, ActionCount };
+    static constexpr int KeyRole = Qt::UserRole + 80;
+    static constexpr qint64 Mib = 1024 * 1024;
+
+    PartitionEditorDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
+
+    void handleEvent(const QString &type, const QJsonObject &data);
+    // Окно внутри другого окна («Снимки и клонирование»): дочерний виджет, кнопки «Закрыть» нет.
+    void setEmbedded();
+
+    DeviceTreeView *hostTree() const { return m_hosts; }
+    PartitionBarWidget *bar() const { return m_bar; }
+    QTreeWidget *table() const { return m_table; }
+    QListWidget *queue() const { return m_queue; }
+    QPlainTextEdit *log() const { return m_log; }
+    QTabWidget *tabs() const { return m_tabs; }
+    QAction *action(Action action) const { return m_actions.value(action); }
+    QLabel *status() const { return m_status; }
+    QLabel *title() const { return m_title; }
+
+    QString hostIid() const { return m_iid; }
+    QJsonArray operations() const { return m_ops; }
+    QJsonObject previewData() const { return m_preview; }
+    bool isRunning() const { return !m_runId.isEmpty(); }
+    QString runAction() const { return m_runAction; }
+
+    // Анализ и разметка после очереди без ядра (тесты, снимки руководства).
+    void applyInspect(const QString &iid, const QJsonObject &inspect, const QString &fingerprint);
+    void applyPreview(const QJsonObject &preview);
+    // Очередь: операция в конец (ядро проверяет всю очередь), отменить последнюю, очистить.
+    void addOperation(const QJsonObject &op);
+    void undoOperation();
+    void clearOperations();
+
+    // Выбранная строка: "disk:<путь>", ключ раздела или "free:<диск>:<начало>".
+    QString selectedKey() const;
+    void selectKey(const QString &key);
+    // Данные выбранного (из разметки после очереди).
+    QJsonObject selectedPartition() const;
+    QJsonObject selectedFree() const;
+    QJsonObject diskOf(const QString &key) const;
+
+    bool startInspect();
+    // Очередь на хост без вопроса (его задаёт «Применить»).
+    bool startApply();
+    bool startMount(bool unmount, const QString &device, const QString &point = {}, bool force = false);
+
+    // Новый номер раздела очереди (id операции create).
+    QString nextId();
+
+signals:
+    void runningChanged(bool running);
+
+public slots:
+    void reject() override;
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private:
+    QWidget *buildRight();
+    QAction *makeAction(Action id, const QString &text, const char *icon, const QString &tip);
+    void hostChanged();
+    void requestPreview();
+    void rebuild();
+    void fitBars();
+    void fitToolbar();
+    void refreshSelection();
+    void updateActions();
+    void setRunning(const QString &runId, const QString &action);
+    void onFinished(const QJsonObject &data);
+    void appendLog(const QString &text);
+    void showMenu(const QPoint &globalPos);
+    bool confirmClose();
+    void saveState();
+
+    void createPartition();
+    void deletePartition();
+    void resizePartition();
+    void formatPartition();
+    void editLabel();
+    void editName();
+    void editTypeFlags();
+    void newUuid();
+    void checkPartition();
+    void mountPartition();
+    void unmountPartition();
+    void newTable();
+    void applyQueue();
+
+    CoreConnection *m_connection;
+    QSettings *m_settings = nullptr;
+    QSplitter *m_split = nullptr;
+    QSplitter *m_vsplit = nullptr;
+    DeviceTreeView *m_hosts = nullptr;
+    QLineEdit *m_search = nullptr;
+    QLabel *m_title = nullptr;
+    QToolBar *m_toolbar = nullptr;
+    QToolBar *m_queueBar = nullptr;
+    QToolButton *m_refreshButton = nullptr;
+    QScrollArea *m_barScroll = nullptr;
+    bool m_fittingToolbar = false;
+    QList<QPair<QAction *, QList<QAction *>>> m_groups;  // кнопки-меню панели и их пункты
+    QProgressBar *m_progress = nullptr;
+    PartitionBarWidget *m_bar = nullptr;
+    QTreeWidget *m_table = nullptr;
+    HintLabel *m_hint = nullptr;
+    QTabWidget *m_tabs = nullptr;
+    QListWidget *m_queue = nullptr;
+    QPlainTextEdit *m_log = nullptr;
+    QLabel *m_status = nullptr;
+    QWidget *m_closeRow = nullptr;
+    QTimer *m_hostTimer = nullptr;
+    QHash<int, QAction *> m_actions;
+    QHash<QString, QString> m_names;
+    QList<PartitionDisk> m_barDisks;
+
+    QString m_iid;
+    QJsonObject m_inspect;
+    QString m_fingerprint;
+    QJsonObject m_preview;
+    QJsonArray m_ops;
+    QString m_selected;
+    QString m_runId;
+    QString m_runAction;
+    QJsonObject m_runBody;
+    int m_previewSeq = 0;
+    int m_nextId = 1;
+    bool m_syncing = false;
+    bool m_embedded = false;
+};
+
+} // namespace dno

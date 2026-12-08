@@ -160,9 +160,9 @@ def write_json(path, data, mode=0o600):
     os.replace(tmp, path)
 
 
-def run(command, timeout=600, check=True, stdin=None):
-    """Команда без оболочки; ошибка - OpError с концом вывода."""
-    env = dict(os.environ, LC_ALL="C", LANG="C")
+def run(command, timeout=600, check=True, stdin=None, env=None):
+    """Команда без оболочки; ошибка - OpError с концом вывода. Без env - локаль C (разбор вывода)."""
+    env = env or dict(os.environ, LC_ALL="C", LANG="C")
     try:
         result = subprocess.run(command, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 universal_newlines=True, timeout=timeout, env=env)
@@ -177,8 +177,12 @@ def run(command, timeout=600, check=True, stdin=None):
 
 
 def emit(mark, text):
-    sys.stderr.write(mark + text.replace("\n", " ") + "\n")
-    sys.stderr.flush()
+    # Ядро могло отключиться: операция на хосте доходит до конца, а не обрывается на записи хода.
+    try:
+        sys.stderr.write(mark + text.replace("\n", " ") + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
     if mark == PHASE_MARK:
         screen_write(text)
     elif mark == ERROR_MARK:
@@ -297,6 +301,53 @@ def graphic_vt(preferred=0):
     return min(found)[2] if found else 0
 
 
+def system_locale_env():
+    """Окружение с локалью системы (/etc/locale.conf), иначе C.UTF-8: для программ, которые по ней выбирают UTF-8."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LC_") and key != "LANG"}
+    lang = ""
+    for path in ("/etc/locale.conf", "/etc/default/locale", "/etc/sysconfig/i18n"):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    key, _, value = line.strip().partition("=")
+                    if key == "LANG" and value:
+                        lang = value.strip().strip("\"'")
+        except OSError:
+            continue
+        if lang:
+            break
+    if "utf" not in lang.lower().replace("-", ""):
+        lang = "C.UTF-8"
+    env["LANG"] = lang
+    return env
+
+
+def vconsole_setup(tty):
+    """Шрифт и раскладка системы (кириллица) для консоли tty, вывод в UTF-8.
+
+    systemd-vconsole-setup включает или выключает UTF-8 консоли по своей локали; с локалью C он переводил
+    консоль хода (и умолчание всех консолей ядра) в 8-битный режим, и кириллица на экране цели была кашей.
+    """
+    flag = "/sys/module/vt/parameters/default_utf8"
+    saved = read_text(flag).strip() if os.path.exists(flag) else ""
+    for path in VCONSOLE_SETUP:
+        if os.path.exists(path):
+            run([path, tty], timeout=30, check=False, env=system_locale_env())
+            break
+    if saved and read_text(flag).strip() != saved:
+        try:
+            with open(flag, "w") as handle:
+                handle.write(saved)
+        except OSError:
+            pass
+    try:
+        with open(tty, "w", encoding="utf-8", errors="replace") as out:
+            # ESC % G - вывод консоли в UTF-8 независимо от того, что решила программа настройки.
+            out.write("\033%G")
+    except OSError:
+        pass
+
+
 def screen_on(params):
     """Показ хода на экране: своя консоль, шапка, этапы команд операции пишутся туда."""
     op = check_op(params.get("op"))
@@ -308,11 +359,7 @@ def screen_on(params):
     if not vt_switch(number):
         vt_switch(previous, 2.0)
         return {"vt": 0, "note": "Экран цели не переключился на консоль %d: ход на экране не показывается" % number}
-    for path in VCONSOLE_SETUP:
-        if os.path.exists(path):
-            # Шрифт и раскладка системы (кириллица) для новой консоли.
-            run([path, tty], timeout=30, check=False)
-            break
+    vconsole_setup(tty)
     write_json(screen_file(op), {"tty": tty, "vt": number, "previous": previous})
     SCREEN["tty"] = tty
     SCREEN["vt"] = number
@@ -549,6 +596,8 @@ def parse_sfdisk(text):
             "type": str(item.get("type") or "").lower(),
             "uuid": str(item.get("uuid") or "").lower(),
             "name": item.get("name") or "",
+            "attrs": str(item.get("attrs") or ""),
+            "bootable": bool(item.get("bootable")),
         })
     return {
         "label": table.get("label"),
@@ -705,10 +754,15 @@ def build_inventory(nodes, tables, mountinfo, swaps, fstab, holders=None):
             "sector": sector, "table": table["label"] if table else "none", "table_id": table["id"] if table else "",
             "removable": node["rm"], "ro": node["ro"], "usable": True, "reason": "", "new_table": False,
             "primary": 0, "extended": False, "free": [], "partitions": [],
+            "first_usable": (table["firstlba"] * sector) if table and table.get("firstlba") else 0,
+            "last_usable": ((table["lastlba"] + 1) * sector) if table and table.get("lastlba") else 0,
         }
         children = [by_path[path] for path in node["children"] if path in by_path]
         parts = [child for child in children if child["type"] == "part"]
         others = [child for child in children if child["type"] != "part"]
+        # Чем занят диск целиком (для редактора разделов): ФС без таблицы, LVM, RAID, device-mapper.
+        disk["fstype"] = node["fstype"] if table is None else ""
+        disk["holders"] = sorted(set(child["path"] for child in others) | set(holders.get(node["path"], [])))
         if node["rm"]:
             disk.update(usable=False, reason="Съёмный диск")
         elif node["ro"]:
@@ -738,6 +792,7 @@ def build_inventory(nodes, tables, mountinfo, swaps, fstab, holders=None):
                 "extended": disk["table"] == "dos" and ptype in EXTENDED_TYPES,
                 "logical": disk["table"] == "dos" and number > 4,
                 "used": None, "avail": None,
+                "attrs": info.get("attrs", ""), "bootable": bool(info.get("bootable")),
             }
             part["fstab_mount"] = fstab_mount(entries, part)
             part["system"] = "/" in targets
@@ -959,15 +1014,24 @@ def btrfs_compress(part, mounts, entries):
 def tool_flags():
     names = ("tar", "zstd", "gzip", "pigz", "sfdisk", "partx", "resizepart", "wipefs", "blkid", "udevadm",
              "mkfs.ext2", "mkfs.ext3", "mkfs.ext4", "mkfs.xfs", "mkfs.btrfs", "mkfs.vfat", "mkswap",
-             "btrfs", "ssh", "systemd-run", "findmnt", "swapon", "dracut", "e2fsck", "resize2fs", "systemctl")
+             "btrfs", "ssh", "systemd-run", "findmnt", "swapon", "dracut", "e2fsck", "resize2fs", "systemctl",
+             # Редактор разделов: ФС, метки, проверка и изменение размера.
+             "mkfs.ntfs", "mkfs.exfat", "ntfsresize", "ntfslabel", "ntfsfix", "exfatlabel", "fsck.exfat",
+             "xfs_growfs", "xfs_admin", "xfs_repair", "tune2fs", "e2label", "btrfstune", "fatlabel", "fsck.vfat",
+             "swaplabel", "swapoff", "mount", "umount")
     tools = {name.replace(".", "_").replace("-", "_"): bool(which(name)) for name in names}
     if not tools["mkfs_vfat"] and which("mkfs.fat"):
         tools["mkfs_vfat"] = True
+    if not tools["mkfs_ntfs"] and which("mkntfs"):
+        tools["mkfs_ntfs"] = True
+    if not tools["fsck_vfat"] and which("fsck.fat"):
+        tools["fsck_vfat"] = True
     help_text = run(["tar", "--help"], timeout=30, check=False).stdout if tools["tar"] else ""
     tools["tar_xattrs"] = "--xattrs" in help_text
     tools["tar_acls"] = "--acls" in help_text
     sfdisk_help = run(["sfdisk", "--help"], timeout=30, check=False).stdout if tools["sfdisk"] else ""
     tools["sfdisk_no_tell"] = "--no-tell-kernel" in sfdisk_help
+    tools["sfdisk_move"] = "--move-data" in sfdisk_help
     return tools
 
 
@@ -3315,10 +3379,10 @@ def nofail_options(options):
     return options if "nofail" in options.split(",") else options + ",nofail"
 
 
-def save_fstab(op, original, text):
-    """Записать fstab цели (прежний - копией /etc/fstab.dno-clone-<op>); не прошёл проверку - вернуть прежний."""
+def save_fstab(op, original, text, prefix="dno-clone"):
+    """Записать fstab цели (прежний - копией /etc/fstab.<prefix>-<op>); не прошёл проверку - вернуть прежний."""
     path = "/etc/fstab"
-    backup = "/etc/fstab.dno-clone-%s" % op
+    backup = "/etc/fstab.%s-%s" % (prefix, op)
     if not os.path.exists(backup):
         with open(backup, "w", encoding="utf-8") as handle:
             handle.write(original)
@@ -4028,6 +4092,628 @@ def cleanup(op):
     return {"op": op}
 
 
+# --- Редактор разделов -----------------------------------------------------------------------
+#
+# part-apply выполняет очередь операций окна по одной: шаги уже проверены ядром на анализе хоста,
+# здесь каждый шаг ещё раз сверяет разметку (номер, начало и размер раздела) и состояние раздела
+# (не смонтирован, не swap). Сбой останавливает очередь: выполненные шаги остаются, как в программах
+# разметки. Ход - строки STEP_MARK "номер|состояние|текст" (running, done, failed) и PHASE_MARK.
+
+STEP_MARK = "DNOCLONE-STEP|"
+EDIT_TYPE_RE = re.compile(r"^([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|(0x)?[0-9A-Fa-f]{1,2})$")
+EDIT_ATTRS_RE = re.compile(r"^[A-Za-z0-9:,]{0,120}$")
+EDIT_FSTYPES = ("ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "ntfs", "exfat", "swap", "")
+# Запас ФС при сжатии: ФС сжимается до размера раздела без запаса, затем растягивается на весь раздел.
+EDIT_SHRINK_MARGIN = 16 * MIB
+
+
+def step_mark(index, state, text=""):
+    emit(STEP_MARK, "%d|%s|%s" % (index, state, text))
+
+
+def edit_type(value):
+    value = str(value or "")
+    if not EDIT_TYPE_RE.match(value):
+        raise OpError("Неверный тип раздела: %s" % value)
+    return value.lower().replace("0x", "") if len(value) <= 4 else value.upper()
+
+
+def edit_disk_bounds(disk, table, sector):
+    """Первый и последний байт, доступные разделам диска."""
+    total = as_int(read_text("/sys/class/block/%s/size" % posixpath.basename(disk)).strip()) * 512
+    if table and table["label"] == "gpt":
+        first = (table.get("firstlba") or 34) * sector
+        last = ((table.get("lastlba") or (total // sector - 34)) + 1) * sector
+    else:
+        first, last = sector, total
+    return first, last
+
+
+def edit_check_region(disk, start, size):
+    """Место для нового раздела свободно (у dos - вне расширенного раздела); ответ (сектор, таблица)."""
+    sector, table = sector_of(disk)
+    if table is None:
+        raise OpError("На %s нет таблицы разделов" % disk)
+    if start % sector or size % sector or size <= 0:
+        raise OpError("Границы раздела не кратны сектору %d" % sector)
+    first, last = edit_disk_bounds(disk, table, sector)
+    if start < first or start + size > last:
+        raise OpError("Место %d МиБ с %d МиБ выходит за пределы %s" % (size // MIB, start // MIB, disk))
+    for item in table["partitions"]:
+        if table["label"] == "dos" and item["number"] > 4:
+            continue
+        begin, end = item["start"] * sector, (item["start"] + item["size"]) * sector
+        if start < end and begin < start + size:
+            raise OpError("Место %d МиБ с %d МиБ на %s занято разделом %s" % (size // MIB, start // MIB, disk,
+                                                                            item["node"]))
+    return sector, table
+
+
+def edit_locate(step, ctx):
+    """Диск, номер, устройство и запись sfdisk раздела шага; начало и размер сверяются с ожидаемыми."""
+    disk = step["disk"]
+    ref = str(step.get("ref") or "")
+    if ref.startswith("new:"):
+        if ref not in ctx["created"]:
+            raise OpError("Новый раздел %s не создан" % ref)
+        number = ctx["created"][ref]
+    else:
+        number = as_int(step.get("number"))
+    sector, table = sector_of(disk)
+    item = next((p for p in (table or {}).get("partitions") or [] if p["number"] == number), None)
+    if item is None:
+        raise OpError("Раздела %d на %s нет: разметка изменилась, обновите её" % (number, disk))
+    device = item["node"] or partition_path(disk, number)
+    if "start" in step and (item["start"] * sector != as_int(step["start"])
+                            or item["size"] * sector != as_int(step["size"])):
+        raise OpError("Раздел %s изменился после анализа: обновите разметку" % device)
+    if not wait_node(device, 10):
+        raise OpError("Нет устройства %s" % device)
+    return disk, number, device, sector, table
+
+
+def edit_fs_matches(step, device):
+    """ФС раздела та же, что видело окно (иначе шаг опирается на устаревший анализ)."""
+    expected = step.get("fstype")
+    if expected is None:
+        return blkid(device).get("fstype") or ""
+    actual = blkid(device).get("fstype") or ""
+    if actual != expected:
+        raise OpError("Файловая система %s изменилась (%s вместо %s): обновите разметку"
+                      % (device, actual or "нет", expected or "нет"))
+    return actual
+
+
+def edit_free(device):
+    reason = device_busy(device)
+    if reason:
+        raise OpError(reason + ": сначала отключите его")
+
+
+def edit_mkfs(device, fstype, label, size, uuid=""):
+    """Команда создания ФС (ntfs и exfat - здесь, остальные - как при переносе)."""
+    if fstype == "ntfs":
+        tool = "mkfs.ntfs" if which("mkfs.ntfs") else "mkntfs"
+        return [tool, "-Q", "-F"] + (["-L", safe_label(label, 128)] if label else []) + [device]
+    if fstype == "exfat":
+        return ["mkfs.exfat"] + (["-n", safe_label(label, 15)] if label else []) + [device]
+    return mkfs_command(device, fstype, label, size, fstype == "swap", uuid)
+
+
+def edit_fstab_specs(info, device):
+    """Источники строк fstab, которые означают раздел (по UUID, PARTUUID, метке, имени, пути)."""
+    specs = set([device])
+    if info.get("uuid"):
+        specs |= {"UUID=" + info["uuid"].lower(), "/dev/disk/by-uuid/" + info["uuid"].lower()}
+    if info.get("partuuid"):
+        specs |= {"PARTUUID=" + info["partuuid"].lower(), "/dev/disk/by-partuuid/" + info["partuuid"].lower()}
+    if info.get("label"):
+        specs |= {"LABEL=" + info["label"], "/dev/disk/by-label/" + info["label"]}
+    return specs
+
+
+def edit_spec_norm(spec):
+    key, sep, value = spec.partition("=")
+    if sep and key.upper() in ("UUID", "PARTUUID"):
+        return key.upper() + "=" + value.lower()
+    if spec.startswith(("/dev/disk/by-uuid/", "/dev/disk/by-partuuid/")):
+        return spec.lower()
+    return spec
+
+
+def edit_fstab(ctx, specs, change):
+    """Правка строк fstab раздела: change(match) - новая строка или None. Ответ - точки изменённых строк."""
+    original = read_text("/etc/fstab")
+    if not original:
+        return []
+    lines = original.splitlines(True)
+    points = []
+    for index, line in enumerate(lines):
+        match = FSTAB_LINE.match(line)
+        if not match or match.group(2).startswith("#") or edit_spec_norm(match.group(2)) not in specs:
+            continue
+        new = change(match)
+        if new is not None and new != line:
+            lines[index] = new
+            points.append(_unescape(match.group(4)))
+    if points:
+        save_fstab(ctx["op"], original, "".join(lines), "dno-part")
+    return points
+
+
+def edit_fstab_comment(ctx, info, device):
+    """Строки fstab удаляемого раздела закомментированы: иначе загрузка остановилась бы на нём."""
+    points = edit_fstab(ctx, edit_fstab_specs(info, device), lambda m: "# dno-part %s: %s" % (ctx["op"], m.group(0)))
+    if points:
+        ctx["notes"].append("Строки /etc/fstab удалённого %s закомментированы: %s" % (device, ", ".join(points)))
+
+
+def edit_fstab_spec(ctx, info, device, key, old, new):
+    """Строки fstab, где раздел указан по UUID или метке, получают новое значение."""
+    if not old or not new or old == new:
+        return
+    specs = {edit_spec_norm("%s=%s" % (key, old))}
+    if key == "UUID":
+        specs.add("/dev/disk/by-uuid/" + old.lower())
+
+    def change(match):
+        spec = match.group(2)
+        value = ("/dev/disk/by-uuid/" + new) if spec.startswith("/dev/disk/") else "%s=%s" % (key, new)
+        return "".join((match.group(1), value)) + match.group(0)[len(match.group(1)) + len(spec):]
+
+    points = edit_fstab(ctx, specs, change)
+    if points:
+        ctx["notes"].append("В /etc/fstab для %s (%s) новый %s" % (device, ", ".join(points), key))
+
+
+def edit_fstab_retype(ctx, info, device, fstype):
+    """После форматирования в другую ФС с тем же UUID строка fstab получает новый тип и обычные параметры."""
+    options, passes = fstab_options(fstype)
+
+    def change(match):
+        if match.group(6) == fstype:
+            return None
+        if fstype == "swap":
+            return "".join(match.group(1, 2, 3)) + "none" + match.group(5) + "swap" + match.group(7) + "defaults 0 0\n"
+        return "".join(match.group(1, 2, 3, 4, 5)) + fstype + match.group(7) + options + " " + passes + "\n"
+
+    points = edit_fstab(ctx, edit_fstab_specs(info, device), change)
+    if points:
+        ctx["notes"].append("В /etc/fstab для %s тип ФС теперь %s" % (", ".join(points), fstype))
+
+
+def edit_resize_fs_grow(fstype, device, ctx):
+    """Растянуть ФС на весь раздел (смонтированную - на месте, иначе с временным монтированием, где нужно)."""
+    if fstype in EXT:
+        if not mount_of_device(device):
+            result = run(["e2fsck", "-f", "-y", device], timeout=7200, check=False)
+            if result.returncode >= 4:
+                raise OpError("e2fsck %s: код %d" % (device, result.returncode))
+        run(["resize2fs", device], timeout=7200)
+    elif fstype in ("xfs", "btrfs"):
+        mount = mount_of_device(device)
+        temp = None
+        try:
+            if not mount:
+                temp = TempMount(device, posixpath.join(op_dir(ctx["op"]), "grow"),
+                                 "rw" + (",subvolid=5" if fstype == "btrfs" else ""), fstype)
+                mount = temp.__enter__()
+            if fstype == "xfs":
+                run(["xfs_growfs", mount], timeout=3600)
+            else:
+                show = run(["btrfs", "filesystem", "show", mount], timeout=60).stdout
+                devids = re.findall(r"^\s*devid\s+(\d+)", show, re.M)
+                if len(devids) != 1:
+                    raise OpError("btrfs на нескольких устройствах")
+                run(["btrfs", "filesystem", "resize", "%s:max" % devids[0], mount], timeout=3600)
+        finally:
+            if temp is not None:
+                temp.close()
+    elif fstype == "ntfs":
+        run(["ntfsresize", "-f", device], stdin="y\n", timeout=7200)
+    elif fstype == "swap":
+        info = blkid(device)
+        run(edit_mkfs(device, "swap", info.get("label") or "", 0, info.get("uuid") or ""), timeout=600)
+    elif fstype:
+        raise OpError("ФС %s нельзя увеличить" % fstype)
+
+
+def edit_resize(step, ctx, dry):
+    disk, number, device, sector, _table = edit_locate(step, ctx)
+    fstype = edit_fs_matches(step, device)
+    start, size = as_int(step["start"]), as_int(step["size"])
+    new_start, new_size = as_int(step["new_start"]), as_int(step["new_size"])
+    no_tell = ctx["no_tell"]
+    if new_start % sector or new_size % sector or new_size <= 0:
+        raise OpError("Новые границы %s не кратны сектору" % device)
+    commands = ctx["commands"]
+    current = size
+    if new_size < size:
+        phase("Уменьшение %s" % device)
+        fake = {"device": device, "disk": disk, "number": number, "size": new_size, "unmount": []}
+        if fstype in EXT:
+            commands.extend(shrink_ext(fake, no_tell, dry, {"notes": ctx["notes"], "op": ctx["op"]}))
+        elif fstype == "btrfs":
+            commands.extend(shrink_btrfs(fake, no_tell, dry, {"op": ctx["op"]}))
+        elif fstype == "ntfs":
+            commands += ["ntfsresize -f -s %d %s" % (new_size - EDIT_SHRINK_MARGIN, device),
+                         "sfdisk -N %d %s <<< ', %d'" % (number, disk, new_size // sector), "ntfsresize -f %s" % device]
+            if not dry:
+                edit_free(device)
+                run(["ntfsresize", "-f", "-s", str(new_size - EDIT_SHRINK_MARGIN), device], stdin="y\n", timeout=7200)
+                resize_partition(disk, number, device, new_size, no_tell)
+                run(["ntfsresize", "-f", device], stdin="y\n", timeout=7200)
+        elif fstype in ("swap", ""):
+            commands.append("sfdisk -N %d %s <<< ', %d'" % (number, disk, new_size // sector))
+            if not dry:
+                edit_free(device)
+                resize_partition(disk, number, device, new_size, no_tell)
+                if fstype == "swap":
+                    edit_resize_fs_grow("swap", device, ctx)
+        else:
+            raise OpError("ФС %s нельзя уменьшить" % fstype)
+        current = new_size
+    if new_start != start:
+        phase("Перемещение %s" % device)
+        commands.append("sfdisk --move-data -N %d %s <<< '%d, %d'" % (number, disk, new_start // sector,
+                                                                     current // sector))
+        if not dry:
+            edit_free(device)
+            help_text = run(["sfdisk", "--help"], timeout=30, check=False).stdout
+            if "--move-data" not in help_text:
+                raise OpError("sfdisk на хосте не умеет перемещать данные (нужен util-linux 2.30 и новее)")
+            with DiskLock(disk):
+                run(["sfdisk", "--quiet", "--move-data", "-N", str(number), disk],
+                    stdin="%d, %d\n" % (new_start // sector, current // sector), timeout=86400)
+                run(["partx", "-u", "--nr", str(number), disk], timeout=60, check=False)
+            settle()
+            actual = as_int(read_text("/sys/class/block/%s/start" % posixpath.basename(device)).strip()) * 512
+            if actual != new_start:
+                raise OpError("Ядро не увидело новое начало %s: перезагрузите хост перед дальнейшей работой" % device)
+    if new_size > current:
+        phase("Увеличение %s" % device)
+        commands.append("sfdisk -N %d %s <<< ', %d'" % (number, disk, new_size // sector))
+        if fstype:
+            commands.append({"ext2": "resize2fs", "ext3": "resize2fs", "ext4": "resize2fs", "xfs": "xfs_growfs",
+                             "btrfs": "btrfs filesystem resize max", "ntfs": "ntfsresize -f",
+                             "swap": "mkswap"}.get(fstype, fstype) + " " + device)
+        if not dry:
+            if fstype == "swap":
+                edit_free(device)
+            resize_partition(disk, number, device, new_size, no_tell)
+            edit_resize_fs_grow(fstype, device, ctx)
+    if not dry:
+        settle()
+
+
+def edit_create(step, ctx, dry):
+    disk = step["disk"]
+    start, size = as_int(step["start"]), as_int(step["size"])
+    kind = edit_type(step.get("type"))
+    fstype = step.get("fstype") or ""
+    if fstype not in EDIT_FSTYPES:
+        raise OpError("Неподдерживаемая ФС: %s" % fstype)
+    name = re.sub(r"[\"',\\]", "", str(step.get("name") or ""))[:36]
+    line = "start=%d, size=%d, type=%s" % (start // 512, size // 512, kind)
+    ctx["commands"].append("sfdisk --append %s <<< 'start=%dMiB, size=%dMiB, type=%s'" % (disk, start // MIB,
+                                                                                        size // MIB, kind))
+    if fstype:
+        ctx["commands"].append(" ".join(edit_mkfs("<новый раздел>", fstype, step.get("label") or "", size)))
+    if dry:
+        return
+    phase("Новый раздел на %s" % disk)
+    with DiskLock(disk):
+        sector, table = edit_check_region(disk, start, size)
+        line = "start=%d, size=%d, type=%s" % (start // sector, size // sector, kind)
+        if table["label"] == "gpt" and name:
+            line += ', name="%s"' % name
+        before = set(p["number"] for p in table["partitions"])
+        run(sfdisk_base(ctx["no_tell"]) + ["--quiet", "--append", disk], stdin=line + "\n", timeout=120)
+        after = sfdisk_table(disk)
+        numbers = sorted(set(p["number"] for p in (after or {}).get("partitions") or []) - before)
+        if len(numbers) != 1:
+            raise OpError("Не удалось найти новый раздел на %s" % disk)
+        number = numbers[0]
+        run(["partx", "-a", "--nr", str(number), disk], timeout=60, check=False)
+    settle()
+    ctx["created"]["new:" + str(step.get("id") or "")] = number
+    device = partition_path(disk, number)
+    if not wait_node(device):
+        raise OpError("Ядро не увидело новый раздел %s: перезагрузите хост" % device)
+    # Старые подписи на месте нового раздела не должны путать blkid и mount.
+    run(["wipefs", "-a", device], timeout=120, check=False)
+    if fstype:
+        phase("Файловая система на %s" % device)
+        run(edit_mkfs(device, fstype, step.get("label") or "", size), timeout=1800)
+        settle()
+    ctx["notes"].append("Создан раздел %s" % device)
+
+
+def edit_delete(step, ctx, dry):
+    disk, number, device, _sector, _table = edit_locate(step, ctx)
+    ctx["commands"].append("sfdisk --delete %s %d" % (disk, number))
+    if dry:
+        return
+    edit_free(device)
+    info = blkid(device)
+    if is_true(step.get("fstab")):
+        edit_fstab_comment(ctx, info, device)
+    phase("Удаление %s" % device)
+    with DiskLock(disk):
+        run(sfdisk_base(ctx["no_tell"]) + ["--quiet", "--delete", disk, str(number)], timeout=120)
+        run(["partx", "-d", "--nr", str(number), disk], timeout=60, check=False)
+    settle()
+
+
+def edit_format(step, ctx, dry):
+    disk, number, device, _sector, _table = edit_locate(step, ctx)
+    fstype = step.get("new_fstype") or ""
+    if fstype not in EDIT_FSTYPES:
+        raise OpError("Неподдерживаемая ФС: %s" % fstype)
+    keep = step.get("keep_uuid") or ""
+    ctx["commands"].append("wipefs -a %s" % device)
+    if fstype:
+        ctx["commands"].append(" ".join(edit_mkfs(device, fstype, step.get("label") or "", as_int(step["size"]), keep)))
+    if dry:
+        return
+    edit_free(device)
+    info = blkid(device)
+    phase("Форматирование %s" % device)
+    run(["wipefs", "-a", device], timeout=120)
+    if fstype:
+        run(edit_mkfs(device, fstype, step.get("label") or "", as_int(step["size"]), keep), timeout=3600)
+    settle()
+    if keep and fstype and blkid(device).get("uuid", "").lower() == keep.lower():
+        if info.get("fstype") != fstype:
+            edit_fstab_retype(ctx, info, device, fstype)
+    elif info.get("uuid") and is_true(step.get("fstab")):
+        ctx["notes"].append("У %s новый UUID: строка /etc/fstab с прежним UUID больше не подключит его" % device)
+
+
+def edit_label(step, ctx, dry):
+    disk, number, device, _sector, _table = edit_locate(step, ctx)
+    fstype = edit_fs_matches(step, device)
+    label = str(step.get("label") or "")
+    mount = mount_of_device(device)
+    if fstype in EXT:
+        command = ["e2label", device, safe_label(label, 16)] if which("e2label") else \
+            ["tune2fs", "-L", safe_label(label, 16), device]
+    elif fstype == "btrfs":
+        command = ["btrfs", "filesystem", "label", mount or device, safe_label(label, 255)]
+    elif fstype == "xfs":
+        command = ["xfs_admin", "-L", safe_label(label, 12) or "--", device]
+    elif fstype == "vfat":
+        command = ["fatlabel", device, safe_label(label, 11, True)] if label else ["fatlabel", "-r", device]
+    elif fstype == "ntfs":
+        command = ["ntfslabel", device, safe_label(label, 128)]
+    elif fstype == "exfat":
+        command = ["exfatlabel", device, safe_label(label, 15)]
+    elif fstype == "swap":
+        command = ["swaplabel", "-L", safe_label(label, 15), device]
+    else:
+        raise OpError("У ФС %s метку изменить нельзя" % (fstype or "без имени"))
+    ctx["commands"].append(" ".join(command))
+    if dry:
+        return
+    if fstype in ("xfs", "vfat", "ntfs", "exfat", "swap"):
+        edit_free(device)
+    old = blkid(device).get("label") or ""
+    phase("Метка %s" % device)
+    run(command, timeout=600)
+    settle()
+    edit_fstab_spec(ctx, {}, device, "LABEL", old, blkid(device).get("label") or "")
+
+
+def edit_uuid(step, ctx, dry):
+    disk, number, device, _sector, _table = edit_locate(step, ctx)
+    fstype = edit_fs_matches(step, device)
+    if fstype in EXT:
+        command = ["tune2fs", "-U", "random", device]
+    elif fstype == "xfs":
+        command = ["xfs_admin", "-U", "generate", device]
+    elif fstype == "btrfs":
+        command = ["btrfstune", "-f", "-u", device]
+    elif fstype == "swap":
+        import uuid as uuidlib
+
+        command = ["swaplabel", "-U", str(uuidlib.uuid4()), device]
+    elif fstype == "ntfs":
+        command = ["ntfslabel", "--new-serial", device]
+    else:
+        raise OpError("У ФС %s UUID изменить нельзя" % (fstype or "без имени"))
+    ctx["commands"].append(" ".join(command))
+    if dry:
+        return
+    edit_free(device)
+    old = blkid(device).get("uuid") or ""
+    if fstype in EXT:
+        result = run(["e2fsck", "-f", "-p", device], timeout=3600, check=False)
+        if result.returncode >= 4:
+            raise OpError("e2fsck %s: код %d" % (device, result.returncode))
+    phase("Новый UUID %s" % device)
+    run(command, timeout=3600, stdin="y\n")
+    settle()
+    edit_fstab_spec(ctx, {}, device, "UUID", old, blkid(device).get("uuid") or "")
+
+
+def edit_check(step, ctx, dry):
+    disk, number, device, _sector, _table = edit_locate(step, ctx)
+    fstype = edit_fs_matches(step, device)
+    commands = {
+        "ext2": [["e2fsck", "-f", "-y", "-v", device], ["resize2fs", device]],
+        "ext3": [["e2fsck", "-f", "-y", "-v", device], ["resize2fs", device]],
+        "ext4": [["e2fsck", "-f", "-y", "-v", device], ["resize2fs", device]],
+        "xfs": [["xfs_repair", device]],
+        "btrfs": [["btrfs", "check", "--readonly", device]],
+        "vfat": [["fsck.vfat" if which("fsck.vfat") else "fsck.fat", "-a", "-w", device]],
+        "ntfs": [["ntfsfix", device]],
+        "exfat": [["fsck.exfat", "-y", device]],
+    }.get(fstype)
+    if not commands:
+        raise OpError("ФС %s не проверяется" % (fstype or "без имени"))
+    ctx["commands"].extend(" ".join(c) for c in commands)
+    if dry:
+        return
+    edit_free(device)
+    phase("Проверка %s" % device)
+    for command in commands:
+        result = run(command, timeout=86400, check=False)
+        code = result.returncode
+        # e2fsck: 1 - исправлено, 2 - исправлено, нужна перезагрузка; fsck.vfat: 1 - исправлено.
+        if (fstype in EXT and command[0] == "e2fsck" and code >= 4) or (command[0] != "e2fsck" and code != 0
+                                                                        and not (fstype == "vfat" and code == 1)):
+            tail = (result.stdout or result.stderr or "").strip().splitlines()
+            raise OpError("%s %s: код %d %s" % (command[0], device, code, tail[-1] if tail else ""))
+        if command[0] == "e2fsck" and code in (1, 2):
+            ctx["notes"].append("e2fsck исправил ошибки на %s" % device)
+
+
+def edit_table_attr(step, ctx, dry):
+    """Имя, тип или флаги раздела в таблице: данные раздела не меняются."""
+    disk, number, device, _sector, table = edit_locate(step, ctx)
+    kind = step["do"]
+    base = sfdisk_base(ctx["no_tell"])
+    if kind == "name":
+        name = re.sub(r"[\"\\]", "", str(step.get("name") or ""))[:36]
+        command = base + ["--part-label", disk, str(number), name]
+    elif kind == "type":
+        command = base + ["--part-type", disk, str(number), edit_type(step.get("type"))]
+    elif table and table["label"] == "dos":
+        numbers = [str(as_int(n)) for n in step.get("boot_numbers") or [] if as_int(n)]
+        command = base + ["--activate", disk] + (numbers or ["-"])
+    else:
+        attrs = str(step.get("attrs") or "")
+        if not EDIT_ATTRS_RE.match(attrs):
+            raise OpError("Неверные флаги раздела: %s" % attrs)
+        command = base + ["--part-attrs", disk, str(number), attrs]
+    ctx["commands"].append(" ".join(command))
+    if dry:
+        return
+    phase("Таблица разделов %s" % disk)
+    with DiskLock(disk):
+        run(command, timeout=120)
+    if which("udevadm"):
+        run(["udevadm", "trigger", "--action=change", device], timeout=60, check=False)
+    settle()
+
+
+def edit_new_table(step, ctx, dry):
+    disk = step["disk"]
+    label = "gpt" if step.get("label") == "gpt" else "dos"
+    ctx["commands"].append("sfdisk --wipe always %s <<< 'label: %s'" % (disk, label))
+    if dry:
+        return
+    for node in lsblk_nodes():
+        if node["parent"] == disk and node["type"] == "part":
+            edit_free(node["path"])
+    reason = device_busy(disk)
+    if reason:
+        raise OpError("Диск %s используется целиком: %s" % (disk, reason))
+    phase("Новая таблица %s на %s" % (label.upper() if label == "gpt" else "MBR", disk))
+    with DiskLock(disk):
+        run(["sfdisk", "--quiet", "--wipe", "always", disk], stdin="label: %s\n" % label, timeout=120)
+    run(["partx", "-d", disk], timeout=60, check=False)
+    settle()
+
+
+EDIT_STEPS = {
+    "table": edit_new_table, "create": edit_create, "delete": edit_delete, "resize": edit_resize,
+    "format": edit_format, "label": edit_label, "uuid": edit_uuid, "check": edit_check,
+    "name": edit_table_attr, "type": edit_table_attr, "flags": edit_table_attr,
+}
+
+
+def part_apply(params):
+    """Очередь операций редактора разделов; ответ - выполненные шаги, команды и заметки."""
+    op = check_op(params.get("op"))
+    dry = is_true(params.get("dry_run"))
+    steps = params.get("steps") or []
+    ctx = {"op": op, "created": {}, "notes": [], "commands": [], "no_tell": sfdisk_no_tell() if which("sfdisk") else False}
+    done = []
+    try:
+        if not dry:
+            os.makedirs(op_dir(op), 0o700, exist_ok=True)
+        for step in steps:
+            index = as_int(step.get("index"))
+            handler = EDIT_STEPS.get(step.get("do"))
+            if handler is None:
+                raise OpError("Неизвестная операция: %s" % step.get("do"))
+            step_mark(index, "running", step.get("text") or "")
+            try:
+                handler(step, ctx, dry)
+            except OpError as error:
+                step_mark(index, "failed", str(error))
+                raise
+            except Exception as error:  # noqa: BLE001 - причина уходит окну одной строкой
+                step_mark(index, "failed", "%s: %s" % (type(error).__name__, error))
+                raise
+            step_mark(index, "done")
+            done.append(index)
+    finally:
+        if not dry:
+            cleanup(op)
+    return {"op": op, "done": done, "commands": ctx["commands"], "notes": ctx["notes"], "dry_run": dry,
+            "created": ctx["created"]}
+
+
+def part_mount(params):
+    """Подключить раздел: swap - swapon, иначе по строке fstab или в заданную точку."""
+    device = str(params.get("device") or "")
+    if not node_majmin(device):
+        raise OpError("Нет устройства %s" % device)
+    info = blkid(device)
+    if info.get("fstype") == "swap":
+        run(["swapon", device], timeout=120)
+        return {"device": device, "point": "[SWAP]"}
+    point = str(params.get("point") or "")
+    if not point:
+        part = {"uuid": info.get("uuid") or "", "partuuid": info.get("partuuid") or "", "label": info.get("label") or "",
+                "partlabel": "", "path": device}
+        point = fstab_mount(parse_fstab(read_text("/etc/fstab")), part)
+        if not point:
+            raise OpError("Для %s нет строки в /etc/fstab: укажите точку подключения" % device)
+        run(["mount", point], timeout=300)
+        return {"device": device, "point": point}
+    if not point.startswith("/") or "\n" in point:
+        raise OpError("Точка подключения - абсолютный путь")
+    os.makedirs(point, 0o755, exist_ok=True)
+    run(["mount", device, point], timeout=300)
+    return {"device": device, "point": point}
+
+
+def part_unmount(params):
+    """Отключить раздел (все точки) или выключить swap; force - сначала завершить всё, что его держит."""
+    device = str(params.get("device") or "")
+    majmin = node_majmin(device)
+    if not majmin:
+        raise OpError("Нет устройства %s" % device)
+    swaps = parse_swaps(read_text("/proc/swaps"))
+    if device in swaps or os.path.realpath(device) in swaps:
+        run(["swapoff", device], timeout=600)
+        return {"device": device, "points": ["[SWAP]"], "notes": []}
+    targets = sorted(set(m["target"] for m in mounts_of(parse_mountinfo(read_text("/proc/self/mountinfo")),
+                                                      device, majmin)), key=lambda t: (-t.count("/"), t))
+    if not targets:
+        return {"device": device, "points": [], "notes": []}
+    for target in targets:
+        if mount_blocked(target, LIVE_BLOCKED):
+            raise OpError("%s смонтирован в %s: эту точку нельзя отключить на работающей системе" % (device, target))
+    notes = []
+    if is_true(params.get("force")):
+        left = release_mounts(targets, notes)
+        if left:
+            raise OpError("Раздел %s занят, программы не завершились: %s" % (device, ", ".join(left)))
+    for target in targets:
+        result = run(["umount", target], timeout=120, check=False)
+        if result.returncode != 0:
+            users = mount_users(target)
+            text = (result.stderr or result.stdout or "").strip().splitlines()
+            raise OpError("Не удалось отключить %s: %s%s" % (target, text[-1] if text else "ошибка umount",
+                                                            (". Его держат: " + ", ".join(users)) if users else ""))
+    settle()
+    return {"device": device, "points": targets, "notes": notes}
+
+
 # --- Точка входа ------------------------------------------------------------------------------
 
 
@@ -4079,6 +4765,12 @@ def main(argv, source=""):
             return reply(reboot_host())
         if command == "boot-id" and len(argv) == 1:
             return reply({"boot_id": boot_id()})
+        if command == "part-apply" and len(argv) == 2:
+            return reply(part_apply(decode_arg(argv[1])))
+        if command == "part-mount" and len(argv) == 2:
+            return reply(part_mount(decode_arg(argv[1])))
+        if command == "part-unmount" and len(argv) == 2:
+            return reply(part_unmount(decode_arg(argv[1])))
         return reply({"error": "Неизвестная команда"}, 2)
     except (OpError, KeyError) as error:
         text = str(error) if isinstance(error, OpError) else "Не хватает параметра %s" % error

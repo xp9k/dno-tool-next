@@ -1619,7 +1619,8 @@ void MainWindow::onEvent(const QJsonObject &event)
     } else if (type.startsWith(QLatin1String("diagnostics."))) {
         if (m_diagnostics)
             m_diagnostics->handleEvent(type, data);
-    } else if (type.startsWith(QLatin1String("snapshots.")) || type.startsWith(QLatin1String("clone."))) {
+    } else if (type.startsWith(QLatin1String("snapshots.")) || type.startsWith(QLatin1String("clone."))
+               || type.startsWith(QLatin1String("partitions."))) {
         if (m_diskTools)
             m_diskTools->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("pinger."))) {

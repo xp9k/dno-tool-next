@@ -302,6 +302,39 @@ ext2, xfs: копии с жёсткими ссылками на прошлый �
 
 События (у всех `client_id` и `run_id`, порции не чаще раза в 50 мс, поля только изменённые): `clone.hosts` `{items: [{iid, role (source, target, inspect), state, phase, percent, bytes_done, bytes_total, rate, error, warnings, inspect?, partitions?: [{key, state, percent, device}], transport?}]}` (state - queued, connecting, inspecting, preparing, rebooting, waiting, transferring, finalizing, done, failed, cancelled), `clone.log` `{entries: [{iid, host, message}]}`, `clone.finished` `{action, aborted, ok, failed}` (последним). Закрытие потока событий окна прерывает анализ сразу, а перенос - если поток не вернулся за 60 с.
 
+## Редактор разделов
+
+Разметка дисков одного хоста по SSH (окно «Снимки и клонирование», вариант «Редактор разделов»). Операции копятся в очереди окна; ядро проверяет её на разметке, которую оставили предыдущие операции, и показывает результат (`preview`), а на хосте выполняет только по `apply`. Подключение и отключение раздела выполняются сразу.
+
+| Метод и путь | Тело | Ответ |
+|---|---|---|
+| `POST /partitions/runs` | заголовок `X-Client-Id`; `{run_id, action, iid, operations?, fingerprint?, confirm?, device?, point?, force?}` | 202 `{run_id, iid, action}`; без потока событий - 409, с разметкой хоста уже работает другой запуск или хост в клонировании - 409 (`busy`), анализ устарел или отпечаток разметки не совпал - 409 (`stale`), операция очереди с ошибкой - 422 «Операция N: ...», неизвестный хост - 404, хост ноды - 422 |
+| `POST /partitions/preview` | `{iid, operations}` | `{ok, operations, disks, formats, types, flags, label_max, fs_min, fingerprint, iid}`; анализа нет или он старше 30 минут - 409 (`stale`) |
+| `POST /partitions/runs/{id}/cancel` | заголовок `X-Client-Id` | `{"cancelled"}` - прерывается только анализ: шаг разметки посередине не останавливается |
+| `GET /partitions/runs/{id}` | заголовок `X-Client-Id` | `{run_id, iid, action, state, steps, finished}`; чужой или неизвестный запуск - 404 |
+
+Действия (`action`):
+
+- `inspect` - разметка хоста (тот же анализ, что у клонирования), событие `partitions.inspect {inspect, fingerprint}`; ядро помнит её 30 минут;
+- `apply` - очередь `operations` на хосте; нужны `confirm: true` и `fingerprint` анализа, по которому окно составило очередь. Ядро читает разметку заново и отказывает, если она изменилась (`stale` в итоге), проверяет очередь ещё раз, берёт замок хоста (общий с клонированием, отказ при операции «Снимков ФС»), скрипт хоста перед каждым шагом сверяет номер, начало и размер раздела. Первая ошибка останавливает очередь, выполненные шаги остаются; в конце - новый анализ;
+- `mount` - `{device, point?}`: по строке /etc/fstab или в каталог `point` (создаётся), подкачка - `swapon`;
+- `unmount` - `{device, force?}`: `force` завершает сеансы и процессы, которые держат раздел; точки `/`, `/usr`, `/var`, `/tmp` не отключаются.
+
+Операции очереди (размеры и смещения - целые байты, начало кратно 1 МиБ, конец - тоже или граница свободного места; раздел - `part`: путь `/dev/...` или `new:<id>` раздела, созданного раньше в этой же очереди):
+
+- `{op: "table", disk, label: "gpt"|"dos"}` - новая пустая таблица (все разделы диска удаляются);
+- `{op: "create", id, disk, start, size, fstype, label?, name?, type?}` - новый раздел в свободном месте, `fstype` из `formats` (пусто - без ФС), `type` - ключ из `types` или `raw:<код>`;
+- `{op: "delete", part}` - строки /etc/fstab раздела комментируются;
+- `{op: "resize", part, start, size}` - размер и место: уменьшение (ext2/3/4 и NTFS отключёнными, btrfs на лету), увеличение, перемещение (`sfdisk --move-data`, раздел отключён);
+- `{op: "format", part, fstype, label?}` - новая ФС; UUID раздела из /etc/fstab сохраняется, тип в строке fstab меняется;
+- `{op: "label", part, label}`, `{op: "uuid", part}` - метка и новый UUID ФС, строки `LABEL=`/`UUID=` в /etc/fstab следуют за ними;
+- `{op: "check", part}` - проверка и исправление ФС (отключённой);
+- `{op: "name", part, name}` (GPT), `{op: "type", part, type}`, `{op: "flags", part, flags}` - имя, тип и флаги в таблице (`flags` - ключи из `flags` ответа: GPT `required`, `legacy_boot`, `no_automount`; MBR `boot`).
+
+Ответ `preview`: `operations: [{index, text, error, warnings, keys}]` (после первой ошибки остальные - «Не проверена: выше ошибка»), `disks` - разметка после очереди: `[{path, model, size, table, partitions, free, table_reason, reason}]`, у раздела `key`, `path`, `start`, `size`, `fstype`, `label`, `name`, `uuid`, `mountpoints`, `used`, `flags`, `type_name`, `type_key`, `min_size`, `new`, `pending` (тексты операций очереди над ним) и `actions` - причина, по которой действие недоступно (пусто - доступно): `delete`, `format`, `resize` (и `resize_info {min_start, max_end, min_size, max_size, move, grow, shrink}`), `label`, `uuid`, `check`, `name`, `type`, `flags`, `mount`, `unmount`; у свободного места `{key: "free:<диск>:<начало>", start, size, create}`. `formats` - ФС, для которых на хосте есть mkfs.
+
+События (все с `client_id`, `run_id`, `iid`): `partitions.state {state, phase}`, `partitions.step {index, state: running|done|failed, text}` (шаги `apply`, `index` - номер операции очереди), `partitions.inspect {inspect, fingerprint}`, `partitions.finished {action, ok, error, done, notes, stale}`.
+
 ## Пингер (этап F)
 
 | Метод и путь | Тело | Ответ |

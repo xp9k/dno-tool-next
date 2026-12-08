@@ -27,6 +27,8 @@
 #include "ui/cameras/camerasettings.h"
 #include "ui/cameras/ffmpegdialog.h"
 #include "ui/tools/clonewizard.h"
+#include "ui/tools/disktools.h"
+#include "ui/tools/partitioneditor.h"
 #include "ui/tools/snapshots.h"
 #include "ui/tools/topologymap.h"
 #include "ui/tools/resourcemonitor.h"
@@ -350,6 +352,52 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
     } else if (name == QLatin1String("disktools")) {
         // «Снимки и клонирование»: страница выбора инструмента.
         window.openDiskTools(false);
+    } else if (name == QLatin1String("partitions")) {
+        // «Редактор разделов» с разметкой-образцом первого хоста дерева и операцией в очереди.
+        dno::DiskToolsDialog *tools = window.openDiskTools(false);
+        dno::PartitionEditorDialog *editor = tools ? tools->openPartitionEditor() : nullptr;
+        if (!editor)
+            return;
+        tools->resize(1220, 780);
+        QString first;
+        std::function<void(QStandardItem *)> walk = [&](QStandardItem *parent) {
+            for (int row = 0; row < parent->rowCount() && first.isEmpty(); ++row) {
+                QStandardItem *child = parent->child(row);
+                const QString iid = child ? child->data(dno::DeviceTreeView::IidRole).toString() : QString();
+                if (!iid.isEmpty())
+                    first = iid;
+                else if (child)
+                    walk(child);
+            }
+        };
+        walk(editor->hostTree()->treeModel()->invisibleRootItem());
+        if (first.isEmpty())
+            return;
+        const QJsonObject preview = QJsonDocument::fromJson(R"json({"ok": true,
+            "operations": [{"index": 0, "text": "Изменить размер /dev/sda3: 20,0 ГиБ -> 30,0 ГиБ", "error": "", "warnings": []}],
+            "formats": ["ext4", "xfs", "btrfs", "vfat", "swap", ""],
+            "types": {"gpt": [{"key": "linux", "code": "0FC63DAF-8483-4772-8E79-3D69D8477DE4", "text": "Данные Linux"}]},
+            "flags": {"gpt": []},
+            "disks": [{"path": "/dev/sda", "model": "Samsung SSD 870", "size": 128849018880, "table": "gpt", "reason": "",
+              "table_reason": "Используются разделы: /dev/sda1, /dev/sda2",
+              "free": [{"key": "free:/dev/sda:97341652992", "start": 97341652992, "size": 31507365888, "create": ""}],
+              "partitions": [
+                {"key": "/dev/sda1", "path": "/dev/sda1", "start": 1048576, "size": 629145600, "fstype": "vfat",
+                 "label": "EFI", "mountpoints": ["/boot/efi"], "used": 25165824, "pending": [], "flags": [],
+                 "type_name": "Системный раздел EFI", "type_key": "efi", "actions": {}},
+                {"key": "/dev/sda2", "path": "/dev/sda2", "start": 630194176, "size": 64424509440, "fstype": "btrfs",
+                 "label": "", "mountpoints": ["/", "/home"], "used": 21474836480, "pending": [], "flags": [],
+                 "type_name": "Данные Linux", "type_key": "linux", "actions": {}},
+                {"key": "/dev/sda3", "path": "/dev/sda3", "start": 65054703616, "size": 32212254720, "fstype": "ext4",
+                 "label": "data", "mountpoints": [], "used": 5368709120, "flags": [], "fstab_mount": "/srv/data",
+                 "pending": ["Изменить размер /dev/sda3: 20,0 ГиБ -> 30,0 ГиБ"],
+                 "type_name": "Данные Linux", "type_key": "linux", "actions": {}}]}]})json")
+                                        .object();
+        editor->applyInspect(first, QJsonObject{{QStringLiteral("hostname"), QStringLiteral("teacher")}}, QStringLiteral("snapshot"));
+        editor->addOperation({{QStringLiteral("op"), QStringLiteral("resize")}, {QStringLiteral("part"), QStringLiteral("/dev/sda3")},
+                              {QStringLiteral("start"), qint64(65054703616)}, {QStringLiteral("size"), qint64(32212254720)}});
+        editor->applyPreview(preview);
+        editor->selectKey(QStringLiteral("/dev/sda3"));
     } else if (name == QLatin1String("clone")) {
         // «Клонирование разделов» с разметкой-образцом: первый хост дерева - источник (btrfs, EFI,
         // недоступный LVM), следующие два - цели. arg: plan - шаг «Цели и план» с планом-образцом.
@@ -815,6 +863,8 @@ static int runApp(int argc, char *argv[])
             // Создание снимков в «Снимки ФС»: снимок окна посреди хода операции.
             const int grabDelay = topologyRun ? 600000 : dialog == QLatin1String("snapshots:run") ? 14000 : 7000;
             QTimer::singleShot(grabDelay, &window, [path] {
+                // Выход без вопросов окон (очередь редактора разделов, идущие операции).
+                qApp->setProperty("dnoQuitting", true);
                 // Окна верхнего уровня: окно результата и параметров - без родителя.
                 for (QWidget *top : QApplication::topLevelWidgets()) {
                     if (auto *viewer = qobject_cast<dno::VncViewerWindow *>(top); viewer && viewer->isVisible()) {

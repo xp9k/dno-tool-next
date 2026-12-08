@@ -5,6 +5,7 @@
 #include "ui/common/icons.h"
 #include "ui/common/viewstate.h"
 #include "ui/tools/clonewizard.h"
+#include "ui/tools/partitioneditor.h"
 #include "ui/tools/snapshots.h"
 
 #include <QButtonGroup>
@@ -50,6 +51,11 @@ ToolInfo toolInfo(int tool)
     case DiskToolsDialog::CloneImageTool:
         return {"menu_upload", QStringLiteral("Из образа на хосты"),
                 QStringLiteral("Перенести разделы из сохранённого образа на много машин без хоста-источника")};
+    case DiskToolsDialog::PartitionEditorTool:
+        return {"info_storage", QStringLiteral("Редактор разделов"),
+                QStringLiteral("Полноценная разметка дисков хоста по SSH: создать, удалить, изменить размер и "
+                               "переместить раздел, форматировать, метки, тип и флаги, проверка ФС, новая таблица, "
+                               "подключение и отключение")};
     default:
         return {"", QString(), QString()};
     }
@@ -151,6 +157,7 @@ QWidget *DiskToolsDialog::buildChooser()
     };
     groups->addWidget(group(QStringLiteral("Снимки ФС"), {SnapshotsTool, ProfilesTool}), 1);
     groups->addWidget(group(QStringLiteral("Клонирование разделов"), {CloneHostsTool, CloneSaveTool, CloneImageTool}), 1);
+    groups->addWidget(group(QStringLiteral("Разметка дисков"), {PartitionEditorTool}), 1);
     layout->addLayout(groups);
     layout->addStretch(1);
     connect(m_choice, &QButtonGroup::idToggled, this, [this](int, bool on) {
@@ -203,6 +210,11 @@ CloneWizardDialog *DiskToolsDialog::clone() const
     return qobject_cast<CloneWizardDialog *>(m_tool.data());
 }
 
+PartitionEditorDialog *DiskToolsDialog::partitionEditor() const
+{
+    return qobject_cast<PartitionEditorDialog *>(m_tool.data());
+}
+
 QDialog *DiskToolsDialog::openTool(int tool)
 {
     if (tool <= NoTool || tool >= ToolCount)
@@ -225,6 +237,12 @@ QDialog *DiskToolsDialog::openTool(int tool)
         connect(clone, &CloneWizardDialog::navigationChanged, this, &DiskToolsDialog::syncNavigation);
         status = clone->status();
         dialog = clone;
+    } else if (tool == PartitionEditorTool) {
+        auto *editor = new PartitionEditorDialog(m_connection, tree, this);
+        editor->setEmbedded();
+        connect(editor, &PartitionEditorDialog::runningChanged, this, &DiskToolsDialog::syncNavigation);
+        status = editor->status();
+        dialog = editor;
     } else {
         auto *snapshots = new SnapshotsDialog(m_connection, tree, this);
         snapshots->setMode(tool == ProfilesTool ? SnapshotsDialog::ProfilesMode : SnapshotsDialog::SnapshotsMode);
@@ -262,6 +280,11 @@ SnapshotsDialog *DiskToolsDialog::openSnapshots(int tool)
 CloneWizardDialog *DiskToolsDialog::openClone(int tool)
 {
     return qobject_cast<CloneWizardDialog *>(openTool(isCloneTool(tool) ? tool : CloneHostsTool));
+}
+
+PartitionEditorDialog *DiskToolsDialog::openPartitionEditor()
+{
+    return qobject_cast<PartitionEditorDialog *>(openTool(PartitionEditorTool));
 }
 
 bool DiskToolsDialog::showChooser()
@@ -305,6 +328,11 @@ void DiskToolsDialog::syncNavigation()
         m_next->setText(wizard->nextButton()->text());
         m_next->setEnabled(wizard->nextButton()->isEnabled());
         m_close->setVisible(wizard->closeAllowed());
+    } else if (PartitionEditorDialog *editor = partitionEditor()) {
+        // Во время операции с разметкой к выбору не вернуться: окно редактора держит её ход.
+        m_back->setEnabled(!editor->isRunning());
+        m_next->hide();
+        m_close->show();
     } else if (m_tool) {
         m_back->setEnabled(true);
         m_next->hide();
@@ -369,6 +397,9 @@ void DiskToolsDialog::handleEvent(const QString &type, const QJsonObject &data)
             tool->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("clone."))) {
         if (CloneWizardDialog *tool = clone())
+            tool->handleEvent(type, data);
+    } else if (type.startsWith(QLatin1String("partitions."))) {
+        if (PartitionEditorDialog *tool = partitionEditor())
             tool->handleEvent(type, data);
     }
 }

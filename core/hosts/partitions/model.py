@@ -1,0 +1,836 @@
+"""Редактор разделов: проверка очереди операций на анализе хоста и разметка после неё.
+
+Окно присылает операции по порядку: table, create, delete, resize, format, label, uuid, check, name,
+type, flags. simulate() применяет их к копии анализа хоста (inspect скрипта remote_clone.py): каждая
+проверяется на разметке после предыдущих. Ответ - разметка «после» (диски, разделы, свободные места,
+доступные действия с причинами), описание каждой операции и шаги для скрипта хоста (part-apply) с
+ожидаемыми номером, началом и размером раздела: скрипт сверяет их перед каждым шагом.
+
+Новый раздел очереди получает ключ "new:<id>" (id задаёт окно): на него могут ссылаться следующие
+операции, номер раздела скрипт узнаёт при создании.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+from typing import Any
+
+MIB = 1024 * 1024
+GIB = 1024 * MIB
+ALIGN = MIB
+# Предел MBR: 2^32 секторов по 512 байт.
+DOS_LIMIT = 2 ** 32 * 512
+GPT_MAX = 128
+NAME_MAX = 36
+LIVE_BLOCKED = ("/", "/usr", "/var", "/tmp")
+ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,32}$")
+GUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+HEX_RE = re.compile(r"^(0x)?[0-9A-Fa-f]{1,2}$")
+OPS = ("table", "create", "delete", "resize", "format", "label", "uuid", "check", "name", "type", "flags")
+
+# Возможности ФС: программа создания, метки (любая из), запись метки на смонтированной, увеличение,
+# уменьшение (и можно ли на смонтированной), проверка, новый UUID, наименьший размер.
+FS: dict[str, dict[str, Any]] = {
+    "ext4": {"mkfs": ("mkfs_ext4",), "label": ("e2label", "tune2fs"), "label_max": 16, "label_mounted": True,
+             "grow": ("resize2fs",), "grow_online": True, "shrink": ("resize2fs",), "shrink_online": False,
+             "check": ("e2fsck",), "uuid": ("tune2fs",), "min": 8 * MIB, "reserve": 256 * MIB},
+    "xfs": {"mkfs": ("mkfs_xfs",), "label": ("xfs_admin",), "label_max": 12, "label_mounted": False,
+            "grow": ("xfs_growfs",), "grow_online": True, "shrink": (), "shrink_online": False,
+            "check": ("xfs_repair",), "uuid": ("xfs_admin",), "min": 300 * MIB, "reserve": 0},
+    "btrfs": {"mkfs": ("mkfs_btrfs",), "label": ("btrfs",), "label_max": 255, "label_mounted": True,
+              "grow": ("btrfs",), "grow_online": True, "shrink": ("btrfs",), "shrink_online": True,
+              "check": ("btrfs",), "uuid": ("btrfstune",), "min": 128 * MIB, "reserve": 512 * MIB},
+    "vfat": {"mkfs": ("mkfs_vfat",), "label": ("fatlabel",), "label_max": 11, "label_mounted": False,
+             "grow": (), "grow_online": False, "shrink": (), "shrink_online": False,
+             "check": ("fsck_vfat",), "uuid": (), "min": 2 * MIB, "reserve": 0},
+    "ntfs": {"mkfs": ("mkfs_ntfs",), "label": ("ntfslabel",), "label_max": 128, "label_mounted": False,
+             "grow": ("ntfsresize",), "grow_online": False, "shrink": ("ntfsresize",), "shrink_online": False,
+             "check": ("ntfsfix",), "uuid": ("ntfslabel",), "min": 2 * MIB, "reserve": 256 * MIB},
+    "exfat": {"mkfs": ("mkfs_exfat",), "label": ("exfatlabel",), "label_max": 15, "label_mounted": False,
+              "grow": (), "grow_online": False, "shrink": (), "shrink_online": False,
+              "check": ("fsck_exfat",), "uuid": (), "min": 2 * MIB, "reserve": 0},
+    "swap": {"mkfs": ("mkswap",), "label": ("swaplabel",), "label_max": 15, "label_mounted": False,
+             "grow": ("mkswap",), "grow_online": False, "shrink": ("mkswap",), "shrink_online": False,
+             "check": (), "uuid": ("swaplabel",), "min": 1 * MIB, "reserve": 0},
+}
+FS["ext3"] = dict(FS["ext4"], mkfs=("mkfs_ext3",))
+FS["ext2"] = dict(FS["ext4"], mkfs=("mkfs_ext2",))
+# Порядок ФС в окне; пустая строка - раздел без ФС (подписи стираются).
+FORMATS = ("ext4", "ext3", "ext2", "xfs", "btrfs", "vfat", "ntfs", "exfat", "swap", "")
+
+# Типы разделов: ключ -> (значение sfdisk, подпись).
+GPT_TYPES: dict[str, tuple[str, str]] = {
+    "linux": ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "Данные Linux"),
+    "root": ("4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", "Корень Linux x86-64 (/)"),
+    "home": ("933AC7E1-2EB4-4F13-B844-0E14E2AEF915", "Домашние папки Linux (/home)"),
+    "swap": ("0657FD6D-A4AB-43C4-84E5-0933C84B4F4F", "Подкачка Linux"),
+    "efi": ("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "Системный раздел EFI"),
+    "bios": ("21686148-6449-6E6F-744E-656564454649", "Загрузчик BIOS (bios_grub)"),
+    "lvm": ("E6D6D379-F507-44C2-A23C-238F2A3DF928", "Linux LVM"),
+    "raid": ("A19D880F-05FC-4D3B-A006-743F0F84911E", "Linux RAID"),
+    "msdata": ("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "Данные Microsoft (FAT, NTFS, exFAT)"),
+    "msreserved": ("E3C9E316-0B5C-4DB8-817D-F92DF00215AE", "Зарезервировано Microsoft"),
+}
+DOS_TYPES: dict[str, tuple[str, str]] = {
+    "linux": ("83", "Linux"),
+    "swap": ("82", "Подкачка Linux"),
+    "efi": ("ef", "EFI (FAT)"),
+    "fat32": ("c", "W95 FAT32 (LBA)"),
+    "ntfs": ("7", "NTFS, exFAT"),
+    "lvm": ("8e", "Linux LVM"),
+    "raid": ("fd", "Linux RAID"),
+}
+# Флаги: GPT - атрибуты раздела, MBR - признак загрузочного.
+GPT_ATTRS: dict[str, tuple[str, str]] = {
+    "required": ("RequiredPartition", "Обязательный для системы (RequiredPartition)"),
+    "legacy_boot": ("LegacyBIOSBootable", "Загрузка BIOS (LegacyBIOSBootable)"),
+    "no_automount": ("GUID:63", "Не подключать автоматически (GUID:63)"),
+}
+DOS_FLAGS: dict[str, str] = {"boot": "Загрузочный (boot)"}
+
+
+class ModelError(Exception):
+    """Операция невозможна на разметке, какой она будет к этому шагу."""
+
+
+def size_text(value: int | None) -> str:
+    if value is None:
+        return "?"
+    if value >= GIB:
+        return ("%.1f ГиБ" % (value / GIB)).replace(".", ",")
+    if value >= MIB:
+        return "%d МиБ" % (value // MIB)
+    return "%d КиБ" % max(1, value // 1024)
+
+
+def partition_path(disk: str, number: int) -> str:
+    base = disk.rstrip("/")
+    return "%s%s%d" % (base, "p" if base[-1:].isdigit() else "", number)
+
+
+def has_tool(tools: dict[str, Any], names) -> bool:
+    return any(tools.get(name) for name in names)
+
+
+def blocked(point: str) -> bool:
+    return any(point == item or (item != "/" and point.startswith(item + "/")) for item in LIVE_BLOCKED)
+
+
+def gpt_attr_keys(attrs: str) -> list[str]:
+    values = {value for value in re.split(r"[\s,]+", attrs or "") if value}
+    return [key for key, (value, _text) in GPT_ATTRS.items() if value in values]
+
+
+def gpt_attrs_other(attrs: str) -> list[str]:
+    known = {value for value, _text in GPT_ATTRS.values()}
+    return [value for value in re.split(r"[\s,]+", attrs or "") if value and value not in known]
+
+
+def type_name(table: str, value: str) -> str:
+    types = GPT_TYPES if table == "gpt" else DOS_TYPES
+    low = (value or "").lower().replace("0x", "")
+    for _key, (code, text) in types.items():
+        if code.lower() == low:
+            return text
+    return value or ""
+
+
+def type_key(table: str, value: str) -> str:
+    types = GPT_TYPES if table == "gpt" else DOS_TYPES
+    low = (value or "").lower().replace("0x", "")
+    for key, (code, _text) in types.items():
+        if code.lower() == low:
+            return key
+    return ""
+
+
+def default_type(fstype: str) -> str:
+    if fstype == "swap":
+        return "swap"
+    if fstype in ("vfat", "ntfs", "exfat"):
+        return "msdata"
+    return "linux"
+
+
+def resolve_type(table: str, value: Any) -> str:
+    """Ключ типа ("linux", "efi", ...) или "raw:<GUID|код>" -> значение для sfdisk."""
+    types = GPT_TYPES if table == "gpt" else DOS_TYPES
+    text = str(value or "")
+    if text.startswith("raw:"):
+        raw = text[4:]
+        if table == "gpt" and GUID_RE.match(raw):
+            return raw.upper()
+        if table != "gpt" and HEX_RE.match(raw):
+            return raw.lower().replace("0x", "")
+        raise ModelError("Неверный тип раздела: %s" % raw)
+    if table == "dos" and text == "msdata":
+        text = "fat32"
+    if text not in types:
+        raise ModelError("Неизвестный тип раздела: %s" % text)
+    return types[text][0]
+
+
+def fingerprint(inspect: dict[str, Any]) -> str:
+    """Отпечаток разметки: всё, на что опираются операции (без занятости и программ на разделах)."""
+    disks = []
+    for disk in inspect.get("disks") or []:
+        parts = []
+        for part in disk.get("partitions") or []:
+            parts.append([part.get(key) for key in (
+                "path", "number", "start", "size", "fstype", "label", "uuid", "partuuid", "partlabel", "type",
+                "attrs", "bootable", "swap_active", "holders", "extended")] + [sorted(part.get("mountpoints") or [])])
+        disks.append([disk.get(key) for key in ("path", "size", "table", "table_id", "ro", "fstype", "holders")]
+                     + [parts])
+    text = json.dumps(disks, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
+class Layout:
+    """Разметка хоста по ходу очереди."""
+
+    def __init__(self, inspect: dict[str, Any]) -> None:
+        self.tools: dict[str, Any] = dict(inspect.get("tools") or {})
+        self.disks: list[dict[str, Any]] = []
+        for raw in inspect.get("disks") or []:
+            disk = {
+                "path": raw.get("path") or "", "model": raw.get("model") or "", "size": int(raw.get("size") or 0),
+                "sector": int(raw.get("sector") or 512) or 512, "table": raw.get("table") or "none",
+                "removable": bool(raw.get("removable")), "ro": bool(raw.get("ro")),
+                "fstype": raw.get("fstype") or "", "holders": list(raw.get("holders") or []),
+                "first_usable": int(raw.get("first_usable") or 0), "last_usable": int(raw.get("last_usable") or 0),
+                "partitions": [],
+            }
+            for part in raw.get("partitions") or []:
+                disk["partitions"].append(self._partition(disk, part))
+            self._sort(disk)
+            self.disks.append(disk)
+
+    @staticmethod
+    def _partition(disk: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+        used = raw.get("used")
+        return {
+            "key": raw.get("key") or raw.get("path") or "", "path": raw.get("path") or "",
+            "number": int(raw.get("number") or 0), "start": int(raw.get("start") or 0),
+            "size": int(raw.get("size") or 0), "fstype": raw.get("fstype") or "", "label": raw.get("label") or "",
+            "name": raw.get("partlabel") or "", "uuid": raw.get("uuid") or "",
+            "type": str(raw.get("type") or raw.get("parttype") or ""), "attrs": str(raw.get("attrs") or ""),
+            "bootable": bool(raw.get("bootable")), "mountpoints": list(raw.get("mountpoints") or []),
+            "swap_active": bool(raw.get("swap_active")), "holders": list(raw.get("holders") or []),
+            "extended": bool(raw.get("extended")), "logical": bool(raw.get("logical")),
+            "used": int(used) if isinstance(used, (int, float)) else None,
+            "fstab_mount": raw.get("fstab_mount") or "", "role": raw.get("role") or "",
+            "users": list(raw.get("users") or []), "new": False, "pending": [],
+        }
+
+    @staticmethod
+    def _sort(disk: dict[str, Any]) -> None:
+        disk["partitions"].sort(key=lambda p: (p["start"], p["number"]))
+
+    # ------------------------------------------------------------------ поиск
+
+    def disk(self, path: Any) -> dict[str, Any]:
+        for disk in self.disks:
+            if disk["path"] == path:
+                return disk
+        raise ModelError("Диска %s нет" % path)
+
+    def find(self, key: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        for disk in self.disks:
+            for part in disk["partitions"]:
+                if part["key"] == key:
+                    return disk, part
+        raise ModelError("Раздела %s нет (удалён раньше в очереди или после анализа)" % key)
+
+    # ------------------------------------------------------------------ границы
+
+    @staticmethod
+    def bounds(disk: dict[str, Any]) -> tuple[int, int]:
+        """Первый и последний байт, доступные разделам, с выравниванием 1 МиБ."""
+        size = disk["size"]
+        first = max(ALIGN, disk["first_usable"])
+        first = (first + ALIGN - 1) // ALIGN * ALIGN
+        if disk["table"] == "gpt" or disk["table"] == "none":
+            last = disk["last_usable"] or (size - 34 * disk["sector"])
+        else:
+            last = min(size, DOS_LIMIT)
+        last = last // ALIGN * ALIGN
+        return first, max(first, last)
+
+    @staticmethod
+    def top_level(disk: dict[str, Any]) -> list[dict[str, Any]]:
+        """Разделы верхнего уровня (у MBR логические лежат внутри расширенного)."""
+        return [p for p in disk["partitions"] if not p["logical"]]
+
+    def span(self, disk: dict[str, Any], part: dict[str, Any]) -> tuple[int, int]:
+        """Место, в котором раздел можно двигать и растягивать: от конца соседа слева до начала соседа справа."""
+        first, last = self.bounds(disk)
+        low, high = first, last
+        for other in self.top_level(disk):
+            if other is part:
+                continue
+            end = other["start"] + other["size"]
+            if end <= part["start"]:
+                low = max(low, end)
+            elif other["start"] >= part["start"] + part["size"]:
+                high = min(high, other["start"])
+        low = (low + ALIGN - 1) // ALIGN * ALIGN
+        return min(low, part["start"]), max(high, part["start"] + part["size"])
+
+    def free(self, disk: dict[str, Any]) -> list[dict[str, int]]:
+        """Свободные места диска не меньше 1 МиБ (выровненные)."""
+        if disk["table"] == "none":
+            return []
+        first, last = self.bounds(disk)
+        regions = []
+        cursor = first
+        for part in sorted(self.top_level(disk), key=lambda p: p["start"]):
+            if part["start"] > cursor:
+                end = part["start"] // ALIGN * ALIGN
+                if end - cursor >= ALIGN:
+                    regions.append({"start": cursor, "size": end - cursor})
+            end = part["start"] + part["size"]
+            cursor = max(cursor, (end + ALIGN - 1) // ALIGN * ALIGN)
+        if last - cursor >= ALIGN:
+            regions.append({"start": cursor, "size": last - cursor})
+        return regions
+
+    # ------------------------------------------------------------------ свойства
+
+    @staticmethod
+    def mounted(part: dict[str, Any]) -> bool:
+        return bool(part["mountpoints"])
+
+    @staticmethod
+    def busy_reason(part: dict[str, Any]) -> str:
+        if part["mountpoints"]:
+            return "Раздел смонтирован (%s): сначала отключите его" % ", ".join(part["mountpoints"])
+        if part["swap_active"]:
+            return "Подкачка на разделе включена: сначала отключите её"
+        if part["holders"]:
+            return "Раздел используется (LVM, RAID или device-mapper)"
+        return ""
+
+    def disk_reason(self, disk: dict[str, Any]) -> str:
+        if disk["ro"]:
+            return "Диск только для чтения"
+        if disk["table"] not in ("gpt", "dos", "none"):
+            return "Таблица разделов %s не поддерживается" % disk["table"]
+        return ""
+
+    def min_size(self, part: dict[str, Any]) -> int | None:
+        """Наименьший размер раздела по занятому месту ФС; None - занятость неизвестна."""
+        fstype = part["fstype"]
+        if not fstype:
+            return ALIGN
+        info = FS.get(fstype)
+        if info is None:
+            return None
+        if fstype == "swap":
+            return info["min"]
+        used = part["used"]
+        if used is None:
+            return None
+        value = max(info["min"], used + max(used // 10, info["reserve"]))
+        value = (value + ALIGN - 1) // ALIGN * ALIGN
+        return min(value, part["size"])
+
+    def resize_info(self, disk: dict[str, Any], part: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Причина, по которой размер и место не меняются, и границы изменения."""
+        fstype = part["fstype"]
+        info = FS.get(fstype)
+        if part["extended"] or part["logical"]:
+            return "Расширенный и логические разделы не изменяются", {}
+        if part["holders"]:
+            return "Раздел используется (LVM, RAID или device-mapper)", {}
+        if part["swap_active"]:
+            return "Подкачка на разделе включена: сначала отключите её", {}
+        mounted = self.mounted(part)
+        free = not self.busy_reason(part)
+        move = free and bool(self.tools.get("sfdisk_move"))
+        if fstype and info is None:
+            grow = shrink = False
+        elif not fstype:
+            grow = shrink = True
+        else:
+            grow = has_tool(self.tools, info["grow"]) and (not mounted or info["grow_online"])
+            shrink = has_tool(self.tools, info["shrink"]) and (not mounted or info["shrink_online"])
+        minimum = self.min_size(part) if shrink else None
+        if minimum is None:
+            shrink = False
+            minimum = part["size"]
+        low, high = self.span(disk, part)
+        details = {"min_start": low, "max_end": high, "min_size": minimum,
+                   "max_size": (high - low) if (grow and move) else (high - part["start"]) if grow else part["size"],
+                   "move": move, "grow": grow, "shrink": shrink}
+        if not (move or grow or shrink):
+            if mounted:
+                return "Раздел смонтирован (%s): сначала отключите его" % ", ".join(part["mountpoints"]), details
+            if fstype and info is None:
+                return "ФС %s не изменяется, а перемещать данные sfdisk хоста не умеет" % fstype, details
+            return "Нет программ для изменения ФС %s на хосте" % fstype, details
+        return "", details
+
+    def actions(self, disk: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
+        """Доступные действия с разделом: пустая строка - можно, иначе причина."""
+        tools = self.tools
+        fstype = part["fstype"]
+        info = FS.get(fstype)
+        busy = self.busy_reason(part)
+        disk_reason = self.disk_reason(disk)
+        table = disk["table"]
+        result: dict[str, Any] = {}
+
+        def set_(name: str, reason: str) -> None:
+            result[name] = disk_reason or reason
+
+        logicals = part["extended"] and any(p["logical"] for p in disk["partitions"])
+        set_("delete", busy or ("Сначала удалите логические разделы" if logicals else ""))
+        set_("format", busy or ("Расширенный раздел не форматируется" if part["extended"] else ""))
+        reason, details = self.resize_info(disk, part)
+        set_("resize", reason)
+        result["resize_info"] = details
+        if info is None or not has_tool(tools, info["label"]):
+            set_("label", "У ФС %s метку изменить нельзя" % (fstype or "без имени") if info is None
+                 else "Нет программы для метки %s на хосте" % fstype)
+        elif part["swap_active"]:
+            set_("label", "Подкачка на разделе включена: сначала отключите её")
+        elif self.mounted(part) and not info["label_mounted"]:
+            set_("label", "Метка %s меняется только на отключённом разделе" % fstype)
+        else:
+            set_("label", "")
+        if info is None or not has_tool(tools, info["uuid"]):
+            set_("uuid", "У ФС %s UUID не меняется" % (fstype or "без имени"))
+        else:
+            set_("uuid", busy)
+        if info is None or not has_tool(tools, info["check"]):
+            set_("check", "ФС %s не проверяется" % (fstype or "без имени"))
+        else:
+            set_("check", busy)
+        set_("name", "" if table == "gpt" else "Имя раздела есть только у таблицы GPT")
+        set_("type", "Тип расширенного раздела не меняется" if part["extended"] else "")
+        set_("flags", "Флаги расширенного раздела не меняются" if part["extended"] else "")
+        if part["new"]:
+            set_("mount", "Раздел ещё не создан")
+            set_("unmount", "Раздел ещё не создан")
+        else:
+            if part["mountpoints"] or part["swap_active"]:
+                set_("mount", "Раздел уже подключён")
+            elif part["holders"] or part["extended"]:
+                set_("mount", "Раздел используется (LVM, RAID или device-mapper)")
+            elif not fstype or (info is None and fstype in ("LVM2_member", "linux_raid_member", "crypto_LUKS")):
+                set_("mount", "На разделе нет файловой системы, которую можно подключить")
+            else:
+                set_("mount", "")
+            if part["swap_active"]:
+                set_("unmount", "")
+            elif not part["mountpoints"]:
+                set_("unmount", "Раздел не подключён")
+            elif any(blocked(point) for point in part["mountpoints"]):
+                set_("unmount", "Точку %s нельзя отключить на работающей системе" % ", ".join(
+                    p for p in part["mountpoints"] if blocked(p)))
+            else:
+                set_("unmount", "")
+        return result
+
+    # ------------------------------------------------------------------ ответ
+
+    def export(self) -> list[dict[str, Any]]:
+        disks = []
+        for disk in self.disks:
+            reason = self.disk_reason(disk)
+            whole = ""
+            if disk["fstype"] or disk["holders"]:
+                whole = "Диск используется целиком (%s)" % (disk["fstype"] or ", ".join(disk["holders"]))
+            busy = [p["path"] for p in disk["partitions"] if self.busy_reason(p)]
+            table_reason = reason or whole or (("Используются разделы: " + ", ".join(busy)) if busy else "")
+            parts = []
+            for part in disk["partitions"]:
+                item = {key: value for key, value in part.items()}
+                item["end"] = part["start"] + part["size"]
+                item["type_name"] = type_name(disk["table"], part["type"])
+                item["type_key"] = type_key(disk["table"], part["type"])
+                item["flags"] = (gpt_attr_keys(part["attrs"]) if disk["table"] == "gpt"
+                                 else ["boot"] if part["bootable"] else [])
+                item["min_size"] = self.min_size(part)
+                item["actions"] = self.actions(disk, part)
+                parts.append(item)
+            free = []
+            for region in self.free(disk):
+                free.append({"key": "free:%s:%d" % (disk["path"], region["start"]), "start": region["start"],
+                             "size": region["size"],
+                             "create": reason or ("Сначала создайте таблицу разделов" if disk["table"] == "none"
+                                                  else self.create_reason(disk))})
+            first, last = self.bounds(disk)
+            disks.append({key: disk[key] for key in ("path", "model", "size", "sector", "table", "removable", "ro",
+                                                       "fstype", "holders")}
+                         | {"partitions": parts, "free": free, "first": first, "last": last,
+                            "table_reason": table_reason, "reason": reason})
+        return disks
+
+    def create_reason(self, disk: dict[str, Any]) -> str:
+        top = self.top_level(disk)
+        if disk["table"] == "dos" and len(top) >= 4:
+            return "В таблице MBR уже 4 основных раздела"
+        if disk["table"] == "gpt" and len(disk["partitions"]) >= GPT_MAX:
+            return "В таблице GPT уже %d разделов" % GPT_MAX
+        return ""
+
+    def next_number(self, disk: dict[str, Any]) -> int:
+        used = {p["number"] for p in disk["partitions"]}
+        limit = 4 if disk["table"] == "dos" else GPT_MAX
+        for number in range(1, limit + 1):
+            if number not in used:
+                return number
+        raise ModelError(self.create_reason(disk) or "Нет свободного номера раздела")
+
+
+# ---------------------------------------------------------------------- операции
+
+
+def _int(value: Any, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ModelError("%s - целое число байт" % name)
+    return value
+
+
+def _text(value: Any, name: str, limit: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > limit or "\n" in value:
+        raise ModelError("%s - строка до %d символов" % (name, limit))
+    return value
+
+
+def _label(fstype: str, value: Any) -> str:
+    info = FS.get(fstype)
+    label = _text(value, "Метка", 255)
+    if label and info and len(label.encode("utf-8")) > info["label_max"]:
+        raise ModelError("Метка %s - не длиннее %d байт" % (fstype, info["label_max"]))
+    if label and re.search(r"[\"'\\]", label):
+        raise ModelError("Метка не может содержать кавычки и обратную косую черту")
+    return label
+
+
+def _need_fs_tool(layout: Layout, fstype: str) -> None:
+    if fstype and not has_tool(layout.tools, FS[fstype]["mkfs"]):
+        raise ModelError("На хосте нет программы создания ФС %s" % fstype)
+
+
+def _fs_min(fstype: str, size: int) -> None:
+    if fstype and size < FS[fstype]["min"]:
+        raise ModelError("Для %s нужно не меньше %s" % (fstype, size_text(FS[fstype]["min"])))
+
+
+def _need(actions: dict[str, Any], name: str) -> None:
+    reason = actions.get(name)
+    if reason:
+        raise ModelError(reason)
+
+
+def _ref(part: dict[str, Any]) -> dict[str, Any]:
+    """Ссылка шага на раздел: путь или new:<id>, номер и ожидаемые границы."""
+    return {"ref": part["key"], "number": None if part["new"] else part["number"], "start": part["start"],
+            "size": part["size"], "fstype": part["fstype"], "device": part["path"]}
+
+
+def op_table(layout: Layout, op: dict[str, Any]):
+    disk = layout.disk(op.get("disk"))
+    label = op.get("label")
+    if label not in ("gpt", "dos"):
+        raise ModelError("Таблица - gpt или dos")
+    reason = layout.disk_reason(disk)
+    if reason:
+        raise ModelError(reason)
+    if disk["fstype"] or disk["holders"]:
+        raise ModelError("Диск используется целиком (%s)" % (disk["fstype"] or ", ".join(disk["holders"])))
+    busy = [p["path"] for p in disk["partitions"] if layout.busy_reason(p)]
+    if busy:
+        raise ModelError("Используются разделы %s: сначала отключите их" % ", ".join(busy))
+    if label == "dos" and disk["size"] > DOS_LIMIT:
+        raise ModelError("MBR не поддерживает диски больше 2 ТиБ: выберите GPT")
+    warnings = []
+    if disk["partitions"]:
+        warnings.append("Все разделы %s и данные на них будут потеряны" % disk["path"])
+    disk["partitions"] = []
+    disk["table"] = label
+    disk["first_usable"] = disk["last_usable"] = 0
+    text = "Новая таблица %s на %s" % ("GPT" if label == "gpt" else "MBR", disk["path"])
+    return text, {"do": "table", "disk": disk["path"], "label": label}, warnings
+
+
+def op_create(layout: Layout, op: dict[str, Any]):
+    disk = layout.disk(op.get("disk"))
+    ident = op.get("id")
+    if not isinstance(ident, str) or not ID_RE.match(ident):
+        raise ModelError("Номер нового раздела (id) - до 32 букв, цифр, «_» и «-»")
+    key = "new:" + ident
+    if any(p["key"] == key for d in layout.disks for p in d["partitions"]):
+        raise ModelError("Раздел %s уже есть в очереди" % key)
+    reason = layout.disk_reason(disk)
+    if reason:
+        raise ModelError(reason)
+    if disk["table"] == "none":
+        raise ModelError("На %s нет таблицы разделов: сначала создайте её" % disk["path"])
+    reason = layout.create_reason(disk)
+    if reason:
+        raise ModelError(reason)
+    start, size = _int(op.get("start"), "start"), _int(op.get("size"), "size")
+    if size < ALIGN:
+        raise ModelError("Раздел - не меньше 1 МиБ")
+    if start % ALIGN:
+        raise ModelError("Начало раздела должно быть кратно 1 МиБ")
+    region = next((r for r in layout.free(disk) if r["start"] <= start and start + size <= r["start"] + r["size"]),
+                  None)
+    if region is None:
+        raise ModelError("Место %s с %s на %s занято или выходит за диск" % (size_text(size), size_text(start),
+                                                                          disk["path"]))
+    if (start + size) % ALIGN and start + size != region["start"] + region["size"]:
+        raise ModelError("Конец раздела должен быть кратен 1 МиБ")
+    fstype = op.get("fstype") or ""
+    if fstype not in FORMATS:
+        raise ModelError("Неподдерживаемая ФС: %s" % fstype)
+    _need_fs_tool(layout, fstype)
+    _fs_min(fstype, size)
+    label = _label(fstype, op.get("label"))
+    if label and not fstype:
+        raise ModelError("Метка задаётся только вместе с ФС")
+    name = _text(op.get("name"), "Имя раздела", NAME_MAX)
+    if name and disk["table"] != "gpt":
+        raise ModelError("Имя раздела есть только у таблицы GPT")
+    if re.search(r"[\"'\\,]", name):
+        raise ModelError("Имя раздела не может содержать кавычки, запятую и обратную косую черту")
+    kind = op.get("type") or default_type(fstype)
+    code = resolve_type(disk["table"], kind)
+    number = layout.next_number(disk)
+    part = Layout._partition(disk, {"key": key, "path": partition_path(disk["path"], number), "number": number,
+                                    "start": start, "size": size, "fstype": fstype, "label": label,
+                                    "partlabel": name, "type": code, "used": 0 if fstype else None})
+    part["new"] = True
+    disk["partitions"].append(part)
+    Layout._sort(disk)
+    text = "Создать раздел %s (новый, %s, %s%s)" % (part["path"], size_text(size), fstype or "без ФС",
+                                                   ", метка «%s»" % label if label else "")
+    step = {"do": "create", "id": ident, "disk": disk["path"], "start": start, "size": size, "type": code,
+            "name": name, "fstype": fstype, "label": label}
+    return text, step, []
+
+
+def op_delete(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "delete")
+    warnings = []
+    if part["fstab_mount"]:
+        warnings.append("Строка /etc/fstab для %s будет закомментирована" % part["fstab_mount"])
+    disk["partitions"].remove(part)
+    text = "Удалить раздел %s (%s, %s)" % (part["path"], part["fstype"] or "без ФС", size_text(part["size"]))
+    step = {"do": "delete", "disk": disk["path"], "fstab": bool(part["fstab_mount"]), **_ref(part)}
+    return text, step, warnings
+
+
+def op_resize(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    reason, details = layout.resize_info(disk, part)
+    if reason or not details:
+        raise ModelError(reason or "Размер раздела не меняется")
+    reason = layout.disk_reason(disk)
+    if reason:
+        raise ModelError(reason)
+    start, size = _int(op.get("start"), "start"), _int(op.get("size"), "size")
+    if start == part["start"] and size == part["size"]:
+        raise ModelError("Размер и место раздела не изменились")
+    low, high = details["min_start"], details["max_end"]
+    if start < low or start + size > high:
+        raise ModelError("Раздел выходит за свободное место рядом с ним (%s - %s)"
+                         % (size_text(low), size_text(high)))
+    if start != part["start"]:
+        if not details["move"]:
+            raise ModelError("Раздел нельзя переместить: " + (layout.busy_reason(part)
+                                                               or "sfdisk хоста не умеет перемещать данные"))
+        if start % ALIGN:
+            raise ModelError("Начало раздела должно быть кратно 1 МиБ")
+    if size != part["size"] and (start + size) % ALIGN and start + size != high:
+        raise ModelError("Конец раздела должен быть кратен 1 МиБ")
+    if size > part["size"] and not details["grow"]:
+        raise ModelError("ФС %s нельзя увеличить%s" % (part["fstype"], " на смонтированном разделе"
+                                                       if layout.mounted(part) else ""))
+    if size < part["size"]:
+        if not details["shrink"]:
+            raise ModelError("ФС %s нельзя уменьшить%s" % (part["fstype"] or "без имени", ": сначала отключите раздел"
+                                                           if layout.mounted(part) else ""))
+        if size < details["min_size"]:
+            raise ModelError("Меньше занятого места: не меньше %s" % size_text(details["min_size"]))
+    step = {"do": "resize", "disk": disk["path"], "new_start": start, "new_size": size, **_ref(part)}
+    moved = start != part["start"]
+    parts = []
+    if size != part["size"]:
+        parts.append("%s -> %s" % (size_text(part["size"]), size_text(size)))
+    if moved:
+        parts.append("начало %s -> %s" % (size_text(part["start"]), size_text(start)))
+    text = "%s %s: %s" % ("Переместить" if moved and size == part["size"] else "Изменить размер", part["path"],
+                          ", ".join(parts))
+    warnings = []
+    if moved:
+        warnings.append("Перемещение переписывает все данные раздела: сбой питания во время него их испортит")
+    part["start"], part["size"] = start, size
+    Layout._sort(disk)
+    return text, step, warnings
+
+
+def op_format(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "format")
+    fstype = op.get("fstype") or ""
+    if fstype not in FORMATS:
+        raise ModelError("Неподдерживаемая ФС: %s" % fstype)
+    _need_fs_tool(layout, fstype)
+    _fs_min(fstype, part["size"])
+    label = _label(fstype, op.get("label"))
+    warnings = []
+    keep = ""
+    if part["fstab_mount"] and part["uuid"] and fstype not in ("ntfs", "exfat", ""):
+        keep = part["uuid"]
+        if fstype != part["fstype"]:
+            warnings.append("Строка /etc/fstab для %s получит тип %s" % (part["fstab_mount"], fstype))
+    elif part["fstab_mount"]:
+        warnings.append("Строка /etc/fstab для %s ссылается на прежнюю ФС" % part["fstab_mount"])
+    step = {"do": "format", "disk": disk["path"], "new_fstype": fstype, "label": label, "keep_uuid": keep,
+            "fstab": bool(part["fstab_mount"]), **_ref(part)}
+    text = ("Форматировать %s в %s%s" % (part["path"], fstype, ", метка «%s»" % label if label else "")
+            if fstype else "Очистить %s (без ФС)" % part["path"])
+    part.update(fstype=fstype, label=label, uuid=keep, used=0 if fstype else None)
+    return text, step, warnings
+
+
+def op_label(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "label")
+    label = _label(part["fstype"], op.get("label"))
+    if part["fstype"] == "vfat":
+        label = label.upper()
+    step = {"do": "label", "disk": disk["path"], "label": label, **_ref(part)}
+    text = "Метка ФС %s: «%s»" % (part["path"], label) if label else "Убрать метку ФС %s" % part["path"]
+    part["label"] = label
+    return text, step, []
+
+
+def op_uuid(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "uuid")
+    warnings = ["Строки /etc/fstab с прежним UUID получат новый"] if part["fstab_mount"] else []
+    step = {"do": "uuid", "disk": disk["path"], **_ref(part)}
+    part["uuid"] = ""
+    return "Новый UUID ФС %s" % part["path"], step, warnings
+
+
+def op_check(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "check")
+    step = {"do": "check", "disk": disk["path"], **_ref(part)}
+    text = "Проверить и исправить ФС %s (%s)" % (part["path"], part["fstype"])
+    return text, step, []
+
+
+def op_name(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "name")
+    name = _text(op.get("name"), "Имя раздела", NAME_MAX)
+    if re.search(r"[\"\\]", name):
+        raise ModelError("Имя раздела не может содержать кавычки и обратную косую черту")
+    step = {"do": "name", "disk": disk["path"], "name": name, **_ref(part)}
+    part["name"] = name
+    return ("Имя раздела %s: «%s»" % (part["path"], name) if name else "Убрать имя раздела %s" % part["path"]), step, []
+
+
+def op_type(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "type")
+    code = resolve_type(disk["table"], op.get("type"))
+    step = {"do": "type", "disk": disk["path"], "type": code, **_ref(part)}
+    part["type"] = code
+    return "Тип раздела %s: %s" % (part["path"], type_name(disk["table"], code)), step, []
+
+
+def op_flags(layout: Layout, op: dict[str, Any]):
+    disk, part = layout.find(op.get("part"))
+    _need(layout.actions(disk, part), "flags")
+    flags = op.get("flags")
+    if not isinstance(flags, list) or any(not isinstance(f, str) for f in flags):
+        raise ModelError("flags - список")
+    known = GPT_ATTRS if disk["table"] == "gpt" else DOS_FLAGS
+    unknown = [f for f in flags if f not in known]
+    if unknown:
+        raise ModelError("Неизвестные флаги: %s" % ", ".join(unknown))
+    if disk["table"] == "gpt":
+        values = [GPT_ATTRS[key][0] for key in GPT_ATTRS if key in flags] + gpt_attrs_other(part["attrs"])
+        attrs = ",".join(values)
+        step = {"do": "flags", "disk": disk["path"], "attrs": attrs, **_ref(part)}
+        part["attrs"] = " ".join(values)
+    else:
+        part["bootable"] = "boot" in flags
+        numbers = [p["number"] for p in disk["partitions"] if p["bootable"] and not p["new"]]
+        if part["new"] and part["bootable"]:
+            raise ModelError("Флаг boot ставится после создания раздела: примените очередь и поставьте его")
+        step = {"do": "flags", "disk": disk["path"], "boot_numbers": numbers, **_ref(part)}
+    text = "Флаги %s: %s" % (part["path"], ", ".join(flags) if flags else "нет")
+    return text, step, []
+
+
+HANDLERS = {"table": op_table, "create": op_create, "delete": op_delete, "resize": op_resize,
+            "format": op_format, "label": op_label, "uuid": op_uuid, "check": op_check, "name": op_name,
+            "type": op_type, "flags": op_flags}
+
+
+def rough_text(op: Any) -> str:
+    """Описание операции, которую не удалось проверить (без разметки)."""
+    if not isinstance(op, dict):
+        return "Неверная операция"
+    target = op.get("part") or op.get("disk") or ""
+    names = {"table": "Новая таблица", "create": "Создать раздел", "delete": "Удалить раздел",
+             "resize": "Изменить размер", "format": "Форматировать", "label": "Метка ФС", "uuid": "Новый UUID",
+             "check": "Проверить ФС", "name": "Имя раздела", "type": "Тип раздела", "flags": "Флаги"}
+    return "%s %s" % (names.get(op.get("op"), "Операция %s" % op.get("op")), target)
+
+
+def simulate(inspect: dict[str, Any], operations: Any) -> dict[str, Any]:
+    """Разметка после очереди и шаги для хоста; первая ошибка останавливает проверку остальных."""
+    if not isinstance(operations, list):
+        raise ModelError("operations - список")
+    if len(operations) > 200:
+        raise ModelError("В очереди не больше 200 операций")
+    layout = Layout(copy.deepcopy(inspect))
+    items: list[dict[str, Any]] = []
+    steps: list[dict[str, Any]] = []
+    failed = False
+    for index, op in enumerate(operations):
+        if failed:
+            items.append({"index": index, "text": rough_text(op), "error": "Не проверена: выше ошибка",
+                          "warnings": [], "keys": []})
+            continue
+        try:
+            if not isinstance(op, dict) or op.get("op") not in HANDLERS:
+                raise ModelError("Неизвестная операция: %s" % (op.get("op") if isinstance(op, dict) else op))
+            text, step, warnings = HANDLERS[op["op"]](layout, op)
+        except ModelError as error:
+            failed = True
+            items.append({"index": index, "text": rough_text(op), "error": str(error), "warnings": [], "keys": []})
+            continue
+        keys = [k for k in (op.get("part"), "new:%s" % op.get("id") if op.get("op") == "create" else None) if k]
+        for key in keys:
+            try:
+                layout.find(key)[1]["pending"].append(text)
+            except ModelError:
+                pass
+        step.update(index=index, text=text)
+        steps.append(step)
+        items.append({"index": index, "text": text, "error": "", "warnings": warnings, "keys": keys})
+    return {"ok": not failed, "operations": items, "steps": steps, "disks": layout.export(),
+            "formats": [f for f in FORMATS if not f or has_tool(layout.tools, FS[f]["mkfs"])],
+            "types": {"gpt": [{"key": k, "code": v[0], "text": v[1]} for k, v in GPT_TYPES.items()],
+                      "dos": [{"key": k, "code": v[0], "text": v[1]} for k, v in DOS_TYPES.items()]},
+            "flags": {"gpt": [{"key": k, "text": v[1]} for k, v in GPT_ATTRS.items()],
+                      "dos": [{"key": k, "text": v} for k, v in DOS_FLAGS.items()]},
+            "label_max": {fs: info["label_max"] for fs, info in FS.items()},
+            "fs_min": {fs: info["min"] for fs, info in FS.items()}}

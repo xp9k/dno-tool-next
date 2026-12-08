@@ -25,6 +25,7 @@ PROGRESS_MARK = "DNOCLONE-PROGRESS|"
 PHASE_MARK = "DNOCLONE-PHASE|"
 ERROR_MARK = "DNOCLONE-ERROR|"
 TARGET_MARK = "DNOCLONE-TARGET|"
+STEP_MARK = "DNOCLONE-STEP|"
 RUN_DIR = "/run/dno-tool/clone"
 INSTALLED = f"{RUN_DIR}/dno-clone.py"
 SUDO_PROMPT = b"DNO_SETUP_SUDO:"
@@ -123,6 +124,8 @@ class ScriptChannel:
         self.last_send = time.monotonic()
         self.started_at = 0.0
         self.on_target: Callable[[str, str, str], None] | None = None
+        # Ход очереди редактора разделов: номер шага, состояние, текст.
+        self.on_step: Callable[[str, str, str], None] | None = None
 
     # --------------------------------------------------------------- запуск
 
@@ -183,6 +186,11 @@ class ScriptChannel:
                     self.target_lines.append((parts[0], parts[1], parts[2]))
                     if self.on_target is not None:
                         self.on_target(*parts)
+                continue
+            if line.startswith(STEP_MARK):
+                parts = line[len(STEP_MARK):].split("|", 2)
+                if len(parts) == 3 and parts[0].isdigit() and self.on_step is not None:
+                    self.on_step(*parts)
                 continue
             if line.startswith(ERROR_MARK):
                 self.error_line = line[len(ERROR_MARK):]
