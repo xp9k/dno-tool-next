@@ -2,8 +2,9 @@
 
 // «Снимки и клонирование»: одно окно для снимков ФС, клонирования и разметки разделов. Первая
 // страница - выбор инструмента и варианта работы (снимки / и /home, папки пользователей, перенос
-// разделов с хоста на хосты, сохранение образа, перенос из образа, редактор разделов), затем
-// выбранный инструмент (`SnapshotsDialog`, `CloneWizardDialog` или `PartitionEditorDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Закрыть»
+// разделов с хоста на хосты, сохранение образа, перенос из образа, редактор разделов, записи загрузки
+// EFI), затем выбранный инструмент (`SnapshotsDialog`, `CloneWizardDialog`, `PartitionEditorDialog` или
+// `EfiBootDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Закрыть»
 // общие для выбора и инструмента: у мастера они ведут по его шагам, «< Назад» с первого шага (и из
 // снимков) возвращает к выбору, закрывая инструмент с его вопросами (идущая операция). Строка
 // состояния инструмента стоит слева от кнопок. Последний выбор и вид окна - раздел [ui.disk_tools]
@@ -27,6 +28,7 @@ namespace dno {
 
 class CoreConnection;
 class CloneWizardDialog;
+class EfiBootDialog;
 class PartitionEditorDialog;
 class SnapshotsDialog;
 
@@ -37,7 +39,7 @@ class DiskToolsDialog : public QDialog
 public:
     // Варианты первой страницы; порядок - порядок пунктов.
     enum Tool { NoTool = -1, SnapshotsTool = 0, ProfilesTool, CloneHostsTool, CloneSaveTool, CloneImageTool,
-                PartitionEditorTool, ToolCount };
+                PartitionEditorTool, EfiBootTool, ToolCount };
 
     DiskToolsDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
 
@@ -51,6 +53,7 @@ public:
     SnapshotsDialog *openSnapshots(int tool = SnapshotsTool);
     CloneWizardDialog *openClone(int tool = CloneHostsTool);
     PartitionEditorDialog *openPartitionEditor();
+    EfiBootDialog *openEfiBoot();
     // Вернуться к выбору; false - инструмент не закрылся (операция, отказ в вопросе).
     bool showChooser();
 
@@ -61,6 +64,7 @@ public:
     SnapshotsDialog *snapshots() const;
     CloneWizardDialog *clone() const;
     PartitionEditorDialog *partitionEditor() const;
+    EfiBootDialog *efiBoot() const;
     QRadioButton *toolButton(int tool) const;
     QPushButton *backButton() const { return m_back; }
     QPushButton *nextButton() const { return m_next; }

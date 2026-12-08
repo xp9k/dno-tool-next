@@ -28,6 +28,7 @@ TARGET = ROOT / "client" / "assets"
 
 # Свои иконки программы в zip тем: ключ -> файл.
 OWN_ICONS = {
+    "efi_boot": "efi_boot.svg",
     "player_ffplay": "player_ffplay.svg",
     "player_vlc": "player_vlc.svg",
     "snapshot": "snapshot.svg",

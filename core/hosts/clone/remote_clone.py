@@ -30,7 +30,10 @@
 - screen-on <json> / screen-off <json> - ход операции на экране цели: отдельная текстовая консоль
   (этапы, приём, ошибки), в конце итог и возврат к прежней консоли через несколько секунд;
 - reboot - перезагрузить хост через несколько секунд (ответ уходит раньше);
-- boot-id - номер текущей загрузки.
+- boot-id - номер текущей загрузки;
+- part-apply, part-mount, part-unmount - операции редактора разделов;
+- efi-inspect - записи загрузки EFI (Boot####, BootOrder) и файлы разделов EFI;
+- efi-apply <json> - шаги изменения записей загрузки (efibootmgr).
 
 Смонтированные разделы не изменяются, кроме сжатия btrfs на лету и раздела, который отключается
 на лету (точки не из LIVE_BLOCKED): сеансы пользователей, их службы и программы, которые в нём
@@ -4714,6 +4717,377 @@ def part_unmount(params):
     return {"device": device, "points": targets, "notes": notes}
 
 
+# --- Записи загрузки EFI ----------------------------------------------------------------------
+#
+# efi-inspect читает записи Boot#### и BootOrder прямо из efivarfs (разбор EFI_LOAD_OPTION не зависит
+# от версии efibootmgr), разделы EFI и файлы на них (несмонтированный раздел подключается только для
+# чтения на время чтения). efi-apply выполняет шаги, собранные ядром: изменения NVRAM идут через
+# efibootmgr; запись создаётся без места в BootOrder (-C), порядок задаёт последний шаг.
+
+EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+EFIVARS = "/sys/firmware/efi/efivars"
+EFI_MOUNT_DIR = RUN_DIR + "/efi"
+EFI_FILES_MAX = 4000
+EFI_BOOT_RE = re.compile(r"^Boot([0-9A-Fa-f]{4})-" + EFI_GLOBAL + "$")
+EFI_NUM_RE = re.compile(r"^[0-9A-F]{4}$")
+EFI_FILE_RE = re.compile(r"^\\[^\x00-\x1f\"]{1,500}$")
+EFI_ARGS_RE = re.compile(r"^[\x20-\x7e]{0,1000}$")
+EFI_BBS = {1: "дисковод", 2: "жёсткий диск", 3: "CD/DVD", 4: "PCMCIA", 5: "USB", 6: "сеть", 0x80: "BEV"}
+EFI_MESSAGING = {1: "ATAPI", 2: "SCSI", 5: "USB", 11: "MAC", 12: "IPv4", 13: "IPv6", 18: "SATA", 23: "NVMe",
+                 24: "URI", 31: "DNS"}
+
+
+def efi_guid(raw):
+    a, b, c = struct.unpack_from("<IHH", raw, 0)
+    return "%08x-%04x-%04x-%s-%s" % (a, b, c, raw[8:10].hex(), raw[10:16].hex())
+
+
+def efi_utf16(data):
+    """Строка UCS-2 до нулевого символа и число прочитанных байтов (с нулём)."""
+    end = 0
+    while end + 1 < len(data) and data[end:end + 2] != b"\0\0":
+        end += 2
+    return data[:end].decode("utf-16-le", "replace"), min(len(data), end + 2)
+
+
+def efi_device_path(data):
+    """Узлы пути устройства: раздел диска (hd), файл (file), BBS, сообщения (USB, сеть, ...)."""
+    nodes = []
+    pos = 0
+    while pos + 4 <= len(data):
+        kind, sub = data[pos], data[pos + 1]
+        length = struct.unpack_from("<H", data, pos + 2)[0]
+        if length < 4 or pos + length > len(data):
+            break
+        body = data[pos + 4:pos + length]
+        pos += length
+        if kind == 0x7F:
+            if sub == 0xFF:
+                break
+            continue
+        node = {"type": kind, "subtype": sub, "kind": "other"}
+        if kind == 4 and sub == 1 and len(body) >= 38:
+            number, start, size = struct.unpack_from("<IQQ", body, 0)
+            signature, table, sig_type = body[20:36], body[36], body[37]
+            if sig_type == 2:
+                text = efi_guid(signature)
+            elif sig_type == 1:
+                text = "%08x" % struct.unpack_from("<I", signature, 0)[0]
+            else:
+                text = ""
+            node.update(kind="hd", number=number, start=start, size=size, signature=text,
+                        table="gpt" if table == 2 else "dos" if table == 1 else "")
+        elif kind == 4 and sub == 4:
+            node.update(kind="file", path=efi_utf16(body)[0])
+        elif kind == 4 and sub in (6, 7):
+            node.update(kind="firmware")
+        elif kind == 5 and sub == 1:
+            text = body[4:].split(b"\0", 1)[0].decode("ascii", "replace") if len(body) > 4 else ""
+            device = struct.unpack_from("<H", body, 0)[0] if len(body) >= 2 else 0
+            node.update(kind="bbs", text=text or EFI_BBS.get(device, "%d" % device))
+        elif kind == 3:
+            node.update(kind="messaging", text=EFI_MESSAGING.get(sub, ""))
+        nodes.append(node)
+    return nodes
+
+
+def efi_path_text(nodes):
+    parts = []
+    for node in nodes:
+        kind = node["kind"]
+        if kind == "hd":
+            parts.append("HD(%d,%s,%s)" % (node["number"], node["table"].upper() or "?", node["signature"]))
+        elif kind == "file":
+            parts.append(node["path"])
+        elif kind == "bbs":
+            parts.append("BBS(%s)" % node["text"])
+        elif kind == "firmware":
+            parts.append("Встроенное ПО")
+        elif kind == "messaging" and node["text"]:
+            parts.append(node["text"])
+    return "/".join(parts) if parts else "Устройство"
+
+
+def efi_args(data):
+    """Необязательные данные записи: текст ASCII в UCS-2 (параметры загрузчика) или двоичные данные."""
+    if not data:
+        return "", False
+    if len(data) % 2 == 0:
+        text = data.decode("utf-16-le", "replace").rstrip("\0")
+        if EFI_ARGS_RE.match(text):
+            return text, False
+    return data[:64].hex(), True
+
+
+def efi_load_option(data):
+    """EFI_LOAD_OPTION: атрибуты, описание, путь устройства, необязательные данные."""
+    if len(data) < 6:
+        raise ValueError("короткая запись")
+    attrs, path_len = struct.unpack_from("<IH", data, 0)
+    label, used = efi_utf16(data[6:])
+    start = 6 + used
+    nodes = efi_device_path(data[start:start + path_len])
+    args, binary = efi_args(data[start + path_len:])
+    hd = next((n for n in nodes if n["kind"] == "hd"), None)
+    file_path = next((n["path"] for n in nodes if n["kind"] == "file"), "")
+    return {"label": label, "attributes": attrs, "active": bool(attrs & 1), "hidden": bool(attrs & 8),
+            "hd": hd, "file": file_path, "args": args, "args_binary": binary, "path_text": efi_path_text(nodes),
+            "kind": "file" if hd and file_path else "hd" if hd else "other"}
+
+
+def efi_var(name, root=EFIVARS):
+    try:
+        with open(posixpath.join(root, "%s-%s" % (name, EFI_GLOBAL)), "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    return data[4:] if len(data) >= 4 else None
+
+
+def efi_u16(data):
+    return struct.unpack_from("<H", data, 0)[0] if data and len(data) >= 2 else None
+
+
+def efi_boot_nums(root=EFIVARS):
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    return sorted(m.group(1).upper() for m in (EFI_BOOT_RE.match(n) for n in names) if m)
+
+
+def efi_order(root=EFIVARS):
+    data = efi_var("BootOrder", root) or b""
+    return ["%04X" % v for v in struct.unpack("<%dH" % (len(data) // 2), data[:len(data) // 2 * 2])]
+
+
+def part_number(path):
+    name = posixpath.basename(os.path.realpath(path))
+    return as_int(read_text("/sys/class/block/%s/partition" % name).strip())
+
+
+def esp_files(top):
+    """Файлы раздела EFI: пути от корня с обратной косой, размеры; не больше EFI_FILES_MAX."""
+    files = []
+    truncated = False
+    for root, dirs, names in os.walk(top):
+        dirs.sort()
+        for name in sorted(names):
+            full = posixpath.join(root, name)
+            if not os.path.isfile(full):
+                continue
+            if len(files) >= EFI_FILES_MAX:
+                truncated = True
+                break
+            rel = posixpath.relpath(full, top)
+            try:
+                size = os.path.getsize(full)
+            except OSError:
+                size = 0
+            files.append({"path": "\\" + rel.replace("/", "\\"), "size": size})
+        if truncated:
+            break
+    return files, truncated
+
+
+def esp_read(device, mounts):
+    """Файлы раздела: из точки подключения, иначе - временное подключение только для чтения."""
+    majmin = node_majmin(device)
+    points = [m["target"] for m in mounts_of(mounts, device, majmin)] if majmin else []
+    if points:
+        files, truncated = esp_files(sorted(points, key=len)[0])
+        return files, truncated, ""
+    target = posixpath.join(EFI_MOUNT_DIR, posixpath.basename(device))
+    os.makedirs(target, 0o700, exist_ok=True)
+    result = run(["mount", "-o", "ro", device, target], timeout=60, check=False)
+    if result.returncode != 0:
+        try:
+            os.rmdir(target)
+        except OSError:
+            pass
+        text = (result.stderr or result.stdout or "").strip().splitlines()
+        return [], False, "Раздел не подключается: %s" % (text[-1] if text else "ошибка mount")
+    try:
+        files, truncated = esp_files(target)
+    finally:
+        if run(["umount", target], timeout=60, check=False).returncode != 0:
+            run(["umount", "-l", target], timeout=60, check=False)
+        try:
+            os.rmdir(target)
+        except OSError:
+            pass
+    return files, truncated, ""
+
+
+def efi_inspect():
+    data = {"supported": False, "reason": "", "writable": False, "write_reason": "", "arch": os.uname()[4],
+            "hostname": read_text("/etc/hostname").strip() or os.uname()[1], "current": "", "next": "",
+            "timeout": None, "order": [], "entries": [], "esps": []}
+    if not os.path.isdir("/sys/firmware/efi"):
+        data["reason"] = "Хост загружен без UEFI (режим BIOS): записей загрузки EFI нет"
+        return data
+    if not efi_boot_nums() and efi_var("BootOrder") is None:
+        if not os.path.ismount(EFIVARS) and which("mount"):
+            run(["mount", "-t", "efivarfs", "efivarfs", EFIVARS], timeout=30, check=False)
+        if not os.path.isdir(EFIVARS) or not os.listdir(EFIVARS):
+            data["reason"] = "Переменные EFI недоступны (efivarfs не подключён)"
+            return data
+    data["supported"] = True
+    if which("efibootmgr"):
+        data["writable"] = True
+    else:
+        data["write_reason"] = "На хосте нет efibootmgr: записи только для просмотра"
+    data["order"] = efi_order()
+    current, following, timeout = efi_u16(efi_var("BootCurrent")), efi_u16(efi_var("BootNext")), efi_u16(efi_var("Timeout"))
+    data["current"] = "%04X" % current if current is not None else ""
+    data["next"] = "%04X" % following if following is not None else ""
+    data["timeout"] = timeout
+    nodes = lsblk_nodes()
+    by_partuuid = {n["partuuid"]: n for n in nodes if n["type"] == "part" and n["partuuid"]}
+    used = set()
+    for num in efi_boot_nums():
+        raw = efi_var("Boot" + num)
+        if raw is None:
+            continue
+        try:
+            entry = efi_load_option(raw)
+        except (ValueError, struct.error):
+            entry = {"label": "", "attributes": 0, "active": False, "hidden": False, "hd": None, "file": "",
+                     "args": "", "args_binary": False, "path_text": "Повреждённая запись", "kind": "other"}
+        entry.update(num=num, in_order=num in data["order"], device="", disk="", stale=False)
+        hd = entry["hd"]
+        if hd:
+            key = hd["signature"] if hd["table"] == "gpt" else "%s-%02x" % (hd["signature"], hd["number"])
+            node = by_partuuid.get(key.lower())
+            if node:
+                entry["device"], entry["disk"] = node["path"], node["parent"]
+                used.add(node["path"])
+            else:
+                entry["stale"] = True
+        data["entries"].append(entry)
+    mounts = parse_mountinfo(read_text("/proc/self/mountinfo"))
+    for node in nodes:
+        if node["type"] != "part":
+            continue
+        esp = node["parttype"] in (ESP_GUID, "0xef", "ef")
+        if not esp and not (node["path"] in used and node["fstype"] == "vfat"):
+            continue
+        item = {"device": node["path"], "disk": node["parent"], "number": part_number(node["path"]),
+                "partuuid": node["partuuid"], "uuid": node["uuid"], "label": node["label"], "fstype": node["fstype"],
+                "size": node["size"], "esp": esp, "mountpoints": node["mountpoints"], "files": [], "truncated": False,
+                "error": ""}
+        if node["fstype"] != "vfat":
+            item["error"] = "На разделе нет ФС FAT" if not node["fstype"] else "ФС раздела - %s, а не FAT" % node["fstype"]
+        else:
+            item["files"], item["truncated"], item["error"] = esp_read(node["path"], mounts)
+        data["esps"].append(item)
+    return data
+
+
+def efi_bootmgr(args):
+    command = ["efibootmgr", "-q"] + args
+    result = run(command, timeout=120, check=False)
+    if result.returncode != 0:
+        text = (result.stderr or result.stdout or "").strip().splitlines()
+        raise OpError("efibootmgr: %s" % (text[-1] if text else "код %d" % result.returncode))
+    return command
+
+
+def efi_ref(ref, keys):
+    ref = str(ref or "")
+    if ref in keys:
+        return keys[ref]
+    if EFI_NUM_RE.match(ref):
+        return ref
+    raise OpError("Неизвестная запись: %s" % ref)
+
+
+def efi_step(step, ctx):
+    kind = step.get("do")
+    keys = ctx["keys"]
+    if kind == "create":
+        device = str(step.get("device") or "")
+        node = next((n for n in ctx["nodes"] if n["path"] == device and n["type"] == "part"), None)
+        if node is None:
+            raise OpError("Нет раздела %s" % device)
+        if step.get("partuuid") and node["partuuid"] != str(step["partuuid"]).lower():
+            raise OpError("Раздел %s изменился после анализа: обновите записи" % device)
+        number = part_number(device)
+        if not number or not node["parent"]:
+            raise OpError("Не удалось определить диск и номер раздела %s" % device)
+        label = re.sub(r"[\x00-\x1f]", "", str(step.get("label") or ""))[:100]
+        path = str(step.get("file") or "")
+        args = str(step.get("args") or "")
+        if not label:
+            raise OpError("Пустое название записи")
+        if not EFI_FILE_RE.match(path) or "\\..\\" in path + "\\":
+            raise OpError("Неверный путь файла: %s" % path)
+        if not EFI_ARGS_RE.match(args):
+            raise OpError("Параметры загрузчика - только символы ASCII")
+        before = set(efi_boot_nums())
+        command = ["-C", "-d", node["parent"], "-p", str(number), "-L", label, "-l", path]
+        if args:
+            command += ["-u", "--", args]
+        ctx["commands"].append(" ".join(efi_bootmgr(command)))
+        created = sorted(set(efi_boot_nums()) - before)
+        if len(created) != 1:
+            raise OpError("efibootmgr не создал запись «%s»" % label)
+        keys[str(step.get("ref") or "")] = created[0]
+        ctx["created"].append(created[0])
+    elif kind == "delete":
+        num = efi_ref(step.get("ref"), keys)
+        if num not in efi_boot_nums():
+            raise OpError("Записи Boot%s уже нет" % num)
+        ctx["commands"].append(" ".join(efi_bootmgr(["-b", num, "-B"])))
+    elif kind == "active":
+        num = efi_ref(step.get("ref"), keys)
+        active = bool(step.get("active"))
+        ctx["commands"].append(" ".join(efi_bootmgr(["-b", num, "-a" if active else "-A"])))
+        raw = efi_var("Boot" + num)
+        if raw is None or bool(struct.unpack_from("<I", raw, 0)[0] & 1) != active:
+            raise OpError("Прошивка не изменила запись Boot%s" % num)
+    elif kind == "order":
+        nums = [efi_ref(ref, keys) for ref in step.get("order") or []]
+        ctx["commands"].append(" ".join(efi_bootmgr(["-o", ",".join(nums)] if nums else ["-O"])))
+        if efi_order() != nums:
+            raise OpError("Прошивка не приняла порядок загрузки")
+    elif kind == "next":
+        ref = step.get("ref") or ""
+        ctx["commands"].append(" ".join(efi_bootmgr(["-n", efi_ref(ref, keys)] if ref else ["-N"])))
+    elif kind == "timeout":
+        seconds = as_int(step.get("seconds"), -1)
+        if not 0 <= seconds <= 65535:
+            raise OpError("Неверная задержка: %s" % step.get("seconds"))
+        ctx["commands"].append(" ".join(efi_bootmgr(["-t", str(seconds)])))
+    else:
+        raise OpError("Неизвестный шаг: %s" % kind)
+
+
+def efi_apply(params):
+    """Шаги изменения записей загрузки; ответ - выполненные шаги, номера созданных записей, команды."""
+    op = check_op(params.get("op"))
+    if not os.path.isdir("/sys/firmware/efi"):
+        raise OpError("Хост загружен без UEFI")
+    if not which("efibootmgr"):
+        raise OpError("На хосте нет efibootmgr")
+    ctx = {"op": op, "keys": {}, "created": [], "commands": [], "nodes": lsblk_nodes()}
+    done = []
+    for step in params.get("steps") or []:
+        index = as_int(step.get("index"))
+        step_mark(index, "running", step.get("text") or "")
+        try:
+            efi_step(step, ctx)
+        except OpError as error:
+            step_mark(index, "failed", str(error))
+            raise
+        except Exception as error:  # noqa: BLE001 - причина уходит окну одной строкой
+            step_mark(index, "failed", "%s: %s" % (type(error).__name__, error))
+            raise
+        step_mark(index, "done")
+        done.append(index)
+    return {"op": op, "done": done, "keys": ctx["keys"], "created": ctx["created"], "commands": ctx["commands"]}
+
+
 # --- Точка входа ------------------------------------------------------------------------------
 
 
@@ -4771,6 +5145,10 @@ def main(argv, source=""):
             return reply(part_mount(decode_arg(argv[1])))
         if command == "part-unmount" and len(argv) == 2:
             return reply(part_unmount(decode_arg(argv[1])))
+        if command == "efi-inspect" and len(argv) == 1:
+            return reply(efi_inspect())
+        if command == "efi-apply" and len(argv) == 2:
+            return reply(efi_apply(decode_arg(argv[1])))
         return reply({"error": "Неизвестная команда"}, 2)
     except (OpError, KeyError) as error:
         text = str(error) if isinstance(error, OpError) else "Не хватает параметра %s" % error

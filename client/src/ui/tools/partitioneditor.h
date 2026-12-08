@@ -7,14 +7,17 @@
 // Операции копятся в очереди и показываются на полосах сразу: каждую проверяет ядро на разметке
 // после предыдущих (POST /partitions/preview), «Применить» выполняет очередь на хосте
 // (/partitions/runs, события partitions.*). Подключение и отключение выполняются сразу.
+// «Загрузка EFI» открывает окно записей загрузки UEFI хоста (EfiBootDialog).
 // Вид окна - раздел [ui.partition_editor] config.conf.
 
+#include "ui/tools/efiboot.h"
 #include "ui/tools/partitionbar.h"
 
 #include <QDialog>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPointer>
 #include <QStringList>
 
 class QAction;
@@ -48,7 +51,7 @@ public:
                   ColumnCount };
     enum Action { CreateAction = 0, DeleteAction, ResizeAction, FormatAction, LabelAction, NameAction, TypeAction,
                   UuidAction, CheckAction, MountAction, UnmountAction, TableAction, UndoAction, ClearAction, ApplyAction,
-                  RefreshAction, ActionCount };
+                  RefreshAction, EfiAction, ActionCount };
     static constexpr int KeyRole = Qt::UserRole + 80;
     static constexpr qint64 Mib = 1024 * 1024;
 
@@ -97,6 +100,11 @@ public:
 
     // Новый номер раздела очереди (id операции create).
     QString nextId();
+
+    // Окно «Загрузка EFI» отмеченного хоста (записи читаются сразу); события partitions.* окно получает
+    // через handleEvent редактора.
+    EfiBootDialog *openEfiBoot();
+    EfiBootDialog *efiDialog() const { return m_efiDialog; }
 
 signals:
     void runningChanged(bool running);
@@ -179,6 +187,7 @@ private:
     int m_nextId = 1;
     bool m_syncing = false;
     bool m_embedded = false;
+    QPointer<EfiBootDialog> m_efiDialog;
 };
 
 } // namespace dno

@@ -6,6 +6,7 @@
 #include "ui/common/icons.h"
 #include "ui/common/viewstate.h"
 #include "ui/main/devicetree.h"
+#include "ui/tools/efiboot.h"
 
 #include <QAction>
 #include <QApplication>
@@ -408,6 +409,8 @@ QWidget *PartitionEditorDialog::buildRight()
                       QStringLiteral("Подключить раздел сразу (по /etc/fstab или в выбранную точку)")),
            makeAction(UnmountAction, QStringLiteral("Отключить"), "menu_hide",
                       QStringLiteral("Отключить раздел или подкачку сразу"))});
+    m_toolbar->addAction(makeAction(EfiAction, QStringLiteral("Загрузка EFI…"), "info_cpu",
+                                    QStringLiteral("Записи загрузки UEFI хоста: порядок, создание, изменение и восстановление")));
     layout->addWidget(m_toolbar);
     m_toolbar->installEventFilter(this);
     fitToolbar();
@@ -443,6 +446,7 @@ QWidget *PartitionEditorDialog::buildRight()
     connect(action(ClearAction), &QAction::triggered, this, &PartitionEditorDialog::clearOperations);
     connect(action(ApplyAction), &QAction::triggered, this, &PartitionEditorDialog::applyQueue);
     connect(action(RefreshAction), &QAction::triggered, this, &PartitionEditorDialog::startInspect);
+    connect(action(EfiAction), &QAction::triggered, this, &PartitionEditorDialog::openEfiBoot);
 
     m_bar = new PartitionBarWidget;
     m_bar->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -956,6 +960,7 @@ void PartitionEditorDialog::updateActions()
     set(MountAction, isPart, reason("mount").isEmpty() ? queued : reason("mount"));
     set(UnmountAction, isPart, reason("unmount").isEmpty() ? queued : reason("unmount"));
     set(TableAction, !disk.isEmpty(), str(disk, "table_reason"));
+    set(EfiAction, true, QString());
     set(UndoAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
     set(ClearAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
     const bool ok = m_preview.value(QStringLiteral("ok")).toBool(true);
@@ -1394,8 +1399,27 @@ void PartitionEditorDialog::appendLog(const QString &text)
     m_log->appendPlainText(QStringLiteral("[%1] %2").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), text));
 }
 
+EfiBootDialog *PartitionEditorDialog::openEfiBoot()
+{
+    if (m_iid.isEmpty() || isRunning())
+        return nullptr;
+    if (m_efiDialog) {
+        m_efiDialog->raise();
+        m_efiDialog->activateWindow();
+        return m_efiDialog;
+    }
+    auto *dialog = new EfiBootDialog(m_connection, m_iid, m_names.value(m_iid, m_iid), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    m_efiDialog = dialog;
+    dialog->open();
+    dialog->startInspect();
+    return dialog;
+}
+
 void PartitionEditorDialog::handleEvent(const QString &type, const QJsonObject &data)
 {
+    if (m_efiDialog)
+        m_efiDialog->handleEvent(type, data);
     if (m_runId.isEmpty() || str(data, "client_id") != m_connection->clientId() || str(data, "run_id") != m_runId)
         return;
     if (type == QLatin1String("partitions.state")) {

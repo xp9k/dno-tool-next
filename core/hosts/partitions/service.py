@@ -7,12 +7,17 @@
   с новым анализом), повторная проверка очереди, замок хоста (общий с клонированием, занят при
   «Снимках ФС»), part-apply по шагам, затем анализ заново;
 - mount, unmount - подключить или отключить раздел (unmount с force завершает всё, что его держит),
-  затем анализ заново.
+  затем анализ заново;
+- efi_inspect - записи загрузки EFI и файлы разделов EFI (efi-inspect скрипта), ядро помнит их так
+  же, как анализ разметки: по ним efi_plan() и efi_rebuild() проверяют и дополняют состояние окна;
+- efi_apply - желаемое состояние записей (efi.plan): свежее чтение записей (изменились после того,
+  что видело окно, - отказ), замок хоста, efi-apply по шагам, затем записи заново.
 
 События (у всех client_id, run_id, iid):
 - partitions.state {state, phase} - connecting, inspecting, applying, done, failed;
 - partitions.step {index, state, text} - ход шага очереди (running, done, failed);
 - partitions.inspect {inspect, fingerprint} - анализ хоста;
+- partitions.efi {efi, fingerprint} - записи загрузки EFI хоста;
 - partitions.finished {action, ok, error, done, notes, stale} - итог (последним).
 """
 
@@ -33,17 +38,20 @@ from core.context import CtxThread
 from core.errors import Busy, Invalid, NotFound
 from core.hosts.clone.remote import Aborted, CloneConnection, ConnectSettings, RemoteError
 from core.hosts.clone.service import Stale
-from core.hosts.partitions import model
+from core.hosts.partitions import efi, model
 
 log = logging.getLogger(__name__)
 
-ACTIONS = ("inspect", "apply", "mount", "unmount")
+ACTIONS = ("inspect", "apply", "mount", "unmount", "efi_inspect", "efi_apply")
+# Действия только для чтения: не занимают хост и прерываются вместе с окном.
+READ_ACTIONS = ("inspect", "efi_inspect")
 INSPECT_TTL = 30 * 60
 RUN_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
 # Замок хоста на время очереди: операции с большими разделами (проверка, перемещение) идут часами.
 LEASE_TTL = 24 * 3600
 LABELS = {"inspect": "Анализ разметки", "apply": "Применение операций", "mount": "Подключение раздела",
-          "unmount": "Отключение раздела"}
+          "unmount": "Отключение раздела", "efi_inspect": "Чтение записей загрузки EFI",
+          "efi_apply": "Изменение записей загрузки EFI"}
 
 
 def _is_node_ref(iid: str) -> bool:
@@ -85,6 +93,7 @@ class PartitionService:
         self._runs: dict[str, _Run] = {}
         self._busy: dict[str, str] = {}
         self._inspections: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._efi: dict[str, tuple[float, dict[str, Any]]] = {}
 
     # ------------------------------------------------------------------ анализ в памяти
 
@@ -100,6 +109,46 @@ class PartitionService:
                 raise Stale("Анализ разметки устарел или не выполнялся: обновите разметку", [iid])
             self._inspections[iid] = (now, entry[1])
             return entry[1]
+
+    def remember_efi(self, iid: str, data: dict[str, Any]) -> None:
+        with self._lock:
+            self._efi[iid] = (time.monotonic(), data)
+
+    def efi_inspection(self, iid: str) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._efi.get(iid)
+            if entry is None or now - entry[0] > INSPECT_TTL:
+                raise Stale("Записи загрузки EFI устарели или не читались: обновите их", [iid])
+            self._efi[iid] = (now, entry[1])
+            return entry[1]
+
+    def efi_plan(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Проверка состояния окна: шаги текстом, предупреждения и ошибки (без самих шагов)."""
+        iid = body.get("iid")
+        if not isinstance(iid, str) or not iid:
+            raise Invalid("Нужен iid хоста")
+        data = self.efi_inspection(iid)
+        try:
+            result = efi.plan(data, body.get("desired"))
+        except model.ModelError as error:
+            raise Invalid(str(error)) from None
+        result.pop("steps", None)
+        result["fingerprint"] = efi.fingerprint(data)
+        result["iid"] = iid
+        return result
+
+    def efi_rebuild(self, body: dict[str, Any]) -> dict[str, Any]:
+        iid = body.get("iid")
+        if not isinstance(iid, str) or not iid:
+            raise Invalid("Нужен iid хоста")
+        data = self.efi_inspection(iid)
+        try:
+            result = efi.rebuild(data, body.get("desired"))
+        except model.ModelError as error:
+            raise Invalid(str(error)) from None
+        result["iid"] = iid
+        return result
 
     def busy(self, iid: str) -> bool:
         with self._lock:
@@ -156,6 +205,20 @@ class PartitionService:
             if not checked["ok"]:
                 bad = next(item for item in checked["operations"] if item["error"])
                 raise Invalid("Операция %d: %s" % (bad["index"] + 1, bad["error"]))
+        elif action == "efi_apply":
+            if body.get("confirm") is not True:
+                raise Invalid("Изменения нужно подтвердить")
+            data = self.efi_inspection(iid)
+            if body.get("fingerprint") != efi.fingerprint(data):
+                raise Stale("Записи загрузки на хосте обновились: проверьте изменения", [iid])
+            try:
+                checked = efi.plan(data, body.get("desired"))
+            except model.ModelError as error:
+                raise Invalid(str(error)) from None
+            if not checked["ok"]:
+                raise Invalid(checked["errors"][0]["text"])
+            if not checked["steps"]:
+                raise Invalid("Изменений нет")
         elif action in ("mount", "unmount"):
             part = body.get("device")
             if not isinstance(part, str) or not re.match(r"^/dev/[0-9A-Za-z/._-]{1,80}$", part):
@@ -168,7 +231,7 @@ class PartitionService:
         with self._lock:
             if run_id in self._runs:
                 raise Invalid("Запуск с таким номером уже идёт")
-            if action != "inspect":
+            if action not in READ_ACTIONS:
                 holder = self._busy.get(iid)
                 if holder is not None:
                     raise Busy("С разметкой хоста уже работает другой запуск")
@@ -184,7 +247,7 @@ class PartitionService:
         """Прервать анализ; очередь операций не прерывается: шаг разметки остановить посередине нельзя."""
         with self._lock:
             run = self._runs.get(run_id)
-        if run is None or (client_id and run.client_id != client_id) or run.action != "inspect":
+        if run is None or (client_id and run.client_id != client_id) or run.action not in READ_ACTIONS:
             return False
         self._abort(run)
         return True
@@ -200,7 +263,7 @@ class PartitionService:
     def client_gone(self, client_id: str) -> None:
         """Поток событий окна закрыт: анализ прекращается, операции с разметкой доходят до конца."""
         with self._lock:
-            runs = [run for run in self._runs.values() if run.client_id == client_id and run.action == "inspect"]
+            runs = [run for run in self._runs.values() if run.client_id == client_id and run.action in READ_ACTIONS]
         for run in runs:
             self._abort(run)
 
@@ -258,6 +321,10 @@ class PartitionService:
                 self._inspect(run, connection)
             elif run.action == "apply":
                 self._apply(run, connection, result)
+            elif run.action == "efi_inspect":
+                self._efi_inspect(run, connection)
+            elif run.action == "efi_apply":
+                self._efi_apply(run, connection, result)
             else:
                 self._mount(run, connection, result)
             result["ok"] = not result["error"]
@@ -304,33 +371,7 @@ class PartitionService:
         connection.run_script(["lease", op, str(LEASE_TTL)], timeout=60)
         try:
             self._state(run, "applying", "Выполнение операций")
-            channel = connection.channel(["part-apply", _encode({"op": op, "steps": checked["steps"]})], name="apply")
-            channel.on_step = lambda index, state, text: self._step(run, int(index), state, text)
-            channel.start()
-            channel.finish_input()
-            phase = ""
-            while True:
-                moved = channel.poll()
-                if channel.phase and channel.phase != phase:
-                    phase = channel.phase
-                    self._state(run, "applying", phase)
-                if channel.exited():
-                    break
-                if not moved:
-                    time.sleep(0.05)
-            try:
-                reply = channel.result()
-            except RemoteError as error:
-                text = str(error)
-                if "Связь с хостом прервалась" in text:
-                    text += ": операции могли выполниться частично, обновите разметку"
-                result["error"] = text
-                reply = {}
-            finally:
-                channel.close()
-            result["done"] = sorted(i for i, s in run.steps.items() if s["state"] == "done") if not reply \
-                else reply.get("done") or []
-            result["notes"] = reply.get("notes") or []
+            self._steps(run, connection, ["part-apply", _encode({"op": op, "steps": checked["steps"]})], result)
         finally:
             connection.run_quiet(["unlease", op], timeout=60)
         # Разметка после операций (и после сбоя): окно показывает, что получилось.
@@ -338,6 +379,67 @@ class PartitionService:
             self._inspect(run, connection, "Анализ разметки")
         except (RemoteError, Aborted) as error:
             result["notes"].append(f"Разметка не перечитана: {error}")
+
+    def _steps(self, run: _Run, connection: CloneConnection, args: list[str],
+               result: dict[str, Any]) -> dict[str, Any]:
+        """Шаги на хосте потоком: ход шагов - события partitions.step, итог - done и notes результата."""
+        channel = connection.channel(args, name="apply")
+        channel.on_step = lambda index, state, text: self._step(run, int(index), state, text)
+        channel.start()
+        channel.finish_input()
+        phase = ""
+        while True:
+            moved = channel.poll()
+            if channel.phase and channel.phase != phase:
+                phase = channel.phase
+                self._state(run, "applying", phase)
+            if channel.exited():
+                break
+            if not moved:
+                time.sleep(0.05)
+        try:
+            reply = channel.result()
+        except RemoteError as error:
+            text = str(error)
+            if "Связь с хостом прервалась" in text:
+                text += ": операции могли выполниться частично, обновите данные"
+            result["error"] = text
+            reply = {}
+        finally:
+            channel.close()
+        result["done"] = sorted(i for i, s in run.steps.items() if s["state"] == "done") if not reply \
+            else reply.get("done") or []
+        result["notes"] = reply.get("notes") or []
+        return reply
+
+    def _efi_inspect(self, run: _Run, connection: CloneConnection,
+                     phase: str = "Чтение записей загрузки EFI") -> dict[str, Any]:
+        self._state(run, "inspecting", phase)
+        data = efi.annotate(connection.run_script(["efi-inspect"], timeout=300))
+        self.remember_efi(run.iid, data)
+        self._event(run, "partitions.efi", {"efi": data, "fingerprint": efi.fingerprint(data)})
+        return data
+
+    def _efi_apply(self, run: _Run, connection: CloneConnection, result: dict[str, Any]) -> None:
+        fresh = self._efi_inspect(run, connection, "Проверка записей загрузки")
+        if efi.fingerprint(fresh) != run.body.get("fingerprint"):
+            raise Stale("Записи загрузки на хосте изменились: проверьте изменения и примените снова", [run.iid])
+        checked = efi.plan(fresh, run.body.get("desired"))
+        if not checked["ok"]:
+            raise RemoteError(checked["errors"][0]["text"])
+        op = "efi-" + uuid.uuid4().hex[:16]
+        connection.run_script(["lease", op, "3600"], timeout=60)
+        try:
+            self._state(run, "applying", "Изменение записей загрузки")
+            reply = self._steps(run, connection, ["efi-apply", _encode({"op": op, "steps": checked["steps"]})], result)
+            if reply.get("created"):
+                result["notes"].append("Созданы записи: " + ", ".join("Boot" + n for n in reply["created"]))
+        finally:
+            connection.run_quiet(["unlease", op], timeout=60)
+        try:
+            self._efi_inspect(run, connection, "Чтение записей загрузки EFI")
+        except (RemoteError, Aborted) as error:
+            result["notes"].append(f"Записи не перечитаны: {error}")
 
     def _mount(self, run: _Run, connection: CloneConnection, result: dict[str, Any]) -> None:
         unmount = run.action == "unmount"

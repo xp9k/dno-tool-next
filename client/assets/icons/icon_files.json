@@ -22,6 +22,7 @@
  "command_sftp": "command_sftp.svg",
  "command_ssh": "command_ssh.svg",
  "default": "default.svg",
+ "efi_boot": "efi_boot.svg",
  "folder": "folder.svg",
  "icon": "icon.svg",
  "icon_on": "icon_on.svg",

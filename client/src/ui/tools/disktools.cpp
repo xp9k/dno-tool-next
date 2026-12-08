@@ -5,6 +5,7 @@
 #include "ui/common/icons.h"
 #include "ui/common/viewstate.h"
 #include "ui/tools/clonewizard.h"
+#include "ui/tools/efiboot.h"
 #include "ui/tools/partitioneditor.h"
 #include "ui/tools/snapshots.h"
 
@@ -56,6 +57,10 @@ ToolInfo toolInfo(int tool)
                 QStringLiteral("Полноценная разметка дисков хоста по SSH: создать, удалить, изменить размер и "
                                "переместить раздел, форматировать, метки, тип и флаги, проверка ФС, новая таблица, "
                                "подключение и отключение")};
+    case DiskToolsDialog::EfiBootTool:
+        return {"efi_boot", QStringLiteral("Загрузка EFI"),
+                QStringLiteral("Записи загрузки UEFI хоста: порядок загрузки, новая запись по разделу EFI и файлу "
+                               "загрузчика, включение и отключение, загрузка один раз, восстановление записей")};
     default:
         return {"", QString(), QString()};
     }
@@ -157,7 +162,7 @@ QWidget *DiskToolsDialog::buildChooser()
     };
     groups->addWidget(group(QStringLiteral("Снимки ФС"), {SnapshotsTool, ProfilesTool}), 1);
     groups->addWidget(group(QStringLiteral("Клонирование разделов"), {CloneHostsTool, CloneSaveTool, CloneImageTool}), 1);
-    groups->addWidget(group(QStringLiteral("Разметка дисков"), {PartitionEditorTool}), 1);
+    groups->addWidget(group(QStringLiteral("Разметка дисков"), {PartitionEditorTool, EfiBootTool}), 1);
     layout->addLayout(groups);
     layout->addStretch(1);
     connect(m_choice, &QButtonGroup::idToggled, this, [this](int, bool on) {
@@ -215,6 +220,11 @@ PartitionEditorDialog *DiskToolsDialog::partitionEditor() const
     return qobject_cast<PartitionEditorDialog *>(m_tool.data());
 }
 
+EfiBootDialog *DiskToolsDialog::efiBoot() const
+{
+    return qobject_cast<EfiBootDialog *>(m_tool.data());
+}
+
 QDialog *DiskToolsDialog::openTool(int tool)
 {
     if (tool <= NoTool || tool >= ToolCount)
@@ -243,6 +253,12 @@ QDialog *DiskToolsDialog::openTool(int tool)
         connect(editor, &PartitionEditorDialog::runningChanged, this, &DiskToolsDialog::syncNavigation);
         status = editor->status();
         dialog = editor;
+    } else if (tool == EfiBootTool) {
+        auto *efi = new EfiBootDialog(m_connection, tree, this);
+        efi->setEmbedded();
+        connect(efi, &EfiBootDialog::runningChanged, this, &DiskToolsDialog::syncNavigation);
+        status = efi->status();
+        dialog = efi;
     } else {
         auto *snapshots = new SnapshotsDialog(m_connection, tree, this);
         snapshots->setMode(tool == ProfilesTool ? SnapshotsDialog::ProfilesMode : SnapshotsDialog::SnapshotsMode);
@@ -285,6 +301,11 @@ CloneWizardDialog *DiskToolsDialog::openClone(int tool)
 PartitionEditorDialog *DiskToolsDialog::openPartitionEditor()
 {
     return qobject_cast<PartitionEditorDialog *>(openTool(PartitionEditorTool));
+}
+
+EfiBootDialog *DiskToolsDialog::openEfiBoot()
+{
+    return qobject_cast<EfiBootDialog *>(openTool(EfiBootTool));
 }
 
 bool DiskToolsDialog::showChooser()
@@ -331,6 +352,11 @@ void DiskToolsDialog::syncNavigation()
     } else if (PartitionEditorDialog *editor = partitionEditor()) {
         // Во время операции с разметкой к выбору не вернуться: окно редактора держит её ход.
         m_back->setEnabled(!editor->isRunning());
+        m_next->hide();
+        m_close->show();
+    } else if (EfiBootDialog *efi = efiBoot()) {
+        // Во время изменения записей к выбору не вернуться: окно держит ход операции.
+        m_back->setEnabled(!efi->isRunning());
         m_next->hide();
         m_close->show();
     } else if (m_tool) {
@@ -400,6 +426,8 @@ void DiskToolsDialog::handleEvent(const QString &type, const QJsonObject &data)
             tool->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("partitions."))) {
         if (PartitionEditorDialog *tool = partitionEditor())
+            tool->handleEvent(type, data);
+        else if (EfiBootDialog *tool = efiBoot())
             tool->handleEvent(type, data);
     }
 }
