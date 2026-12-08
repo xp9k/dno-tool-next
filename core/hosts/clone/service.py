@@ -6,11 +6,11 @@
 - dry_run - проверка без изменений: свежий анализ целей, сверка с планом, команды разметки в журнал;
 - clone - перенос: цели волнами по options.parallel (1, 2, 4, 8, 16), в волне разметка целей,
   затем поток каждого раздела источника сразу на все цели волны, затем fstab целей;
-- save_image - образ: потоки выбранных разделов источника в файлы папки на компьютере ядра
-  (images.py), описание образа последним.
+- save_image - образ: потоки выбранных разделов источника в один файл на компьютере ядра
+  (images.py: архив tar, описание образа последним членом).
 
 Источник - хост или открытый образ (iid "image:<...>", open_image): тогда потоки разделов читаются
-из файлов образа и идут целям через ядро. Формат потока раздела (format): tar, образ раздела или
+из файла образа и идут целям через ядро. Формат потока раздела (format): tar, образ раздела или
 кадры btrfs (подтома через btrfs send), если источник btrfs с подтомами и у всех целей волны есть
 btrfs-progs (а копирование файлов - в btrfs).
 
@@ -168,7 +168,7 @@ class _Run:
     thread: threading.Thread | None = None
     pool: TrackedThreadPoolExecutor | None = None
     finished: bool = False
-    # Образ: источник (развёртывание) или приёмник (save_image) - {folder, data, owner, created, name}.
+    # Образ: источник (развёртывание) - {path, data, owner, members}, приёмник (save_image) - {path, owner, name}.
     image: dict[str, Any] | None = None
 
 
@@ -186,8 +186,8 @@ class CloneService:
         self._busy: dict[str, str] = {}
         self._inspections: dict[str, tuple[float, dict[str, Any]]] = {}
         self._timers: dict[str, threading.Timer] = {}
-        # Открытые образы: iid источника -> (папка, описание, владелец).
-        self._images: dict[str, tuple[Any, dict[str, Any], Any]] = {}
+        # Открытые образы: iid источника -> {path, data, owner, members}.
+        self._images: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------ анализ в памяти
 
@@ -201,7 +201,7 @@ class CloneService:
                 opened = self._images.get(iid)
             if opened is None:
                 raise Stale("Образ не открыт: откройте его заново")
-            return images.image_inspect(opened[1])
+            return images.image_inspect(opened["data"])
         return self._inspections_of([iid])[iid]
 
     def _inspections_of(self, iids: list[str]) -> dict[str, dict[str, Any]]:
@@ -233,18 +233,18 @@ class CloneService:
     # ------------------------------------------------------------------ образы
 
     def open_image(self, path: Any, owner: Any = None) -> dict[str, Any]:
-        """Прочитать образ из папки и запомнить его как источник; ответ - сведения и анализ для окна."""
-        folder, data = images.read_manifest(path, owner)
-        summary = images.image_summary(folder, data)
+        """Прочитать файл образа и запомнить его как источник; ответ - сведения и анализ для окна."""
+        file, data, members = images.read_manifest(path, owner)
+        summary = images.image_summary(file, data)
         with self._lock:
-            self._images[summary["id"]] = (folder, data, owner)
+            self._images[summary["id"]] = {"path": file, "data": data, "owner": owner, "members": members}
         return summary
 
     @staticmethod
-    def check_image_folder(path: Any, owner: Any = None) -> dict[str, Any]:
-        return images.check_folder(path, owner)
+    def check_image_file(path: Any, owner: Any = None) -> dict[str, Any]:
+        return images.check_file(path, owner)
 
-    def _image_source(self, iid: str) -> tuple[Any, dict[str, Any], Any]:
+    def _image_source(self, iid: str) -> dict[str, Any]:
         with self._lock:
             opened = self._images.get(iid)
         if opened is None:
@@ -341,10 +341,10 @@ class CloneService:
                 raise Invalid("Не выбраны цели")
             image = None
             if source_iid.startswith("image:"):
-                folder, data, image_owner = self._image_source(source_iid)
-                image = {"folder": folder, "data": data, "owner": image_owner}
-                name = data.get("name") or folder.name
-                source_host = _Host(source_iid, Device(iid=source_iid, name=f"Образ {name}", host=str(folder)), "source")
+                image = dict(self._image_source(source_iid))
+                name = image["data"].get("name") or image["path"].stem
+                source_host = _Host(source_iid, Device(iid=source_iid, name=f"Образ {name}", host=str(image["path"])),
+                                    "source")
             else:
                 source_host = _Host(source_iid, self._device(source_iid), "source")
             target_hosts = [_Host(iid, self._device(iid), "target") for iid in targets]
@@ -383,7 +383,7 @@ class CloneService:
 
     def _save_run(self, client_id: str, run_id: str, body: dict[str, Any], options: dict[str, Any],
                   owner: Any) -> _Run:
-        """Запуск сохранения образа: источник - хост, разделы, папка (новая или пустая) и имя."""
+        """Запуск сохранения образа: источник - хост, разделы, файл (новый или прежний образ) и имя."""
         source_iid = body.get("source")
         partitions = body.get("partitions")
         target = body.get("image")
@@ -406,11 +406,11 @@ class CloneService:
             raise Invalid("Не выбраны разделы с данными")
         source_host = _Host(source_iid, self._device(source_iid), "source")
         source_host.inspect = source_inspect
-        state = images.check_folder(target.get("path"), owner)
+        state = images.check_file(target.get("path"), owner)
         if not state["ok"]:
             raise Invalid(state["reason"])
-        folder = images.folder_path(target.get("path"))
-        image = {"folder": folder, "owner": owner, "created": False, "name": name.strip() or folder.name, "files": []}
+        path = images.image_path(target.get("path"))
+        image = {"path": path, "owner": owner, "name": name.strip() or path.stem}
         run = _Run(client_id, run_id, "save_image", [source_host], options, source=source_host, sources=sources,
                    image=image)
         run.op = uuid.uuid4().hex[:16]
@@ -683,7 +683,7 @@ class CloneService:
                     self._emit(run, source, state="done", phase=f"Передано на целей: {sent}", percent=100.0)
 
     def _save_image(self, run: _Run) -> None:
-        """Образ: поток каждого выбранного раздела источника - в файл папки, описание последним."""
+        """Образ: поток каждого выбранного раздела источника - член архива файла образа, описание последним."""
         source = run.source
         image = run.image
         parts = [s for s in run.sources if s["kind"] == "fs"]
@@ -693,6 +693,7 @@ class CloneService:
                         for s in run.sources}
         self._emit(run, source, bytes_total=source.bytes_total, bytes_done=0, partitions=list(source.parts.values()))
         written: dict[str, dict[str, Any]] = {}
+        writer: images.ImageWriter | None = None
         try:
             connection = self._connect(run, source)
             self._emit(run, source, state="preparing", phase="Подготовка источника")
@@ -704,7 +705,7 @@ class CloneService:
             problem = planner.validate_against(source.inspect, fresh)
             if problem:
                 raise RemoteError(problem)
-            folder, image["created"] = images.prepare_folder(str(image["folder"]), image["owner"])
+            writer = images.ImageWriter(image["path"], image["owner"]).open()
             tools = source.inspect.get("tools") or {}
             compression = ("none" if run.options["compression"] == "off"
                            else "zstd" if tools.get("zstd") else "gzip" if tools.get("gzip", True) else "none")
@@ -713,13 +714,12 @@ class CloneService:
                     raise Aborted()
                 fmt = "image" if part.get("image") else self._stream_format(run, part, [])
                 name = images.stream_name(index, part, fmt, compression)
-                image["files"].append(name)
                 source.parts[part["key"]].update(state="transferring", percent=0.0)
                 self._emit(run, source, state="transferring", phase=f"Сохранение {part['key']}",
                            partitions=list(source.parts.values()))
                 send = connection.channel(["send", _encode(self._send_params(run, part, compression, fmt))],
                                           data_out=True, name="send")
-                sink = images.FileSink(folder / name, image["owner"])
+                sink = writer.sink(name)
                 done_before = sum(int(s["used"] or 0) for s in parts if s["key"] in written)
 
                 def progress(done: int, total: int, key: str = part["key"], base: int = done_before) -> None:
@@ -740,14 +740,15 @@ class CloneService:
                 written[part["key"]] = {"file": name, "format": fmt, "compression": compression,
                                         "bytes": reply["bytes"], "sha256": reply["sha256"]}
                 source.parts[part["key"]].update(state="done", percent=100.0)
-                self._log(run, source, f"{part['key']}: сохранено {planner.size_text(reply['bytes'])} в {name}")
-            images.write_manifest(folder, self._manifest(run, written), image["owner"])
+                self._log(run, source, f"{part['key']}: сохранено {planner.size_text(reply['bytes'])} ({name})")
+            writer.finish(self._manifest(run, written))
+            writer = None
         except Aborted:
-            self._discard_image(run)
+            self._discard_image(writer)
             self._emit(run, source, state="cancelled", phase="Отменено")
             return
         except (RemoteError, CoreError, OSError) as error:
-            self._discard_image(run)
+            self._discard_image(writer)
             self._fail(run, source, str(error) or "Ошибка", "Образ не сохранён")
             return
         finally:
@@ -759,7 +760,7 @@ class CloneService:
         total = sum(w["bytes"] for w in written.values())
         self._emit(run, source, state="done", phase=f"Образ сохранён: {len(written)} разд., "
                    f"{planner.size_text(total)}", percent=100.0, bytes_done=source.bytes_total,
-                   partitions=list(source.parts.values()), image=str(image["folder"]))
+                   partitions=list(source.parts.values()), image=str(image["path"]))
 
     def _manifest(self, run: _Run, written: dict[str, dict[str, Any]]) -> dict[str, Any]:
         source = run.source
@@ -785,12 +786,14 @@ class CloneService:
                            "hostname": inspect.get("hostname") or ""},
                 "disks": disks}
 
-    def _discard_image(self, run: _Run) -> None:
-        image = run.image
+    @staticmethod
+    def _discard_image(writer: images.ImageWriter | None) -> None:
+        if writer is None:
+            return
         try:
-            images.discard(image["folder"], image["files"], image["created"], image["owner"])
+            writer.discard()
         except Exception:  # noqa: BLE001 - уборка не должна скрывать исходную ошибку
-            log.warning("Образ %s: файлы не удалены", image["folder"], exc_info=True)
+            log.warning("Образ %s: временный файл не удалён", writer.path, exc_info=True)
 
     def _prepare_target(self, run: _Run, host: _Host, dry: bool) -> None:
         rows = [r for r in host.rows if r["action"] in ACTIVE]
@@ -1200,9 +1203,10 @@ class CloneService:
     @staticmethod
     def _image_reader(run: _Run, part: dict[str, Any]) -> images.FileSource:
         stream = part.get("stream") or {}
-        return images.FileSource(run.image["folder"] / stream["file"], run.image["owner"],
-                                 int(stream.get("bytes") or 0), str(stream.get("sha256") or ""),
-                                 int(part.get("used") or 0))
+        name = str(stream["file"])
+        offset, size = run.image["members"][name]
+        return images.FileSource(run.image["path"], run.image["owner"], name, offset, size,
+                                 str(stream.get("sha256") or ""), int(part.get("used") or 0))
 
     def _part_done(self, run: _Run, host: _Host, key: str, reply: dict[str, Any]) -> None:
         host.done_keys.append(key)

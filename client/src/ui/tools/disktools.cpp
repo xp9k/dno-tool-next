@@ -47,7 +47,7 @@ ToolInfo toolInfo(int tool)
                                "ход по каждой цели")};
     case DiskToolsDialog::CloneSaveTool:
         return {"menu_download", QStringLiteral("С хоста в образ"),
-                QStringLiteral("Сохранить разделы хоста в папку образа на этом компьютере, чтобы переносить их позже")};
+                QStringLiteral("Сохранить разделы хоста в файл образа на этом компьютере, чтобы переносить их позже")};
     case DiskToolsDialog::CloneImageTool:
         return {"menu_upload", QStringLiteral("Из образа на хосты"),
                 QStringLiteral("Перенести разделы из сохранённого образа на много машин без хоста-источника")};

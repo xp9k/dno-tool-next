@@ -1,13 +1,20 @@
 """Образы разделов «Клонирования разделов» на компьютере ядра.
 
-Образ - папка, которую выбирает оператор: `dno-image.json` (описание: источник, диски, разделы,
-их потоки) и по файлу на раздел - тот же поток, что источник отдаёт целям при переносе (tar,
-кадры btrfs или образ раздела, сжатые zstd или gzip). Описание пишется последним: папка без него
-образом не считается. Файлы создаются и читаются от имени пользователя программы
-(`session_user.as_user`); внутри `as_user` только открытие, переименование и удаление.
+Образ - один файл (`.dnoimg`), который выбирает оператор. Внутри - архив tar (GNU): по члену на
+сохранённый раздел (тот же поток, что источник отдаёт целям при переносе: tar, кадры btrfs или
+образ раздела, сжатые zstd или gzip) и последним - описание `dno-image.json` (источник, диски,
+разделы, их потоки с размером и sha256). Обычный tar-архиватор (tar, bsdtar, 7-Zip) читает файл и
+достаёт из него поток любого раздела.
 
-FileSink и FileSource - концы потока для насоса `pump.relay` вместо каналов SSH: запись образа
-(приёмник) и развёртывание из образа (источник).
+Запись идёт во временный `<файл>.part`: заголовок члена пишется заглушкой, после потока - на
+месте с настоящим размером (размер в заголовке GNU в двоичном виде, длина заголовка всегда 512
+байт); в конце описание, конец архива, fsync и переименование. Незаконченный файл образом не
+становится, прежний образ с тем же именем заменяется только готовым. Файлы создаются и читаются
+от имени пользователя программы (`session_user.as_user`); внутри `as_user` только открытие,
+создание папок, переименование и удаление.
+
+FileSink и FileSource - концы потока для насоса `pump.relay` вместо каналов SSH: запись раздела в
+образ (приёмник) и развёртывание из образа (источник).
 """
 
 from __future__ import annotations
@@ -16,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import tarfile
 import time
 from pathlib import Path
 from typing import Any
@@ -25,6 +33,7 @@ from core.errors import Invalid, NotFound
 from core.hosts.clone.remote import RemoteError
 
 MANIFEST = "dno-image.json"
+EXTENSION = ".dnoimg"
 KIND = "dno-clone-image"
 FORMAT = 1
 FORMATS = ("tar", "send", "image")
@@ -32,57 +41,55 @@ COMPRESSIONS = ("zstd", "gzip", "none")
 EXTENSIONS = {"tar": "tar", "send": "btrfs", "image": "img"}
 SUFFIXES = {"zstd": ".zst", "gzip": ".gz", "none": ""}
 READ = 256 * 1024
-_UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+BLOCK = tarfile.BLOCKSIZE
+MANIFEST_MAX = 16 * 1024 * 1024
+_UNSAFE = re.compile(r'[^A-Za-z0-9._+-]+')
 # Поля раздела, которые описание образа хранит (остальное в анализе источника - его состояние).
 PART_FIELDS = ("key", "path", "number", "start", "size", "type", "parttype", "partlabel", "partuuid", "fstype",
                "label", "uuid", "fstab_mount", "role", "system", "used", "btrfs", "swap")
 
 
-def folder_path(path: Any) -> Path:
+def image_path(path: Any) -> Path:
     if not isinstance(path, str) or not path.strip():
-        raise Invalid("Не выбрана папка образа")
-    folder = Path(path.strip()).expanduser()
-    if not folder.is_absolute():
-        raise Invalid("Папка образа - полный путь")
-    return folder
+        raise Invalid("Не выбран файл образа")
+    file = Path(path.strip()).expanduser()
+    if not file.is_absolute():
+        raise Invalid("Файл образа - полный путь")
+    return file
 
 
-def image_id(folder: Path) -> str:
-    """Источник «образ» в запросах плана и запуска: постоянный для папки."""
-    key = os.path.normcase(os.path.abspath(str(folder)))
+def image_id(path: Path) -> str:
+    """Источник «образ» в запросах плана и запуска: постоянный для файла."""
+    key = os.path.normcase(os.path.abspath(str(path)))
     return "image:" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
-def check_folder(path: Any, owner: Any) -> dict[str, Any]:
-    """Годится ли папка для нового образа: новая или пустая. Ответ для окна."""
-    folder = folder_path(path)
+def check_file(path: Any, owner: Any) -> dict[str, Any]:
+    """Годится ли путь для нового образа: нового файла нет или там прежний образ (он будет заменён)."""
+    file = image_path(path)
     with session_user.as_user(owner):
-        if (folder / MANIFEST).is_file():
-            return {"ok": False, "exists": True, "image": True,
-                    "reason": "В папке уже есть образ: выберите пустую или новую папку"}
-        if folder.exists() and not folder.is_dir():
-            return {"ok": False, "exists": True, "image": False, "reason": "Это файл, а не папка"}
-        if folder.is_dir() and any(folder.iterdir()):
+        is_dir = file.is_dir()
+        exists = file.exists()
+        parent = next((p for p in file.parents if p.exists()), None)
+        parent_ok = parent is None or parent.is_dir()
+    if is_dir:
+        return {"ok": False, "exists": True, "image": False, "reason": "Это папка: укажите имя файла образа"}
+    if exists:
+        try:
+            read_manifest(str(file), owner)
+        except (Invalid, NotFound, OSError):
             return {"ok": False, "exists": True, "image": False,
-                    "reason": "Папка не пуста: выберите пустую или новую папку"}
-        return {"ok": True, "exists": folder.is_dir(), "image": False, "reason": ""}
-
-
-def prepare_folder(path: Any, owner: Any) -> tuple[Path, bool]:
-    """Папка нового образа (создаётся при необходимости); ответ - (папка, создана ли)."""
-    folder = folder_path(path)
-    state = check_folder(path, owner)
-    if not state["ok"]:
-        raise Invalid(state["reason"])
-    with session_user.as_user(owner):
-        created = not folder.exists()
-        folder.mkdir(parents=True, exist_ok=True)
-    return folder, created
+                    "reason": "Файл уже есть и это не образ: выберите другое имя"}
+        return {"ok": True, "exists": True, "image": True, "reason": ""}
+    if not parent_ok:
+        return {"ok": False, "exists": False, "image": False, "reason": f"{parent} - файл, а не папка"}
+    return {"ok": True, "exists": False, "image": False, "reason": ""}
 
 
 def stream_name(index: int, part: dict[str, Any], fmt: str, compression: str) -> str:
-    base = _UNSAFE.sub("_", os.path.basename(str(part.get("path") or part.get("key") or "part"))) or "part"
-    return f"{index:02d}-{base}.{EXTENSIONS[fmt]}{SUFFIXES[compression]}"
+    """Имя члена архива для потока раздела: только ASCII, короче предела имени tar."""
+    base = _UNSAFE.sub("_", os.path.basename(str(part.get("path") or part.get("key") or "part"))).strip("._")
+    return f"{index:02d}-{base[:60] or 'part'}.{EXTENSIONS[fmt]}{SUFFIXES[compression]}"
 
 
 def partition_record(part: dict[str, Any]) -> dict[str, Any]:
@@ -93,62 +100,210 @@ def partition_record(part: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
-def write_manifest(folder: Path, data: dict[str, Any], owner: Any) -> None:
-    text = json.dumps(data, ensure_ascii=False, indent=1)
-    with session_user.as_user(owner):
-        partial = folder / (MANIFEST + ".part")
-        with open(partial, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(partial, folder / MANIFEST)
+def _header(name: str, size: int, mtime: float) -> bytes:
+    info = tarfile.TarInfo(name)
+    info.size = size
+    info.mtime = int(mtime)
+    info.mode = 0o644
+    info.type = tarfile.REGTYPE
+    data = info.tobuf(tarfile.GNU_FORMAT, "utf-8", "strict")
+    if len(data) != BLOCK:
+        raise RemoteError(f"Имя потока в образе слишком длинное: {name}")
+    return data
 
 
-def discard(folder: Path, names: list[str], created: bool, owner: Any) -> None:
-    """Убрать файлы незаконченного образа (и папку, если её создал запуск)."""
-    with session_user.as_user(owner):
-        for name in names:
-            for path in (folder / name, folder / (name + ".part")):
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+def _padding(size: int) -> bytes:
+    return b"\0" * (-size % BLOCK)
+
+
+class ImageWriter:
+    """Файл нового образа: члены по одному (sink), затем finish(описание) или discard()."""
+
+    def __init__(self, path: Path, owner: Any) -> None:
+        self.path = path
+        self.partial = path.with_name(path.name + ".part")
+        self.owner = owner
+        self.handle = None
+        self.created: list[Path] = []
+        self.active: FileSink | None = None
+
+    def open(self) -> "ImageWriter":
+        state = check_file(str(self.path), self.owner)
+        if not state["ok"]:
+            raise Invalid(state["reason"])
         try:
-            (folder / (MANIFEST + ".part")).unlink()
-        except OSError:
-            pass
-        if created:
+            with session_user.as_user(self.owner):
+                missing = [p for p in self.path.parents if not p.exists()]
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.created = missing
+                self.handle = open(self.partial, "wb")
+        except OSError as error:
+            raise RemoteError(f"Файл образа не создан: {error}") from None
+        return self
+
+    def sink(self, name: str) -> "FileSink":
+        if self.handle is None or self.active is not None:
+            raise RemoteError("Файл образа не готов к записи раздела")
+        _header(name, 0, 0)
+        return FileSink(self, name)
+
+    def finish(self, manifest: dict[str, Any]) -> None:
+        """Описание последним членом, конец архива, fsync и переименование в имя образа."""
+        data = json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8")
+        try:
+            self.handle.write(_header(MANIFEST, len(data), time.time()) + data + _padding(len(data)))
+            self.handle.write(b"\0" * (2 * BLOCK))
+            self.handle.flush()
+            os.fsync(self.handle.fileno())
+            self.handle.close()
+            with session_user.as_user(self.owner):
+                os.replace(self.partial, self.path)
+        except OSError as error:
+            raise RemoteError(f"Запись образа: {error}") from None
+
+    def discard(self) -> None:
+        """Убрать незаконченный файл (и папки, которые создал запуск)."""
+        if self.handle is not None and not self.handle.closed:
+            self.handle.close()
+        with session_user.as_user(self.owner):
             try:
-                folder.rmdir()
+                self.partial.unlink()
             except OSError:
                 pass
+            for folder in self.created:
+                try:
+                    folder.rmdir()
+                except OSError:
+                    break
 
 
-def read_manifest(path: Any, owner: Any) -> tuple[Path, dict[str, Any]]:
-    """Папка образа и проверенное описание; NotFound - в папке нет образа."""
-    folder = folder_path(path)
-    with session_user.as_user(owner):
-        file = folder / MANIFEST
-        if not file.is_file():
-            raise NotFound(f"В папке нет образа ({MANIFEST}): {folder}")
+class FileSink:
+    """Приёмник насоса: поток раздела - член архива образа. Заголовок пишется заглушкой и
+    переписывается на месте после потока."""
+
+    def __init__(self, writer: ImageWriter, name: str) -> None:
+        self.writer = writer
+        self.name = name
+        self.handle = writer.handle
+        self.header_at = 0
+        self.digest = hashlib.sha256()
+        self.size = 0
+        self.ready = False
+        self.input_closed = False
+        self.error = ""
+        self.pending_bytes = 0
+        self.last_send = time.monotonic()
+
+    def start(self) -> "FileSink":
         try:
-            data = json.loads(file.read_text(encoding="utf-8"))
+            self.header_at = self.handle.tell()
+            self.handle.write(_header(self.name, 0, 0))
+        except OSError as error:
+            raise RemoteError(f"Запись образа: {error}") from None
+        self.writer.active = self
+        self.ready = True
+        return self
+
+    def poll(self) -> bool:
+        return False
+
+    def queue(self, data: bytes) -> None:
+        if self.error or not self.ready or not data:
+            return
+        try:
+            self.handle.write(data)
+        except OSError as error:
+            self.error = f"Запись образа: {error}"
+            return
+        self.digest.update(data)
+        self.size += len(data)
+        self.last_send = time.monotonic()
+
+    def pump_send(self) -> bool:
+        return False
+
+    def finish_input(self) -> None:
+        if self.input_closed or self.error or not self.ready:
+            return
+        try:
+            self.handle.write(_padding(self.size))
+            end = self.handle.tell()
+            self.handle.seek(self.header_at)
+            self.handle.write(_header(self.name, self.size, time.time()))
+            self.handle.seek(end)
+        except OSError as error:
+            self.error = f"Запись образа: {error}"
+            return
+        self.input_closed = True
+        self.writer.active = None
+
+    def exited(self) -> bool:
+        return self.input_closed or bool(self.error)
+
+    def result(self) -> dict[str, Any]:
+        if self.error or not self.input_closed:
+            raise RemoteError(self.error or "Запись образа не закончена")
+        return {"bytes": self.size, "sha256": self.digest.hexdigest(), "file": self.name, "warnings": []}
+
+    def error_text(self) -> str:
+        return self.error
+
+    def close(self) -> None:
+        """Незаконченный член остаётся во временном файле: запуск всё равно его удалит."""
+
+
+def _members(handle: Any, total: int) -> dict[str, tuple[int, int]]:
+    """Члены архива образа: имя -> (начало данных, размер)."""
+    out: dict[str, tuple[int, int]] = {}
+    try:
+        with tarfile.open(fileobj=handle, mode="r:") as archive:
+            for info in archive:
+                if info.isreg():
+                    if info.offset_data + info.size > total:
+                        raise Invalid(f"Файл образа обрезан: нет конца {info.name}")
+                    out[info.name] = (info.offset_data, info.size)
+    except tarfile.TarError:
+        raise Invalid("Это не образ «Клонирования разделов»") from None
+    return out
+
+
+def read_manifest(path: Any, owner: Any) -> tuple[Path, dict[str, Any], dict[str, tuple[int, int]]]:
+    """Файл образа, проверенное описание и члены архива; NotFound - файла нет."""
+    file = image_path(path)
+    with session_user.as_user(owner):
+        if not file.is_file():
+            raise NotFound(f"Нет файла образа: {file}")
+        handle = open(file, "rb")
+    with handle:
+        members = _members(handle, os.fstat(handle.fileno()).st_size)
+        if MANIFEST not in members:
+            raise Invalid("Это не образ «Клонирования разделов»: нет описания")
+        offset, size = members[MANIFEST]
+        if size > MANIFEST_MAX:
+            raise Invalid("Описание образа слишком большое")
+        handle.seek(offset)
+        try:
+            data = json.loads(handle.read(size).decode("utf-8"))
         except (OSError, ValueError) as error:
             raise Invalid(f"Описание образа не читается: {error}") from None
-        if not isinstance(data, dict) or data.get("kind") != KIND:
-            raise Invalid("Это не образ «Клонирования разделов»")
-        if data.get("format") != FORMAT:
-            raise Invalid(f"Образ другой версии ({data.get('format')}): обновите программу")
-        for disk in data.get("disks") or []:
-            for part in disk.get("partitions") or []:
-                stream = part.get("stream")
-                if stream is None:
-                    continue
-                name = str(stream.get("file") or "")
-                if (not name or "/" in name or "\\" in name or name in (".", "..")
-                        or stream.get("format") not in FORMATS or stream.get("compression") not in COMPRESSIONS):
-                    raise Invalid(f"Описание образа повреждено: раздел {part.get('key')}")
-                if not (folder / name).is_file():
-                    raise Invalid(f"Нет файла раздела {part.get('key')}: {name}")
-    return folder, data
+    if not isinstance(data, dict) or data.get("kind") != KIND:
+        raise Invalid("Это не образ «Клонирования разделов»")
+    if data.get("format") != FORMAT:
+        raise Invalid(f"Образ другой версии ({data.get('format')}): обновите программу")
+    for disk in data.get("disks") or []:
+        for part in disk.get("partitions") or []:
+            stream = part.get("stream")
+            if stream is None:
+                continue
+            name = str(stream.get("file") or "")
+            if (not name or name == MANIFEST or stream.get("format") not in FORMATS
+                    or stream.get("compression") not in COMPRESSIONS):
+                raise Invalid(f"Описание образа повреждено: раздел {part.get('key')}")
+            if name not in members:
+                raise Invalid(f"В образе нет потока раздела {part.get('key')}: {name}")
+            if members[name][1] != int(stream.get("bytes") or 0):
+                raise Invalid(f"Поток раздела {part.get('key')} в образе другого размера, чем в описании")
+    return file, data, members
 
 
 def image_inspect(data: dict[str, Any]) -> dict[str, Any]:
@@ -176,106 +331,26 @@ def image_inspect(data: dict[str, Any]) -> dict[str, Any]:
             "fstab_mounts": [], "addresses": [], "disks": disks}
 
 
-def image_summary(folder: Path, data: dict[str, Any]) -> dict[str, Any]:
+def image_summary(path: Path, data: dict[str, Any]) -> dict[str, Any]:
     parts = [p for d in data.get("disks") or [] for p in d.get("partitions") or []]
-    return {"id": image_id(folder), "path": str(folder), "name": data.get("name") or folder.name,
+    return {"id": image_id(path), "path": str(path), "name": data.get("name") or path.stem,
             "created": data.get("created"), "source": data.get("source") or {},
             "partitions": len([p for p in parts if p.get("stream")]),
             "bytes": sum(int((p.get("stream") or {}).get("bytes") or 0) for p in parts),
             "inspect": image_inspect(data)}
 
 
-class FileSink:
-    """Приёмник насоса: поток раздела в файл образа (временный `.part`, при успехе - своё имя)."""
-
-    def __init__(self, path: Path, owner: Any) -> None:
-        self.path = path
-        self.partial = path.with_name(path.name + ".part")
-        self.owner = owner
-        self.handle = None
-        self.digest = hashlib.sha256()
-        self.size = 0
-        self.ready = False
-        self.input_closed = False
-        self.error = ""
-        self.pending_bytes = 0
-        self.last_send = time.monotonic()
-
-    def start(self) -> "FileSink":
-        try:
-            with session_user.as_user(self.owner):
-                self.handle = open(self.partial, "wb")
-        except OSError as error:
-            raise RemoteError(f"Файл образа не создан: {error}") from None
-        self.ready = True
-        return self
-
-    def poll(self) -> bool:
-        return False
-
-    def queue(self, data: bytes) -> None:
-        if self.error or self.handle is None or not data:
-            return
-        try:
-            self.handle.write(data)
-        except OSError as error:
-            self.error = f"Запись образа: {error}"
-            self._drop()
-            return
-        self.digest.update(data)
-        self.size += len(data)
-        self.last_send = time.monotonic()
-
-    def pump_send(self) -> bool:
-        return False
-
-    def finish_input(self) -> None:
-        if self.input_closed or self.error or self.handle is None:
-            return
-        try:
-            self.handle.flush()
-            os.fsync(self.handle.fileno())
-            self.handle.close()
-            with session_user.as_user(self.owner):
-                os.replace(self.partial, self.path)
-        except OSError as error:
-            self.error = f"Запись образа: {error}"
-            self._drop()
-            return
-        self.input_closed = True
-
-    def exited(self) -> bool:
-        return self.input_closed or bool(self.error)
-
-    def result(self) -> dict[str, Any]:
-        if self.error or not self.input_closed:
-            raise RemoteError(self.error or "Запись образа не закончена")
-        return {"bytes": self.size, "sha256": self.digest.hexdigest(), "file": self.path.name, "warnings": []}
-
-    def error_text(self) -> str:
-        return self.error
-
-    def _drop(self) -> None:
-        if self.handle is not None and not self.handle.closed:
-            self.handle.close()
-        with session_user.as_user(self.owner):
-            try:
-                self.partial.unlink()
-            except OSError:
-                pass
-
-    def close(self) -> None:
-        if not self.input_closed:
-            self._drop()
-
-
 class FileSource:
-    """Источник насоса: файл раздела образа. Ход - в единицах занятого места раздела (scale), в конце
-    файл сверяется с контрольной суммой описания: несовпадение - ошибка источника, цели её получат."""
+    """Источник насоса: поток раздела - член архива образа (offset, size). Ход - в единицах
+    занятого места раздела (scale), в конце поток сверяется с контрольной суммой описания:
+    несовпадение - ошибка источника, цели её получат."""
 
-    def __init__(self, path: Path, owner: Any, size: int, sha256: str = "", scale: int = 0) -> None:
+    def __init__(self, path: Path, owner: Any, name: str, offset: int, size: int, sha256: str = "",
+                 scale: int = 0) -> None:
         self.path = path
         self.owner = owner
+        self.name = name
+        self.offset = max(0, int(offset))
         self.size = max(0, int(size or 0))
         self.sha256 = sha256 or ""
         self.scale = max(1, int(scale or self.size or 1))
@@ -291,6 +366,7 @@ class FileSource:
         try:
             with session_user.as_user(self.owner):
                 self.handle = open(self.path, "rb")
+            self.handle.seek(self.offset)
         except OSError as error:
             raise RemoteError(f"Файл образа не открыт: {error}") from None
         self.ready = True
@@ -303,21 +379,23 @@ class FileSource:
     def read(self, limit: int) -> bytes:
         if self.eof or self.handle is None:
             return b""
-        try:
-            data = self.handle.read(min(limit, READ))
-        except OSError as error:
-            self.failure = f"Чтение образа: {error}"
-            data = b""
+        left = self.size - self.done
+        data = b""
+        if left > 0:
+            try:
+                data = self.handle.read(min(limit, READ, left))
+            except OSError as error:
+                self.failure = f"Чтение образа: {error}"
         if data:
             self.digest.update(data)
             self.done += len(data)
             self.progress = (min(self.scale, self.done * self.scale // max(1, self.size)), self.scale)
             return data
         self.eof = True
-        if not self.failure and self.size and self.done != self.size:
-            self.failure = f"Файл образа {self.path.name} другого размера, чем в описании"
+        if not self.failure and self.done != self.size:
+            self.failure = f"Образ {self.path.name}: поток {self.name} короче, чем в описании"
         elif not self.failure and self.sha256 and self.digest.hexdigest() != self.sha256:
-            self.failure = f"Файл образа {self.path.name} повреждён: контрольная сумма не совпала"
+            self.failure = f"Образ {self.path.name}: поток {self.name} повреждён, контрольная сумма не совпала"
         self.progress = (self.scale, self.scale)
         return b""
 

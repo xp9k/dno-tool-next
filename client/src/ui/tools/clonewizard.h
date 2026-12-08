@@ -138,8 +138,10 @@ public:
     // Источник - образ; действие - сохранить образ (только с хоста).
     bool imageSource() const;
     bool saveMode() const;
-    // Итог проверки папки нового образа (ответ /clone/images/check).
-    void setSaveFolderState(bool ok, const QString &text, bool error);
+    // Итог проверки файла нового образа (ответ /clone/images/check).
+    void setSaveFileState(bool ok, const QString &text, bool error);
+    // Файл нового образа: путь поля, имя без расширения получает .dnoimg.
+    QString saveFilePath() const;
     // Запуск сохранения образа без вопросов.
     bool startSave();
 
@@ -193,7 +195,9 @@ private:
     void sourceChanged();
     void sourceModeChanged();
     void openImage(const QString &path = {});
-    void checkSaveFolder();
+    void checkSaveFile();
+    static QString imageFileFilter();
+    static QString withImageSuffix(const QString &path);
     void refreshSource();
     void updateSourceSelection();
     void refreshTargets();
@@ -250,7 +254,7 @@ private:
     HintLabel *m_saveHint = nullptr;
     QTimer *m_saveTimer = nullptr;
     QString m_imageId;
-    bool m_saveFolderOk = false;
+    bool m_saveFileOk = false;
     int m_saveCheckSeq = 0;
 
     QSplitter *m_targetSplitter = nullptr;
