@@ -272,7 +272,7 @@ ext2, xfs: копии с жёсткими ссылками на прошлый �
 
 | Метод и путь | Тело | Ответ |
 |---|---|---|
-| `POST /clone/runs` | заголовок `X-Client-Id`; `{run_id, action, items?, source, partitions, targets, pins, allow_reboot, options}` | 202 `{"run_id", "hosts", "op"}`; без потока событий - 409, хост уже в клонировании - 409 (`busy`), анализ старше 10 минут или план не совпал - 409 (`stale`), неизвестный хост - 404, хост ноды и неверные данные - 422 |
+| `POST /clone/runs` | заголовок `X-Client-Id`; `{run_id, action, items?, source, partitions, targets, pins, allow_reboot, options}` | 202 `{"run_id", "hosts", "op"}`; без потока событий - 409, хост уже в клонировании - 409 (`busy`), анализ не обновлялся 30 минут (срок продлевается каждым обращением) или план не совпал - 409 (`stale`, у устаревшего анализа поле `hosts` - все такие хосты, окно анализирует заново только их), неизвестный хост - 404, хост ноды и неверные данные - 422 |
 | `POST /clone/plan` | `{source, partitions, targets, pins, allow_reboot}` | `{plan_hash, targets: [{iid, rows, ok_rows, reason}]}`; нет свежего анализа - 409 (`stale`) |
 | `POST /clone/images/check` | `{path}` | `{ok, exists, image, reason}` - годится ли папка для нового образа (новая или пустая) |
 | `POST /clone/images/open` | `{path}` | `{id, path, name, created, source: {name, host, hostname}, partitions, bytes, inspect}` - образ становится источником `id` (`image:<...>`) для плана и запуска, `inspect` - его разметка в виде анализа; нет образа - 404, повреждённое описание или нет файла раздела - 422 |

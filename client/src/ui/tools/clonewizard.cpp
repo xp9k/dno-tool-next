@@ -479,8 +479,9 @@ QWidget *CloneWizardDialog::buildTargetsPage()
     auto *page = new QWidget;
     auto *layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
-    auto *intro = new HintLabel(QStringLiteral("Отметьте машины-цели и нажмите «Анализировать отмеченные». "
-                                               "План раскладки строится сам; действие и точку подключения строки "
+    auto *intro = new HintLabel(QStringLiteral("Отметьте машины-цели: их разметка анализируется сама, план раскладки "
+                                               "строится по ней. «Анализировать заново» перечитывает разметку отмеченных "
+                                               "целей (после ошибки или правки дисков). Действие и точку подключения строки "
                                                "можно поменять в ячейке, контекстное меню применяет выбор ко всем целям."));
     intro->setWordWrap(true);
     layout->addWidget(intro);
@@ -494,7 +495,9 @@ QWidget *CloneWizardDialog::buildTargetsPage()
     m_targetTree = new DeviceTreeView;
     m_targetTree->setReadOnly(true);
     m_targetTree->setHeaderHidden(false);
-    m_analyze = new QPushButton(QStringLiteral("Анализировать отмеченные"));
+    m_analyze = new QPushButton(QStringLiteral("Анализировать заново"));
+    m_analyze->setToolTip(QStringLiteral("Заново получить разметку всех отмеченных целей. Новые цели анализируются сами, "
+                                         "уже проанализированные повторно не опрашиваются"));
     m_analyze->setIcon(icons::icon(QStringLiteral("scan_analyze")));
     m_analyze->setProperty("dnoIconKey", QStringLiteral("scan_analyze"));
     leftLayout->addWidget(m_targetSearch);
@@ -910,7 +913,7 @@ bool CloneWizardDialog::canGoNext() const
     const auto planReady = [this] {
         if (m_plan.hash.isEmpty())
             return false;
-        const QStringList targets = targetIids();
+        const QStringList targets = plannedTargetIids();
         if (targets.isEmpty() || targets.size() != m_plan.targets.size())
             return false;
         bool any = false;
@@ -1258,6 +1261,13 @@ QStringList CloneWizardDialog::targetIids() const
     return out;
 }
 
+QStringList CloneWizardDialog::plannedTargetIids() const
+{
+    QStringList out = targetIids();
+    out.removeIf([this](const QString &iid) { return m_inspectErrors.contains(iid); });
+    return out;
+}
+
 void CloneWizardDialog::setTargetStatus(const QString &iid, int part, const QString &text, const QString &, bool)
 {
     // Ход анализа (очередь, этап) - временный текст; ошибки, итоги анализа и плана берутся из данных окна.
@@ -1322,13 +1332,14 @@ void CloneWizardDialog::describeTarget(const QString &iid, QString *monitor, int
         *badge = ErrorBadge;
         *error = true;
         lines->append(QStringLiteral("Анализ не удался: %1").arg(m_inspectErrors.value(iid)));
+        lines->append(QStringLiteral("Цель пропускается: в план и перенос она не входит"));
         lines->append(QStringLiteral("Проверьте, что хост включён, вход по SSH и права root или sudo, затем нажмите "
-                                     "«Анализировать отмеченные»"));
+                                     "«Анализировать заново»"));
         return;
     }
     if (analysis.isEmpty()) {
-        *badge = QuestionBadge;
-        lines->append(QStringLiteral("Нужен анализ разметки: нажмите «Анализировать отмеченные»"));
+        *badge = QueuedBadge;
+        lines->append(QStringLiteral("Ждёт анализа разметки"));
         return;
     }
     *monitor = QStringLiteral("online");
@@ -1443,7 +1454,7 @@ QJsonObject CloneWizardDialog::selectionBody() const
             item.insert(QStringLiteral("swap"), true);
         partitions.append(item);
     }
-    const QStringList targets = targetIids();
+    const QStringList targets = plannedTargetIids();
     QJsonObject pins;
     for (const QString &iid : targets) {
         const QHash<QString, QString> own = m_pins.value(iid);
@@ -1480,10 +1491,24 @@ void CloneWizardDialog::requestPlan()
         missing = QStringLiteral("Выберите источник и разделы");
     else if (targets.isEmpty())
         missing = QStringLiteral("Отметьте цели");
+    // Анализируются только цели без анализа: уже проанализированные повторно не опрашиваются.
+    // Цели с ошибкой анализа сами не повторяются (иначе недоступный хост опрашивался бы по кругу).
+    QStringList fresh;
+    int failed = 0;
     for (const QString &iid : targets) {
-        if (missing.isEmpty() && !m_inspects.contains(iid))
-            missing = QStringLiteral("Проанализируйте отмеченные цели");
+        if (m_inspectErrors.contains(iid))
+            ++failed;
+        else if (!m_inspects.contains(iid))
+            fresh.append(iid);
     }
+    if (missing.isEmpty() && !fresh.isEmpty()) {
+        if (!m_running && m_stack->currentIndex() == TargetsPage && startInspect(fresh, QStringLiteral("targets")))
+            return;
+        // Идёт другой запуск: анализ начнётся после него (onFinished снова строит план).
+        missing = QStringLiteral("Цели ждут анализа разметки");
+    }
+    if (missing.isEmpty() && failed == targets.size())
+        missing = QStringLiteral("Анализ отмеченных целей не удался: проверьте хосты и нажмите «Анализировать заново»");
     if (!missing.isEmpty()) {
         ++m_planSeq;
         m_plan = {};
@@ -1498,6 +1523,26 @@ void CloneWizardDialog::requestPlan()
                           [this, seq](const ApiResult &result) {
                               if (seq != m_planSeq)
                                   return;
+                              if (!result.ok && result.code == QLatin1String("stale") && !m_running) {
+                                  // Ядро забыло анализ части хостов (срок хранения): заново только их.
+                                  // Повтор - только если хост был проанализирован у окна, иначе по кругу.
+                                  bool source = false;
+                                  bool dropped = false;
+                                  for (const QJsonValue &value : result.extra.value(QStringLiteral("hosts")).toArray()) {
+                                      const QString iid = value.toString();
+                                      if (iid == sourceIid())
+                                          source = m_inspects.remove(iid) > 0;
+                                      else
+                                          dropped = m_inspects.remove(iid) > 0 || dropped;
+                                  }
+                                  // После анализа источника onFinished снова строит план, а он доанализирует цели.
+                                  if (source && startInspect({sourceIid()}, QStringLiteral("source")))
+                                      return;
+                                  if (dropped) {
+                                      requestPlan();
+                                      return;
+                                  }
+                              }
                               if (!result.ok) {
                                   m_plan = {};
                                   m_planError = result.message;
@@ -1522,7 +1567,10 @@ void CloneWizardDialog::applyPlan(const QJsonObject &plan)
     int ready = 0;
     for (const ClonePlanTarget &target : std::as_const(m_plan.targets))
         ready += target.okRows > 0 ? 1 : 0;
-    m_status->setText(QStringLiteral("План готов: целей с переносом %1 из %2").arg(ready).arg(m_plan.targets.size()));
+    QString text = QStringLiteral("План готов: целей с переносом %1 из %2").arg(ready).arg(m_plan.targets.size());
+    if (const qsizetype failed = targetIids().size() - plannedTargetIids().size(); failed > 0)
+        text += QStringLiteral("; пропущено без анализа: %1").arg(failed);
+    m_status->setText(text);
     refreshTargets();
     refreshPlanView();
     refreshSummary();
@@ -1750,6 +1798,14 @@ void CloneWizardDialog::refreshSummary()
                        .arg(hostName(sourceIid()).toHtmlEscaped())
                        .arg(m_selected.size())
                        .arg(m_plan.targets.size());
+    QStringList skipped;
+    for (const QString &iid : targetIids()) {
+        if (m_inspectErrors.contains(iid))
+            skipped.append(hostName(iid));
+    }
+    if (!skipped.isEmpty())
+        html += QStringLiteral("<p><span style='color:#d93025'>Пропускаются (анализ не удался): %1</span></p>")
+                    .arg(skipped.join(QStringLiteral(", ")).toHtmlEscaped());
     int destroyed = 0;
     for (const ClonePlanTarget &target : std::as_const(m_plan.targets)) {
         html += QStringLiteral("<p><b>%1</b>").arg(hostName(target.iid).toHtmlEscaped());
@@ -1863,7 +1919,7 @@ bool CloneWizardDialog::startInspect(const QStringList &iids, const QString &rol
 
 bool CloneWizardDialog::startRun(const QString &action)
 {
-    if (m_running || m_plan.hash.isEmpty() || targetIids().isEmpty())
+    if (m_running || m_plan.hash.isEmpty() || plannedTargetIids().isEmpty())
         return false;
     QJsonObject body = selectionBody();
     body.insert(QStringLiteral("run_id"), QUuid::createUuid().toString(QUuid::Id128));
@@ -1876,7 +1932,10 @@ bool CloneWizardDialog::startRun(const QString &action)
     buildRunTree();
     m_runProgress->setValue(0);
     const QString title = action == QLatin1String("clone") ? QStringLiteral("Клонирование") : QStringLiteral("Проверка без изменений");
-    m_log->appendPlainText(QStringLiteral("--- %1: целей %2").arg(title).arg(targetIids().size()));
+    QString head = QStringLiteral("--- %1: целей %2").arg(title).arg(plannedTargetIids().size());
+    if (const qsizetype failed = targetIids().size() - plannedTargetIids().size(); failed > 0)
+        head += QStringLiteral(", пропущено без анализа: %1").arg(failed);
+    m_log->appendPlainText(head);
     m_runStatus->setText(title + QStringLiteral("…"));
     m_status->setText(title + QStringLiteral("…"));
     setRunning(true);
@@ -2171,6 +2230,8 @@ void CloneWizardDialog::onFinished(const QJsonObject &data)
             refreshSource();
             if (sourceIid() != m_shownSource)
                 m_sourceTimer->start();
+            else if (m_stack->currentIndex() == TargetsPage)
+                m_planTimer->start();
         } else {
             refreshTargets();
             requestPlan();

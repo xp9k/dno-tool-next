@@ -1,7 +1,8 @@
 """Запуски инструмента «Клонирование разделов» для окон.
 
 Действия:
-- inspect - анализ разметки хостов (источник или цели), результат хранится в ядре INSPECT_TTL секунд;
+- inspect - анализ разметки хостов (источник или цели), результат хранится в ядре INSPECT_TTL секунд
+  с последнего обращения;
 - dry_run - проверка без изменений: свежий анализ целей, сверка с планом, команды разметки в журнал;
 - clone - перенос: цели волнами по options.parallel (1, 2, 4, 8, 16), в волне разметка целей,
   затем поток каждого раздела источника сразу на все цели волны, затем fstab целей;
@@ -56,7 +57,7 @@ PARALLEL_MAX = 32
 SCREEN_DELAY = 20
 COMPRESSION = ("auto", "off")
 FLUSH_INTERVAL = 0.05
-INSPECT_TTL = 600.0
+INSPECT_TTL = 1800.0
 LEASE_TTL = 7200
 KEY_HOURS = 3
 CLIENT_GRACE = 60.0
@@ -66,10 +67,20 @@ REBOOT_POLL = 5.0
 GUARD_NOTE = "страховка на цели вернёт fstab и initramfs через 30 минут после загрузки"
 RUN_ID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
 class Stale(CoreError):
-    """Анализ или план устарел: окно должно повторить анализ или пересчитать план."""
+    """Анализ или план устарел: окно должно повторить анализ или пересчитать план.
+
+    `hosts` - хосты, чей анализ устарел или не выполнялся: окно анализирует заново только их.
+    """
 
     code = "stale"
     status = 409
+
+    def __init__(self, message: str, hosts: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.hosts = list(hosts or [])
+
+    def details(self) -> dict:
+        return {"hosts": self.hosts} if self.hosts else {}
 
 
 LABELS = {"inspect": "Анализ разметки", "dry_run": "Проверка клонирования", "clone": "Клонирование разделов",
@@ -176,11 +187,28 @@ class CloneService:
             if opened is None:
                 raise Stale("Образ не открыт: откройте его заново")
             return images.image_inspect(opened[1])
+        return self._inspections_of([iid])[iid]
+
+    def _inspections_of(self, iids: list[str]) -> dict[str, dict[str, Any]]:
+        """Анализы хостов; срок отсчитывается от последнего обращения, пока окно строит план.
+
+        Перед изменениями запуск всё равно анализирует хосты заново и сверяет с планом, поэтому
+        продление срока безопасно. Устаревшие перечисляются все сразу.
+        """
+        now = time.monotonic()
+        out: dict[str, dict[str, Any]] = {}
+        stale: list[str] = []
         with self._lock:
-            entry = self._inspections.get(iid)
-        if entry is None or time.monotonic() - entry[0] > INSPECT_TTL:
-            raise Stale("Анализ разметки устарел или не выполнялся: повторите анализ")
-        return entry[1]
+            for iid in iids:
+                entry = self._inspections.get(iid)
+                if entry is None or now - entry[0] > INSPECT_TTL:
+                    stale.append(iid)
+                    continue
+                self._inspections[iid] = (now, entry[1])
+                out[iid] = entry[1]
+        if stale:
+            raise Stale("Анализ разметки устарел или не выполнялся: повторите анализ", stale)
+        return out
 
     # ------------------------------------------------------------------ образы
 
@@ -242,6 +270,9 @@ class CloneService:
         return self._compute(*self._selection(body))[0]
 
     def _compute(self, source: str, partitions, targets, pins, allow_reboot: bool = False):
+        if not (isinstance(source, str) and source.startswith("image:")):
+            # Источник и цели проверяются вместе: окно узнаёт сразу все устаревшие анализы.
+            self._inspections_of([source, *targets])
         source_inspect = self.inspection(source)
         try:
             sources = planner.source_rows(source_inspect, partitions)

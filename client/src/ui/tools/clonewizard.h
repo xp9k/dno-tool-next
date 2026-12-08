@@ -147,6 +147,8 @@ public:
     QStringList selectedPartitions() const;
     void setPartitionSelected(const QString &key, bool selected);
     QStringList targetIids() const;
+    // Отмеченные цели без ошибки анализа: по ним строится план и идёт запуск (недоступные пропускаются).
+    QStringList plannedTargetIids() const;
     QJsonObject selectionBody() const;
     QJsonObject optionsBody() const;
     QHash<QString, QHash<QString, QString>> pins() const { return m_pins; }
