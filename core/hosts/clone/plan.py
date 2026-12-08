@@ -250,6 +250,9 @@ def plan_target(sources: list[dict[str, Any]], target: dict[str, Any],
     pins = pins or {}
     tools = target.get("tools") or {}
     fstab_mounts = set(target.get("fstab_mounts") or [])
+    # Строки fstab цели без устройства (UUID пересоздан прежним неудачным переносом): точка источника,
+    # которой такая строка принадлежит, достаётся разделу, который её заменяет или создаёт.
+    stale = {e["file"]: e for e in target.get("fstab_stale") or [] if isinstance(e, dict) and e.get("file")}
     disks = {disk["path"]: disk for disk in target.get("disks") or []}
     state = _State(regions=[_Region(disk["path"], int(r["start"]), int(r["start"]), int(r["size"]),
                                     bool(disk.get("new_table")))
@@ -260,7 +263,7 @@ def plan_target(sources: list[dict[str, Any]], target: dict[str, Any],
     order = sorted(sources, key=lambda s: (s["key"] not in pins, -min_size(s)))
     for source in order:
         rows[source["key"]] = _plan_row(source, target, pins.get(source["key"]), state, parts, disks,
-                                        tools, fstab_mounts, allow_reboot)
+                                        tools, fstab_mounts, allow_reboot, stale)
     _place_shrunk(rows, parts, state)
     result = []
     for source in sources:
@@ -272,8 +275,13 @@ def plan_target(sources: list[dict[str, Any]], target: dict[str, Any],
     return result
 
 
+def _stale_text(line: dict, device: str) -> str:
+    return (f"Строка /etc/fstab цели для {line['file']} ведёт на раздел, которого нет ({line['spec']}): "
+            f"после переноса она будет указывать на {device}")
+
+
 def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mounts,
-              allow_reboot=False) -> dict[str, Any]:
+              allow_reboot=False, stale=None) -> dict[str, Any]:
     need = min_size(source)
     desired = max(need, mib_up(source["size"]))
     image = bool(source.get("image"))
@@ -285,6 +293,7 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
         "swap": source["kind"] == "swap", "role": source.get("role") or "data",
         "unmount": [], "hide": [], "reboot": False, "offline": False, "image": image, "part_type": "",
         "keep_uuid": False, "shrink": "", "shrink_fstype": "", "shrink_unmount": [], "target_fstype": "",
+        "fstab_mount": "",
     }
     blocked = _stream_reason(source, tools)
     if blocked:
@@ -297,10 +306,19 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
     no_mkfs = f"На цели нет {tool.replace('_', '.')}" if not image and tools and tool and not tools.get(tool) else ""
     replace_parts = [] if no_mkfs else parts
     regions = [] if no_mkfs else state.regions
+    stale_line = (stale or {}).get(source["mount"]) if source["mount"] and source["kind"] != "swap" else None
     default_mount = source["mount"] if source["mount"] and source["mount"] not in SYSTEM_MOUNTS \
-        and source["mount"] not in fstab_mounts else ""
+        and (source["mount"] not in fstab_mounts or stale_line) else ""
     if source["kind"] == "swap" or image:
         default_mount = ""
+    # Раздел цели без точки, который, видимо, и был этой точкой: единственный подходящий по ФС и размеру.
+    stale_part = ""
+    if stale_line:
+        orphans = [part for disk, part in replace_parts
+                   if not _replaceable(disk, part) and not part.get("fstab_mount") and part["path"] not in state.used_parts
+                   and (part.get("fstype") or "") in ("", stale_line.get("vfstype") or "")
+                   and int(part.get("size") or 0) >= need]
+        stale_part = orphans[0]["path"] if len(orphans) == 1 else ""
     choices: list[dict[str, Any]] = []
     auto = None
     # 1. Замена раздела цели.
@@ -346,7 +364,7 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
         value = f"replace:{part['path']}"
         choices.append({"value": value, "enabled": True, "reason": "",
                         "text": f"Заменить {_part_text(part)}"})
-        if auto is None and _matches(source, part):
+        if auto is None and (_matches(source, part) or part["path"] == stale_part):
             auto = value
     # 2. Свободные области.
     for region in regions:
@@ -441,13 +459,19 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
         row.update(action="replace", device=ref, disk=disk["path"], start=int(part.get("start") or 0),
                    size=int(part.get("size") or 0), number=int(part.get("number") or 0),
                    old_uuid=part.get("uuid") or "",
-                   target_mount=part.get("fstab_mount") or (mounts[0] if mounts else ""))
+                   target_mount=part.get("fstab_mount") or (mounts[0] if mounts else ""),
+                   fstab_mount=part.get("fstab_mount") or "")
+        if stale_line and not part.get("fstab_mount") and not mounts:
+            row.update(target_mount=stale_line["file"], fstab_mount=stale_line["file"])
+            row["warnings"].append(_stale_text(stale_line, ref))
         if part.get("fstype"):
             row["warnings"].append(f"Данные {part['path']} ({part.get('fstype')}) будут уничтожены")
         points = set(mounts) | ({part["fstab_mount"]} if part.get("fstab_mount") else set())
         efi = part.get("role") == "efi" or str(part.get("parttype") or "").lower() == ESP_GUID
+        # Новая ФС получает прежний UUID раздела (если формат подходит): на него ссылается fstab цели,
+        # и он остаётся верным даже после неудачного переноса.
+        row["keep_uuid"] = bool(part.get("uuid"))
         if efi and source["fstype"] == "vfat" and not image:
-            row["keep_uuid"] = True
             row["warnings"].append("Загрузчик цели в разделе EFI заменится содержимым источника "
                                    "(номер тома и записи загрузки прошивки сохранятся)")
         elif "/boot" in points:
@@ -489,6 +513,8 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
                                    "данные помещаются")
         row.update(action="free", disk=disk_path, start=region.start, size=size, new_table=region.new_table,
                    mount=default_mount)
+        if stale_line and default_mount:
+            row["warnings"].append(_stale_text(stale_line, "новый раздел"))
         region.start += size
         region.size -= size
         if region.new_table:
@@ -512,6 +538,8 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
         state.shrink[ref] = state.shrink.get(ref, 0) + size
         row.update(action="shrink", disk=sdisk["path"], size=size, mount=default_mount, shrink=ref,
                    shrink_fstype=spart.get("fstype") or "")
+        if stale_line and default_mount:
+            row["warnings"].append(_stale_text(stale_line, "новый раздел"))
         row["part_type"] = _image_type(source, sdisk) if image else ""
         title = "Системный раздел" if spart.get("system") else "Раздел"
         row["warnings"].append(f"{title} {ref} уменьшится на {size_text(size)}")

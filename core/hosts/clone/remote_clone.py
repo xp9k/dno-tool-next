@@ -759,6 +759,31 @@ def build_inventory(nodes, tables, mountinfo, swaps, fstab, holders=None):
     return disks
 
 
+def stale_fstab(fstab, nodes):
+    """Строки fstab, чей источник (UUID, PARTUUID, метка) не найден ни у одного устройства lsblk:
+    например UUID раздела, который пересоздал неудачный перенос."""
+    known = {"UUID": set(), "PARTUUID": set(), "LABEL": set(), "PARTLABEL": set()}
+    for node in nodes:
+        for key, field in (("UUID", "uuid"), ("PARTUUID", "partuuid"), ("LABEL", "label"), ("PARTLABEL", "partlabel")):
+            if node.get(field):
+                known[key].add(str(node[field]).lower())
+    folders = {"/dev/disk/by-uuid/": "UUID", "/dev/disk/by-partuuid/": "PARTUUID"}
+    result = []
+    for entry in parse_fstab(fstab):
+        spec = entry["spec"]
+        key, sep, value = spec.partition("=")
+        kind = key.upper() if sep and key.upper() in known else ""
+        if not kind:
+            folder = next((f for f in folders if spec.startswith(f)), "")
+            if not folder:
+                continue
+            kind, value = folders[folder], spec[len(folder):]
+        value = value.strip('"').lower()
+        if value and value not in known[kind]:
+            result.append(dict(entry))
+    return result
+
+
 def finish_partition(part):
     """Доступность и возможность сжатия по уже собранной занятости."""
     available, reason, method, warnings, swap = classify(part)
@@ -1075,8 +1100,13 @@ def inspect():
     disks = build_inventory(nodes, tables, mountinfo, read_text("/proc/swaps"), fstab, holders)
     enrich(disks, mountinfo, fstab)
     annotate_users(disks)
+    stale = stale_fstab(fstab, nodes)
     return {
         "fstab_mounts": [entry["file"] for entry in parse_fstab(fstab)],
+        "fstab_stale": stale,
+        "warnings": ["Строка /etc/fstab для %s ведёт на раздел, которого нет (%s)%s" % (
+            e["file"], e["spec"], "" if "nofail" in e["options"].split(",") or "noauto" in e["options"].split(",")
+            else ": без nofail загрузка остановится на нём") for e in stale],
         "boot_id": read_text("/proc/sys/kernel/random/boot_id").strip(),
         "hostname": read_text("/etc/hostname").strip() or os.uname()[1],
         "addresses": addresses(),
@@ -1503,15 +1533,25 @@ def safe_label(value, limit, upper=False):
     return text.upper() if upper else text
 
 
+# UUID файловой системы Linux (ext, xfs, btrfs, swap, LUKS); у vfat - номер тома XXXX-XXXX.
+UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+
+
 def mkfs_command(device, fstype, label, size, swap=False, uuid=""):
+    """uuid - прежний UUID заменяемого раздела: на него ссылается fstab цели, новая ФС получает его же
+    (если формат подходит к ФС), и fstab остаётся верным даже после неудачного переноса."""
+    keep = uuid if UUID_RE.match(uuid or "") else ""
     if swap:
-        return ["mkswap"] + (["-L", safe_label(label, 15)] if label else []) + [device]
+        return ["mkswap"] + (["-U", keep] if keep else []) + (["-L", safe_label(label, 15)] if label else []) + [device]
     if fstype in ("ext2", "ext3", "ext4"):
-        return ["mkfs." + fstype, "-F", "-q"] + (["-L", safe_label(label, 16)] if label else []) + [device]
+        return (["mkfs." + fstype, "-F", "-q"] + (["-U", keep] if keep else [])
+                + (["-L", safe_label(label, 16)] if label else []) + [device])
     if fstype == "xfs":
-        return ["mkfs.xfs", "-f", "-q"] + (["-L", safe_label(label, 12)] if label else []) + [device]
+        return (["mkfs.xfs", "-f", "-q"] + (["-m", "uuid=" + keep] if keep else [])
+                + (["-L", safe_label(label, 12)] if label else []) + [device])
     if fstype == "btrfs":
-        return ["mkfs.btrfs", "-f", "-q"] + (["-L", safe_label(label, 255)] if label else []) + [device]
+        return (["mkfs.btrfs", "-f", "-q"] + (["-U", keep] if keep else [])
+                + (["-L", safe_label(label, 255)] if label else []) + [device])
     if fstype == "vfat":
         bits = "32" if size >= 64 * MIB else "16"
         tool = "mkfs.fat" if which("mkfs.fat") and not which("mkfs.vfat") else "mkfs.vfat"
@@ -1540,6 +1580,43 @@ def parse_blkid(text, device):
 def blkid(device):
     result = run(["blkid", "-c", "/dev/null", "-o", "export", device], timeout=60, check=False)
     return parse_blkid(result.stdout, device)
+
+
+# Смена UUID готовой ФС (после приёма образа раздела): команды по типу из blkid.
+SET_UUID = {
+    "ext2": [["tune2fs", "-U", "{uuid}", "{device}"]],
+    "ext3": [["tune2fs", "-U", "{uuid}", "{device}"]],
+    "ext4": [["tune2fs", "-U", "{uuid}", "{device}"]],
+    "xfs": [["xfs_admin", "-U", "{uuid}", "{device}"]],
+    "btrfs": [["btrfstune", "-f", "-U", "{uuid}", "{device}"]],
+    "swap": [["swaplabel", "-U", "{uuid}", "{device}"]],
+    "crypto_LUKS": [["cryptsetup", "luksUUID", "-q", "--uuid", "{uuid}", "{device}"]],
+}
+
+
+def set_fs_uuid(device, uuid):
+    """Вернуть разделу после образа прежний UUID цели (на него ссылается её fstab). Ответ - предупреждение
+    или пустая строка; без смены строка fstab цели получит новый UUID при правке."""
+    info = blkid(device)
+    fstype, current = info.get("fstype") or "", info.get("uuid") or ""
+    if not uuid or not UUID_RE.match(uuid) or current.lower() == uuid.lower() or fstype not in SET_UUID:
+        return ""
+    commands = SET_UUID[fstype]
+    if not all(which(command[0]) for command in commands):
+        return "%s: нет %s, UUID раздела новый" % (device, commands[0][0])
+    if fstype.startswith("ext"):
+        # tune2fs меняет UUID только у проверенной ФС.
+        result = run(["e2fsck", "-f", "-p", device], timeout=3600, check=False)
+        if result.returncode >= 4:
+            return "%s: e2fsck перед сменой UUID завершился с кодом %d, UUID раздела новый" % (device, result.returncode)
+    for command in commands:
+        result = run([part.format(uuid=uuid, device=device) for part in command], timeout=3600, check=False)
+        if result.returncode != 0:
+            tail = (result.stderr or result.stdout or "").strip().splitlines()
+            return "%s: прежний UUID не установлен (%s), UUID раздела новый" % (device, tail[-1] if tail else
+                                                                                "код %d" % result.returncode)
+    settle()
+    return ""
 
 
 def settle():
@@ -2720,8 +2797,12 @@ def receive_image(params, stdin_fd=0):
         if not ok:
             run(["wipefs", "-a", device], timeout=120, check=False)
     settle()
+    warnings = []
+    note = set_fs_uuid(device, params.get("keep_uuid") or "")
+    if note:
+        warnings.append(note)
     info = blkid(device)
-    return {"key": params.get("key"), "device": device, "bytes": total, "warnings": [], "uuid": info["uuid"],
+    return {"key": params.get("key"), "device": device, "bytes": total, "warnings": warnings, "uuid": info["uuid"],
             "partuuid": info["partuuid"]}
 
 
@@ -3006,30 +3087,96 @@ def fstab_options(fstype):
     return "defaults,nofail", "0 2"
 
 
-def update_target_fstab(text, replace, append, swaps):
-    """Правка fstab цели: замены разделов, новые точки монтирования, swap. Ответ: (текст, предупреждения)."""
+def resolve_spec(spec):
+    """Устройство (настоящий путь) источника строки fstab: "" - устройства нет, None - источник не
+    устройство (tmpfs, сетевой ресурс, bind)."""
+    kinds = (("UUID=", "by-uuid", "-U"), ("PARTUUID=", "by-partuuid", "-t"), ("LABEL=", "by-label", "-L"))
+    for prefix, folder, flag in kinds:
+        if spec[:len(prefix)].upper() == prefix:
+            value = spec[len(prefix):].strip('"')
+            if not value:
+                return ""
+            for name in (value, value.lower(), value.upper()):
+                path = "/dev/disk/%s/%s" % (folder, name)
+                if os.path.exists(path):
+                    return os.path.realpath(path)
+            if not which("blkid"):
+                return ""
+            args = ["blkid", "-c", "/dev/null", flag, "PARTUUID=" + value if flag == "-t" else value]
+            if flag == "-t":
+                args += ["-o", "device"]
+            result = run(args, timeout=30, check=False)
+            lines = (result.stdout or "").split()
+            return os.path.realpath(lines[0]) if result.returncode == 0 and lines else ""
+    if spec.startswith("/dev/"):
+        return os.path.realpath(spec) if os.path.exists(spec) else ""
+    return None
+
+
+def fstab_spec_exists(spec):
+    """Есть ли на хосте устройство источника строки fstab; источники не устройств (tmpfs, сеть) - есть."""
+    return resolve_spec(spec) != ""
+
+
+def _real(path):
+    """Настоящий путь устройства (ссылки /dev/disk/... и /dev/mapper раскрываются)."""
+    return os.path.realpath(path) if path and os.path.exists(path) else (path or "")
+
+
+def update_target_fstab(text, replace, append, swaps, resolve=None):
+    """Правка fstab цели: замены разделов, новые точки монтирования, swap. Ответ: (текст, предупреждения).
+
+    Строка заменённого раздела ищется по его прежнему UUID или устройству, затем по источнику, который
+    и так ведёт на этот раздел (PARTUUID, метка), а если нет и такой - по точке монтирования item["mount"]
+    (точка раздела на цели) или item["source_mount"] (точка у источника), когда источник этой строки на
+    хосте не найден: UUID раздела, который прежний неудачный перенос уже пересоздал. Иначе раздел остался
+    бы без строки и не подключался. Новая точка (append) занимает строку той же точки, если её устройства
+    нет. Точку, к которой привязан раздел, функция пишет в item["bound"] (по ней finalize проверяет
+    итог). resolve(spec) - устройство источника строки, как у resolve_spec (для тестов)."""
+    resolve = resolve or resolve_spec
     warnings = []
     lines = text.splitlines(True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
     mounts = set(entry["file"] for entry in parse_fstab(text))
+
+    def stale_lines(mount):
+        same = [index for index, line in enumerate(lines) if fstab_line_file(line) == mount]
+        return same, [index for index in same if resolve(fstab_line_spec(lines[index])) == ""]
+
     for item in replace or []:
+        item.pop("bound", None)
         olds = set()
         if item.get("old_uuid"):
             olds |= {"UUID=" + item["old_uuid"].lower(), "/dev/disk/by-uuid/" + item["old_uuid"].lower()}
         if item.get("device"):
             olds.add(item["device"])
-        for index, line in enumerate(lines):
-            match = re.match(r"^(\s*)(\S+)(\s+)(\S+)(\s+)(\S+)(.*)$", line, re.S)
-            if not match or match.group(2).startswith("#"):
+        found = [index for index, line in enumerate(lines) if fstab_norm_line(line) in olds]
+        device = _real(item.get("device"))
+        if not found and device:
+            # PARTUUID и метка раздела переживают замену ФС: строка верна и без правки.
+            same = [index for index, line in enumerate(lines)
+                    if fstab_line_spec(line) and resolve(fstab_line_spec(line)) == device]
+            if same:
+                item["bound"] = fstab_line_file(lines[same[0]])
                 continue
-            spec = match.group(2)
-            norm = spec
-            if spec[:5].upper() == "UUID=":
-                norm = "UUID=" + spec[5:].lower()
-            elif spec.startswith("/dev/disk/by-uuid/"):
-                norm = spec.lower()
-            if norm in olds:
+        if not found:
+            for mount in (item.get("mount") or "", item.get("source_mount") or ""):
+                if not mount.startswith("/"):
+                    continue
+                same, stale = stale_lines(mount)
+                if stale:
+                    found = stale[:1]
+                    warnings.append("fstab цели: строка %s ссылалась на несуществующий %s, теперь - на новый раздел"
+                                    % (mount, fstab_line_spec(lines[stale[0]])))
+                    break
+                if same and mount == item.get("mount"):
+                    break
+        if found:
+            item["bound"] = fstab_line_file(lines[found[0]])
+        for index in found:
+            match = re.match(r"^(\s*)(\S+)(\s+)(\S+)(\s+)(\S+)(.*)$", lines[index], re.S)
+            if match:
                 fstype = item.get("fstype") or match.group(6)
                 rest = match.group(7)
                 columns = re.match(r"^(\s+)(\S+)(.*)$", rest, re.S)
@@ -3052,14 +3199,23 @@ def update_target_fstab(text, replace, append, swaps):
         mount = item.get("mount") or ""
         if not mount.startswith("/") or re.search(r"\s", mount):
             continue
-        if mount in mounts:
-            warnings.append("Точка %s уже есть в fstab цели: строка не добавлена" % mount)
-            continue
+        item.pop("bound", None)
         options, tail = fstab_options(item.get("fstype"))
         compress = item.get("compress") or ""
         if item.get("fstype") == "btrfs" and compress and COMPRESS_RE.match(compress):
             options += "," + compress
-        lines.append("UUID=%s %s %s %s %s\n" % (item["uuid"], mount, item.get("fstype"), options, tail))
+        line = "UUID=%s %s %s %s %s\n" % (item["uuid"], mount, item.get("fstype"), options, tail)
+        if mount in mounts:
+            _same, stale = stale_lines(mount)
+            if not stale:
+                warnings.append("Точка %s уже есть в fstab цели: строка не добавлена" % mount)
+                continue
+            warnings.append("fstab цели: строка %s ссылалась на несуществующий %s, теперь - на новый раздел"
+                            % (mount, fstab_line_spec(lines[stale[0]])))
+            lines[stale[0]] = line
+        else:
+            lines.append(line)
+        item["bound"] = mount
         mounts.add(mount)
     for item in swaps or []:
         lines.append("UUID=%s none swap defaults,nofail 0 0\n" % item["uuid"])
@@ -3099,6 +3255,23 @@ def fstab_norm(spec):
     if spec.startswith("/dev/disk/by-uuid/"):
         return spec.lower()
     return spec
+
+
+def fstab_line_spec(line):
+    """Источник строки fstab ("" у комментариев и пустых строк)."""
+    bits = line.split()
+    return bits[0] if len(bits) >= 2 and not bits[0].startswith("#") else ""
+
+
+def fstab_line_file(line):
+    """Точка монтирования строки fstab ("" у комментариев и пустых строк)."""
+    bits = line.split()
+    return _unescape(bits[1]) if len(bits) >= 2 and not bits[0].startswith("#") else ""
+
+
+def fstab_norm_line(line):
+    spec = fstab_line_spec(line)
+    return fstab_norm(spec) if spec else ""
 
 
 def fstab_olds(old_uuid, device):
@@ -3177,8 +3350,8 @@ def mounted_targets():
     return set(m["target"] for m in parse_mountinfo(read_text("/proc/self/mountinfo")))
 
 
-def mount_points(points, warnings):
-    """Подключить точки fstab, которые ещё не подключены."""
+def mount_points(points, warnings, failed=None):
+    """Подключить точки fstab, которые ещё не подключены; failed - точки с ошибкой mount (вместо warnings)."""
     mounted = mounted_targets()
     for point in points or []:
         if not isinstance(point, str) or not point.startswith("/") or point in mounted:
@@ -3190,16 +3363,51 @@ def mount_points(points, warnings):
         result = run(["mount", point], timeout=300, check=False)
         if result.returncode != 0:
             text = (result.stderr or result.stdout or "").strip().splitlines()
-            warnings.append("Не удалось подключить %s: %s" % (point, text[-1] if text else "ошибка mount"))
+            message = "Не удалось подключить %s: %s" % (point, text[-1] if text else "ошибка mount")
+            if failed is not None:
+                failed[point] = message
+            else:
+                warnings.append(message)
         else:
             mounted.add(point)
+
+
+def fstab_problems(text, items, failed, resolve=None):
+    """Перенесённые разделы, которые не подключатся: нет строки fstab для их точки, строка ведёт на
+    другое устройство или mount не прошёл. items: [{"mount", "uuid", "device"}], failed: {точка: текст}."""
+    resolve = resolve or resolve_spec
+    entries = parse_fstab(text)
+    problems = []
+    for item in items:
+        mount = item.get("mount") or ""
+        if not mount.startswith("/"):
+            continue
+        name = item.get("device") or ("UUID=" + item["uuid"] if item.get("uuid") else "раздел")
+        lines = [entry for entry in entries if entry["file"] == mount]
+        if not lines:
+            problems.append("%s: в /etc/fstab нет строки, %s не подключится при загрузке" % (mount, name))
+            continue
+        want = resolve("UUID=" + item["uuid"]) if item.get("uuid") else ""
+        want = want or _real(item.get("device"))
+        if not want:
+            problems.append("%s: раздел UUID=%s не найден на цели" % (mount, item.get("uuid")))
+            continue
+        if not any(resolve(entry["spec"]) == want for entry in lines):
+            problems.append("%s: строка /etc/fstab (%s) ведёт не на %s, раздел не подключится при загрузке"
+                            % (mount, lines[-1]["spec"], name))
+            continue
+        if mount in failed:
+            problems.append(failed[mount])
+    return problems
 
 
 def finalize(params):
     op = check_op(params.get("op"))
     screen_write("Настройка /etc/fstab и подключение разделов")
     original = read_text("/etc/fstab")
-    text, warnings = update_target_fstab(original, params.get("replace"), params.get("append"), params.get("swaps"))
+    replace = params.get("replace") or []
+    append = params.get("append") or []
+    text, warnings = update_target_fstab(original, replace, append, params.get("swaps"))
     for item in params.get("failed") or []:
         text, count = edit_fstab_options(text, fstab_olds(item.get("old_uuid"), item.get("device")), nofail_options)
         if count:
@@ -3216,12 +3424,20 @@ def finalize(params):
         remove_guard(op)
     for item in params.get("swaps") or []:
         run(["swapon", "UUID=" + item["uuid"]], timeout=60, check=False)
-    mount_points(params.get("mount"), warnings)
+    failed = {}
+    mount_points(params.get("mount"), warnings, failed)
+    # Итог: каждый заменённый раздел с точкой у цели (или занявший строку точки) и каждая новая точка
+    # должны быть в fstab и подключены. Иначе цель получает ошибку, а не «готово».
+    checks = [{"mount": item.get("mount") or item.get("bound"), "uuid": item.get("uuid"), "device": item.get("device")}
+              for item in replace] + [{"mount": item.get("bound"), "uuid": item.get("uuid")} for item in append]
+    problems = fstab_problems(text, checks, failed)
+    checked = set(item["mount"] for item in checks if item["mount"])
+    warnings += [message for point, message in failed.items() if point not in checked]
     # Перенос закончен (удачные разделы на месте, неудачные возвращены): резервные копии не нужны.
     drop_backups(op)
     if is_true(params.get("unlease", True)):
         unlease(op)
-    return {"op": op, "warnings": warnings, "changed": text != original}
+    return {"op": op, "warnings": warnings, "problems": problems, "changed": text != original}
 
 
 # --- Перезагрузка цели (сжатие ext, отключение точек на одну загрузку) ------------------------

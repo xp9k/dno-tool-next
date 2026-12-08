@@ -1344,6 +1344,9 @@ void CloneWizardDialog::describeTarget(const QString &iid, QString *monitor, int
     }
     *monitor = QStringLiteral("online");
     lines->append(QStringLiteral("Разметка получена: %1").arg(analysis));
+    // Предупреждения анализа цели (например, строки fstab без устройства).
+    for (const QString &warning : m_inspects.value(iid).warnings)
+        lines->append(QStringLiteral("Внимание: %1").arg(warning));
     const ClonePlanTarget *target = m_plan.target(iid);
     if (!target) {
         if (!m_planError.isEmpty()) {

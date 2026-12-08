@@ -963,7 +963,10 @@ class CloneService:
                 "compression": compression, "format": fmt, "merge": merge,
                 "subvolumes": btrfs.get("subvolumes") or [], "readonly": btrfs.get("readonly") or [],
                 "compress": btrfs.get("compress") or "", "default_subvol": "" if merge else btrfs.get("default") or "",
-                "fstab_map": {} if merge else self._fstab_map(run, host)}
+                "fstab_map": {} if merge else self._fstab_map(run, host),
+                # Образ раздела приносит UUID источника: после приёма раздел получает прежний UUID цели.
+                "keep_uuid": (row.get("old_uuid") or "") if row.get("action") == "replace" and row.get("keep_uuid")
+                and source.get("image") else ""}
 
     def _stream_format(self, run: _Run, part: dict[str, Any], hosts: list[_Host]) -> str:
         """Формат потока раздела для этих целей: образ раздела, tar или кадры btrfs (send)."""
@@ -1270,8 +1273,12 @@ class CloneService:
             if row["swap"]:
                 swaps.append({"uuid": info.get("uuid")})
             elif row["action"] == "replace":
+                # mount - точка раздела в fstab цели (по ней finalize проверяет итог), source_mount - точка
+                # у источника: строка этой точки занимается, если её устройства нет (UUID пересоздан прежним
+                # неудачным переносом).
                 item = {"old_uuid": row.get("old_uuid"), "device": row["device"], "uuid": info.get("uuid"),
-                        "fstype": row["fstype"]}
+                        "fstype": row["fstype"], "mount": row.get("fstab_mount") or "",
+                        "source_mount": (sources.get(key) or {}).get("mount") or ""}
                 # subvolid=N в строках fstab цели относились к прежнему btrfs: переводятся в пути подтомов.
                 ids = ((target_parts.get(row["device"]) or {}).get("btrfs") or {}).get("ids")
                 if row["fstype"] == "btrfs" and isinstance(ids, dict) and ids:
@@ -1304,6 +1311,10 @@ class CloneService:
             host.leased = False
             for text in reply.get("warnings") or []:
                 host.warnings.append(str(text))
+                self._log(run, host, str(text))
+            # Данные перенесены, но раздел не подключится: это ошибка цели, а не «готово».
+            for text in reply.get("problems") or []:
+                host.errors.append(str(text))
                 self._log(run, host, str(text))
         except RemoteError as error:
             host.errors.append(f"fstab: {error}")
