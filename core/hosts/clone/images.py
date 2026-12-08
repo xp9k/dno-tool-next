@@ -333,7 +333,7 @@ def image_inspect(data: dict[str, Any]) -> dict[str, Any]:
 
 def image_summary(path: Path, data: dict[str, Any]) -> dict[str, Any]:
     parts = [p for d in data.get("disks") or [] for p in d.get("partitions") or []]
-    return {"id": image_id(path), "path": str(path), "name": data.get("name") or path.stem,
+    return {"id": image_id(path), "path": str(path), "name": path.stem,
             "created": data.get("created"), "source": data.get("source") or {},
             "partitions": len([p for p in parts if p.get("stream")]),
             "bytes": sum(int((p.get("stream") or {}).get("bytes") or 0) for p in parts),

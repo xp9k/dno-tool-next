@@ -123,7 +123,6 @@ public:
     QRadioButton *imageSourceRadio() const { return m_fromImage; }
     QRadioButton *saveImageRadio() const { return m_toImage; }
     QLineEdit *savePathEdit() const { return m_savePath; }
-    QLineEdit *saveNameEdit() const { return m_saveName; }
     HintLabel *saveHint() const { return m_saveHint; }
     QLabel *status() const { return m_status; }
     QTextBrowser *summary() const { return m_summary; }
@@ -249,7 +248,6 @@ private:
     QRadioButton *m_toImage = nullptr;
     QWidget *m_saveRow = nullptr;
     QLineEdit *m_savePath = nullptr;
-    QLineEdit *m_saveName = nullptr;
     QPushButton *m_browseSave = nullptr;
     HintLabel *m_saveHint = nullptr;
     QTimer *m_saveTimer = nullptr;

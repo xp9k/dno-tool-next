@@ -349,16 +349,12 @@ QWidget *CloneWizardDialog::buildSourcePage()
     m_savePath = new QLineEdit;
     m_savePath->setPlaceholderText(QStringLiteral("Файл образа на этом компьютере (*.dnoimg)"));
     m_browseSave = new QPushButton(QStringLiteral("Обзор…"));
-    m_saveName = new QLineEdit;
-    m_saveName->setPlaceholderText(QStringLiteral("По имени файла"));
     m_saveHint = new HintLabel;
     m_saveHint->setWordWrap(true);
     saveLayout->addWidget(new QLabel(QStringLiteral("Файл образа:")), 0, 0);
     saveLayout->addWidget(m_savePath, 0, 1);
     saveLayout->addWidget(m_browseSave, 0, 2);
-    saveLayout->addWidget(new QLabel(QStringLiteral("Имя образа:")), 1, 0);
-    saveLayout->addWidget(m_saveName, 1, 1, 1, 2);
-    saveLayout->addWidget(m_saveHint, 2, 1, 1, 2);
+    saveLayout->addWidget(m_saveHint, 1, 1, 1, 2);
     saveLayout->setColumnStretch(1, 1);
     modes->addWidget(m_saveRow, 2, 0, 1, 2);
     modes->setColumnStretch(1, 1);
@@ -1982,8 +1978,7 @@ bool CloneWizardDialog::startSave()
                      {QStringLiteral("action"), QStringLiteral("save_image")},
                      {QStringLiteral("source"), sourceIid()},
                      {QStringLiteral("partitions"), selectionBody().value(QStringLiteral("partitions"))},
-                     {QStringLiteral("image"), QJsonObject{{QStringLiteral("path"), path},
-                                                            {QStringLiteral("name"), m_saveName->text().trimmed()}}},
+                     {QStringLiteral("image"), QJsonObject{{QStringLiteral("path"), path}}},
                      {QStringLiteral("options"), QJsonObject{{QStringLiteral("compression"),
                                                               m_compress->isChecked() ? QStringLiteral("auto") : QStringLiteral("off")}}}};
     m_settings->setValue(QStringLiteral("save_parent"), QFileInfo(path).absolutePath());

@@ -168,7 +168,7 @@ class _Run:
     thread: threading.Thread | None = None
     pool: TrackedThreadPoolExecutor | None = None
     finished: bool = False
-    # Образ: источник (развёртывание) - {path, data, owner, members}, приёмник (save_image) - {path, owner, name}.
+    # Образ: источник (развёртывание) - {path, data, owner, members}, приёмник (save_image) - {path, owner}.
     image: dict[str, Any] | None = None
 
 
@@ -342,7 +342,7 @@ class CloneService:
             image = None
             if source_iid.startswith("image:"):
                 image = dict(self._image_source(source_iid))
-                name = image["data"].get("name") or image["path"].stem
+                name = image["path"].stem
                 source_host = _Host(source_iid, Device(iid=source_iid, name=f"Образ {name}", host=str(image["path"])),
                                     "source")
             else:
@@ -393,10 +393,7 @@ class CloneService:
                 not isinstance(p, dict) or not isinstance(p.get("key"), str) for p in partitions):
             raise Invalid("Не выбраны разделы")
         if not isinstance(target, dict):
-            raise Invalid("image - объект {path, name}")
-        name = target.get("name") or ""
-        if not isinstance(name, str) or len(name) > 200:
-            raise Invalid("Имя образа - строка до 200 символов")
+            raise Invalid("image - объект {path}")
         source_inspect = self.inspection(source_iid)
         try:
             sources = planner.source_rows(source_inspect, partitions)
@@ -410,7 +407,7 @@ class CloneService:
         if not state["ok"]:
             raise Invalid(state["reason"])
         path = images.image_path(target.get("path"))
-        image = {"path": path, "owner": owner, "name": name.strip() or path.stem}
+        image = {"path": path, "owner": owner}
         run = _Run(client_id, run_id, "save_image", [source_host], options, source=source_host, sources=sources,
                    image=image)
         run.op = uuid.uuid4().hex[:16]
@@ -780,7 +777,7 @@ class CloneService:
                 disks.append({"path": disk.get("path"), "model": disk.get("model") or "", "size": disk.get("size"),
                               "table": disk.get("table"), "table_id": disk.get("table_id") or "",
                               "partitions": parts})
-        return {"kind": images.KIND, "format": images.FORMAT, "name": run.image["name"],
+        return {"kind": images.KIND, "format": images.FORMAT,
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "source": {"name": source.device.name or "", "host": source.device.host or "",
                            "hostname": inspect.get("hostname") or ""},
