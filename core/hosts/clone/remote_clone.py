@@ -5098,7 +5098,48 @@ def part_apply(params):
             "created": ctx["created"]}
 
 
+def seat_busy():
+    """Есть ли на экране (seat0) сеанс пользователя или экран входа. None - logind недоступен."""
+    ids = session_ids()
+    if ids is None:
+        return None
+    for sid in ids:
+        result = loginctl("show-session", sid, "--property=Seat", "--property=Class", "--property=State")
+        values = dict(line.split("=", 1) for line in (result.stdout or "").splitlines() if "=" in line)
+        if values.get("Seat") and values.get("Class") in ("user", "greeter") and values.get("State") != "closing":
+            return True
+    return False
+
+
+def restore_display(notes):
+    """Вернуть экран входа, если на экране не осталось ни сеанса, ни входа.
+
+    После завершения сеансов (отключение раздела с завершением программ) диспетчер входа с автовходом
+    не показывает ни экран входа, ни новый сеанс: экран остаётся пустым. Когда раздел подключён обратно,
+    перезапуск диспетчера возвращает экран входа (или сеанс автовхода).
+    """
+    if not which("systemctl") or unit_state("display-manager.service") != "active" or seat_busy() is not False:
+        return
+    result = run_soft(["systemctl", "restart", "display-manager.service"], 60)
+    if result.returncode == 0:
+        notes.append("Экран входа перезапущен: на экране не было ни сеанса, ни входа")
+    else:
+        notes.append("Экран входа не перезапущен: %s" % ((result.stderr or result.stdout or "").strip() or "ошибка"))
+
+
 def part_mount(params):
+    """Подключить раздел: swap - swapon, иначе по строке fstab или в заданную точку.
+
+    Пустой экран (сеансы завершены отключением этого раздела) возвращается перезапуском диспетчера входа.
+    """
+    reply = mount_partition(params)
+    reply["notes"] = []
+    if reply["point"] != "[SWAP]":
+        restore_display(reply["notes"])
+    return reply
+
+
+def mount_partition(params):
     """Подключить раздел: swap - swapon, иначе по строке fstab или в заданную точку."""
     device = str(params.get("device") or "")
     if not node_majmin(device):
