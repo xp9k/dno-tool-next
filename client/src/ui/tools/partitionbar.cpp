@@ -562,4 +562,244 @@ bool PartitionBarWidget::event(QEvent *event)
     return QWidget::event(event);
 }
 
+
+// --- Размер и место ------------------------------------------------------------------------------
+
+PartitionRangeWidget::PartitionRangeWidget(QWidget *parent) : QWidget(parent)
+{
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+}
+
+void PartitionRangeWidget::setLimits(qint64 total, qint64 minSize, qint64 maxSize, bool movable)
+{
+    m_total = std::max<qint64>(1, total);
+    m_minSize = std::clamp<qint64>(minSize, 1, m_total);
+    m_maxSize = std::clamp<qint64>(maxSize, m_minSize, m_total);
+    m_movable = movable;
+    update();
+}
+
+void PartitionRangeWidget::setRange(qint64 before, qint64 size)
+{
+    m_before = std::clamp<qint64>(before, 0, m_total);
+    m_size = std::clamp<qint64>(size, 0, m_total - m_before);
+    update();
+}
+
+void PartitionRangeWidget::setPartition(const QString &fstype, qint64 used, bool created)
+{
+    m_fstype = fstype;
+    m_used = used;
+    m_created = created;
+    update();
+}
+
+QSize PartitionRangeWidget::sizeHint() const
+{
+    return QSize(460, PartitionBarWidget::BarHeight + 22 + fontMetrics().height());
+}
+
+QSize PartitionRangeWidget::minimumSizeHint() const
+{
+    return QSize(240, sizeHint().height());
+}
+
+QRect PartitionRangeWidget::barRect() const
+{
+    return QRect(Grip + 2, 6, std::max(1, width() - 2 * (Grip + 2)), PartitionBarWidget::BarHeight + 8);
+}
+
+double PartitionRangeWidget::xOf(qint64 mib) const
+{
+    const QRect bar = barRect();
+    return bar.left() + double(mib) / double(m_total) * bar.width();
+}
+
+qint64 PartitionRangeWidget::mibAt(double x) const
+{
+    const QRect bar = barRect();
+    return qint64(std::llround((x - bar.left()) / std::max(1, bar.width()) * double(m_total)));
+}
+
+QRect PartitionRangeWidget::partitionRect() const
+{
+    const QRect bar = barRect();
+    const int left = int(std::lround(xOf(m_before)));
+    const int right = int(std::lround(xOf(m_before + m_size)));
+    return QRect(left, bar.top(), std::max(3, right - left), bar.height());
+}
+
+PartitionRangeWidget::Part PartitionRangeWidget::partAt(const QPoint &pos) const
+{
+    const QRect rect = partitionRect();
+    if (pos.y() < rect.top() - 2 || pos.y() > rect.bottom() + 2)
+        return None;
+    const bool canResize = m_minSize < m_maxSize || m_movable;
+    const int x = pos.x();
+    const int left = rect.left();
+    const int right = rect.left() + rect.width();
+    const bool nearLeft = m_movable && std::abs(x - left) <= Grip;
+    const bool nearRight = canResize && m_minSize < m_maxSize && std::abs(x - right) <= Grip;
+    if (nearLeft && nearRight)
+        return x < (left + right) / 2 ? LeftEdge : RightEdge;
+    if (nearRight)
+        return RightEdge;
+    if (nearLeft)
+        return LeftEdge;
+    if (m_movable && x > left && x < right)
+        return Body;
+    return None;
+}
+
+void PartitionRangeWidget::apply(qint64 before, qint64 size)
+{
+    size = std::clamp(size, m_minSize, m_maxSize);
+    before = std::clamp<qint64>(before, 0, std::max<qint64>(0, m_total - size));
+    if (before + size > m_total)
+        size = m_total - before;
+    if (before == m_before && size == m_size)
+        return;
+    m_before = before;
+    m_size = size;
+    update();
+    emit rangeChanged(m_before, m_size);
+}
+
+void PartitionRangeWidget::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    const QColor base = palette().color(QPalette::Base);
+    const QColor text = palette().color(QPalette::Text);
+    const QColor highlight = palette().color(QPalette::Highlight);
+    const QRect bar = barRect();
+    // Доступное место - свободное, раздел - цветом ФС, занятое - темнее.
+    painter.fillRect(bar, mix(base, text, 0.08));
+    painter.setPen(mix(text, base, 0.55));
+    painter.drawRect(bar.adjusted(0, 0, -1, -1));
+    const QRect rect = partitionRect();
+    const QColor fill = m_created ? mix(QColor(0x3c, 0xb3, 0x71), base, 0.15)
+                                  : mix(PartitionBarWidget::fsColor(m_fstype), base, 0.2);
+    painter.fillRect(rect, fill);
+    if (m_used >= 0 && m_size > 0) {
+        QRect used = rect;
+        used.setWidth(int(rect.width() * std::clamp(double(m_used) / double(m_size), 0.0, 1.0)));
+        painter.fillRect(used, mix(fill, text, 0.3));
+    }
+    painter.setPen(QPen(highlight, hasFocus() ? 2 : 1));
+    painter.drawRect(rect.adjusted(0, 0, -1, -1));
+    // Ручки краёв: те, что тянутся.
+    const auto handle = [&](int x, bool active) {
+        const QRect grip(x - 3, rect.top() + rect.height() / 4, 6, rect.height() / 2);
+        painter.fillRect(grip, active ? highlight : mix(text, base, 0.6));
+        painter.setPen(palette().color(QPalette::HighlightedText));
+        painter.drawLine(grip.center().x(), grip.top() + 3, grip.center().x(), grip.bottom() - 3);
+    };
+    if (m_movable)
+        handle(rect.left(), m_drag == LeftEdge);
+    if (m_minSize < m_maxSize)
+        handle(rect.left() + rect.width() - 1, m_drag == RightEdge);
+    const QString label = sizeText(m_size * PartitionBarWidget::Align);
+    const QRect inner = rect.adjusted(6, 0, -6, 0);
+    if (inner.width() > fontMetrics().horizontalAdvance(label)) {
+        painter.setPen(textOn(fill.darker(118)));
+        painter.drawText(inner, Qt::AlignCenter, label);
+    }
+    // Подписи места до и после раздела.
+    painter.setPen(palette().color(QPalette::WindowText));
+    const QRect captions(bar.left(), bar.bottom() + 4, bar.width(), fontMetrics().height());
+    painter.drawText(captions, Qt::AlignLeft | Qt::AlignVCenter,
+                     QStringLiteral("перед: %1").arg(sizeText(m_before * PartitionBarWidget::Align)));
+    painter.drawText(captions, Qt::AlignRight | Qt::AlignVCenter,
+                     QStringLiteral("после: %1").arg(sizeText((m_total - m_before - m_size) * PartitionBarWidget::Align)));
+}
+
+void PartitionRangeWidget::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() != Qt::LeftButton) {
+        QWidget::mousePressEvent(event);
+        return;
+    }
+    m_drag = partAt(event->position().toPoint());
+    m_pressBefore = m_before;
+    m_pressSize = m_size;
+    m_pressMib = mibAt(event->position().x());
+    update();
+}
+
+void PartitionRangeWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    const double x = event->position().x();
+    if (m_drag == None) {
+        switch (partAt(event->position().toPoint())) {
+        case LeftEdge:
+        case RightEdge:
+            setCursor(Qt::SizeHorCursor);
+            break;
+        case Body:
+            setCursor(Qt::OpenHandCursor);
+            break;
+        case None:
+            unsetCursor();
+            break;
+        }
+        return;
+    }
+    const qint64 mib = mibAt(x);
+    const qint64 end = m_pressBefore + m_pressSize;
+    if (m_drag == RightEdge) {
+        apply(m_pressBefore, std::min(mib, m_total) - m_pressBefore);
+    } else if (m_drag == LeftEdge) {
+        // Конец на месте, пока размер в пределах; иначе раздел передвигается.
+        const qint64 before = std::clamp<qint64>(mib, 0, std::max<qint64>(0, end - m_minSize));
+        const qint64 size = std::clamp(end - before, m_minSize, m_maxSize);
+        apply(end - size < before ? before : end - size, size);
+    } else {
+        setCursor(Qt::ClosedHandCursor);
+        apply(m_pressBefore + mib - m_pressMib, m_pressSize);
+    }
+    QToolTip::showText(event->globalPosition().toPoint(),
+                       QStringLiteral("Размер: %1\nСвободно перед: %2\nСвободно после: %3")
+                           .arg(sizeText(m_size * PartitionBarWidget::Align), sizeText(m_before * PartitionBarWidget::Align),
+                                sizeText((m_total - m_before - m_size) * PartitionBarWidget::Align)),
+                       this);
+}
+
+void PartitionRangeWidget::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (m_drag != None) {
+        m_drag = None;
+        QToolTip::hideText();
+        unsetCursor();
+        update();
+    }
+    QWidget::mouseReleaseEvent(event);
+}
+
+void PartitionRangeWidget::keyPressEvent(QKeyEvent *event)
+{
+    const qint64 step = (event->modifiers() & Qt::ShiftModifier) ? 1024 : 1;
+    if (event->key() == Qt::Key_Right && m_minSize < m_maxSize) {
+        apply(m_before, m_size + step);
+    } else if (event->key() == Qt::Key_Left && m_minSize < m_maxSize) {
+        apply(m_before, m_size - step);
+    } else if (event->key() == Qt::Key_Escape && m_drag != None) {
+        m_drag = None;
+        apply(m_pressBefore, m_pressSize);
+    } else {
+        QWidget::keyPressEvent(event);
+        return;
+    }
+    event->accept();
+}
+
+void PartitionRangeWidget::leaveEvent(QEvent *event)
+{
+    if (m_drag == None)
+        unsetCursor();
+    QWidget::leaveEvent(event);
+}
+
 } // namespace dno

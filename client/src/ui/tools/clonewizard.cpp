@@ -1009,6 +1009,7 @@ void CloneWizardDialog::sourceModeChanged()
     m_imagePath->setVisible(imageSource());
     m_openImage->setVisible(imageSource());
     m_saveRow->setVisible(saveMode());
+    suggestSaveFile();
     if (saveMode() && !m_savePath->text().trimmed().isEmpty() && !m_saveFileOk)
         m_saveTimer->start();
     sourceChanged();
@@ -1074,6 +1075,27 @@ QString CloneWizardDialog::withImageSuffix(const QString &path)
 {
     // Имя без расширения получает .dnoimg: иначе окно открытия образа его не покажет.
     return path.isEmpty() || !QFileInfo(path).suffix().isEmpty() ? path : path + QStringLiteral(".dnoimg");
+}
+
+void CloneWizardDialog::suggestSaveFile()
+{
+    // Имя файла по хосту, разделам и времени; имя, введённое вручную, не трогается.
+    if (!saveMode() || m_running || !m_inspects.contains(m_shownSource) || m_selected.isEmpty())
+        return;
+    const QString current = m_savePath->text().trimmed();
+    if (!current.isEmpty() && current != m_saveAuto)
+        return;
+    const CloneInspect &inspect = m_inspects[m_shownSource];
+    QList<CloneImagePart> parts;
+    for (const QString &key : selectedPartitions()) {
+        if (const ClonePartition *part = inspect.partition(key))
+            parts.append({part->path, part->fstype, part->label, part->mountpoints.value(0, part->fstabMount)});
+    }
+    const QString dir = current.isEmpty() ? m_settings->value(QStringLiteral("save_parent"), QDir::homePath()).toString()
+                                          : QFileInfo(current).absolutePath();
+    const QString host = m_names.value(m_shownSource, inspect.hostname);
+    m_saveAuto = QDir::toNativeSeparators(QDir(dir).filePath(cloneImageFileName(host, parts, QDateTime::currentDateTime())));
+    m_savePath->setText(m_saveAuto);
 }
 
 QString CloneWizardDialog::saveFilePath() const
@@ -1180,6 +1202,7 @@ void CloneWizardDialog::updateSourceSelection()
         m_sourceHint->show();
     }
     m_sourceBar->setDisks(cloneSourceBars(inspect, selected));
+    suggestSaveFile();
     if (!m_running && currentPage() == SourcePage)
         m_status->setText(m_selected.isEmpty() ? QStringLiteral("Отметьте разделы для переноса")
                                                : QStringLiteral("Выбрано разделов: %1").arg(m_selected.size()));

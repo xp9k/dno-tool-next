@@ -59,7 +59,7 @@ public:
                   ColumnCount };
     enum Action { CreateAction = 0, DeleteAction, ResizeAction, FormatAction, LabelAction, NameAction, TypeAction,
                   UuidAction, CheckAction, MountAction, UnmountAction, TableAction, UndoAction, ClearAction, ApplyAction,
-                  RefreshAction, EfiAction, AgentAction, MoveAction, RestoreAction, ActionCount };
+                  RefreshAction, EfiAction, AgentAction, MoveAction, RestoreAction, SaveImageAction, ActionCount };
     static constexpr int KeyRole = Qt::UserRole + 80;
     static constexpr qint64 Mib = 1024 * 1024;
 
@@ -107,6 +107,10 @@ public:
     bool startMount(bool unmount, const QString &device, const QString &point = {}, bool force = false);
     // Восстановление из образа: тело запуска клонирования (RestoreImageDialog::runBody) без run_id.
     bool startRestore(const QJsonObject &body);
+    // Сохранение раздела в образ: файл на компьютере ядра (запуск клонирования save_image).
+    bool startSaveImage(const QString &key, const QString &path);
+    // Имя файла образа для раздела по умолчанию (хост, устройство и назначение, время).
+    QString suggestedImageName(const QJsonObject &part) const;
 
     // Новый номер раздела очереди (id операции create).
     QString nextId();
@@ -159,6 +163,7 @@ private:
     void checkPartition();
     void moveFolder();
     void restoreImage();
+    void saveImage();
     void restoreFinished(const QJsonObject &data);
     void mountPartition();
     void unmountPartition();

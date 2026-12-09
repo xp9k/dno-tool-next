@@ -8,6 +8,7 @@
 #include "ui/main/devicetree.h"
 #include "ui/main/toolbars.h"
 #include "ui/tools/clonemodel.h"
+#include "ui/tools/clonewizard.h"
 #include "ui/tools/efiboot.h"
 #include "ui/tools/restoreimage.h"
 
@@ -17,6 +18,9 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QFrame>
@@ -115,6 +119,9 @@ public:
     {
         setWindowTitle(title);
         auto *layout = new QVBoxLayout(this);
+        // Полоса места: края раздела тянутся мышью, середина передвигает раздел.
+        m_bar = new PartitionRangeWidget;
+        layout->addWidget(m_bar);
         m_form = new QFormLayout;
         layout->addLayout(m_form);
         const auto spin = [](qint64 max) {
@@ -135,7 +142,17 @@ public:
         m_before->setValue(int(m_initBefore));
         m_size->setValue(int(m_initSize));
         m_before->setEnabled(range.move);
+        m_bar->setLimits(total, m_size->minimum(), m_size->maximum(), range.move);
         syncAfter();
+        connect(m_bar, &PartitionRangeWidget::rangeChanged, this, [this](qint64 before, qint64 size) {
+            if (m_sync)
+                return;
+            m_sync = true;
+            m_before->setValue(int(before));
+            m_size->setValue(int(size));
+            syncAfter();
+            m_sync = false;
+        });
         m_form->addRow(QStringLiteral("Свободно перед:"), m_before);
         m_form->addRow(QStringLiteral("Размер:"), m_size);
         m_form->addRow(QStringLiteral("Свободно после:"), m_after);
@@ -185,6 +202,7 @@ public:
     }
 
     QFormLayout *extra() const { return m_extra; }
+    PartitionRangeWidget *rangeBar() const { return m_bar; }
     QSpinBox *sizeBox() const { return m_size; }
     QSpinBox *beforeBox() const { return m_before; }
 
@@ -210,9 +228,12 @@ private:
         const bool was = m_after->blockSignals(true);
         m_after->setValue(int(std::max<qint64>(0, (m_range.high - m_range.low) / Mib - m_before->value() - m_size->value())));
         m_after->blockSignals(was);
+        if (m_bar)
+            m_bar->setRange(m_before->value(), m_size->value());
     }
 
     Range m_range;
+    PartitionRangeWidget *m_bar = nullptr;
     QFormLayout *m_form = nullptr;
     QFormLayout *m_extra = nullptr;
     QSpinBox *m_before = nullptr;
@@ -408,6 +429,9 @@ QWidget *PartitionEditorDialog::buildRight()
            makeAction(RestoreAction, QStringLiteral("Восстановить из образа…"), "snapshot_restore",
                       QStringLiteral("Развернуть раздел из образа .dnoimg (сохранённого клонированием) на выбранный "
                                      "раздел или в свободное место, сразу")),
+           makeAction(SaveImageAction, QStringLiteral("Сохранить в образ…"), "snapshot_create",
+                      QStringLiteral("Сохранить раздел в файл образа .dnoimg на этом компьютере (имя по хосту, разделу "
+                                     "и времени); из образа раздел разворачивается «Восстановить из образа…» или мастером")),
            makeAction(CheckAction, QStringLiteral("Проверить ФС"), "scan_analyze",
                       QStringLiteral("Проверить и исправить файловую систему"))});
     group(QStringLiteral("Свойства"), "menu_info",
@@ -476,6 +500,7 @@ QWidget *PartitionEditorDialog::buildRight()
     connect(action(CheckAction), &QAction::triggered, this, &PartitionEditorDialog::checkPartition);
     connect(action(MoveAction), &QAction::triggered, this, &PartitionEditorDialog::moveFolder);
     connect(action(RestoreAction), &QAction::triggered, this, &PartitionEditorDialog::restoreImage);
+    connect(action(SaveImageAction), &QAction::triggered, this, &PartitionEditorDialog::saveImage);
     connect(action(MountAction), &QAction::triggered, this, &PartitionEditorDialog::mountPartition);
     connect(action(UnmountAction), &QAction::triggered, this, &PartitionEditorDialog::unmountPartition);
     connect(action(TableAction), &QAction::triggered, this, &PartitionEditorDialog::newTable);
@@ -1013,6 +1038,19 @@ void PartitionEditorDialog::updateActions()
     else if (isPart && part.value(QStringLiteral("extended")).toBool())
         restoreReason = QStringLiteral("Расширенный раздел");
     set(RestoreAction, isPart || !free.isEmpty(), restoreReason);
+    // Сохранение читает раздел источником клонирования: хост в системе, разметка без очереди.
+    QString saveReason;
+    if (!m_agents.value(m_iid).isEmpty())
+        saveReason = QStringLiteral("В режиме обслуживания недоступно: верните хост в систему");
+    else if (!m_ops.isEmpty())
+        saveReason = queued;
+    else if (isPart && part.value(QStringLiteral("extended")).toBool())
+        saveReason = QStringLiteral("Расширенный раздел");
+    else if (isPart && part.value(QStringLiteral("new")).toBool())
+        saveReason = QStringLiteral("Раздел ещё не создан");
+    else if (isPart && (str(part, "fstype").isEmpty() || str(part, "fstype") == QLatin1String("swap")))
+        saveReason = QStringLiteral("На разделе нет файловой системы с данными");
+    set(SaveImageAction, isPart, saveReason);
     m_bar->setInteractive(!running && loaded);
     set(TableAction, !disk.isEmpty(), str(disk, "table_reason"));
     set(EfiAction, true, QString());
@@ -1044,7 +1082,7 @@ void PartitionEditorDialog::showMenu(const QPoint &globalPos)
     // Порядок и группы - как на панели.
     QMenu menu(this);
     const QList<QList<Action>> groups{{CreateAction, DeleteAction},
-                                      {ResizeAction, FormatAction, RestoreAction, CheckAction},
+                                      {ResizeAction, FormatAction, RestoreAction, SaveImageAction, CheckAction},
                                       {LabelAction, NameAction, TypeAction, UuidAction, TableAction},
                                       {MountAction, UnmountAction, MoveAction}};
     for (const QList<Action> &ids : groups) {
@@ -1107,6 +1145,8 @@ void PartitionEditorDialog::createPartition()
     range.maxSize = range.size;
     range.minSize = Mib;
     PartitionSizeDialog dialog(QStringLiteral("Новый раздел на %1").arg(str(disk, "path")), range, this);
+    dialog.setObjectName(QStringLiteral("partitionSizeDialog"));
+    dialog.rangeBar()->setPartition(QString(), -1, true);
     const QJsonArray formats = m_preview.value(QStringLiteral("formats")).toArray();
     QComboBox *fs = fsCombo(formats, QStringLiteral("ext4"));
     auto *label = new QLineEdit;
@@ -1160,6 +1200,9 @@ void PartitionEditorDialog::resizePartition()
     if (!range.move)
         range.high = std::min(range.high, range.start + std::max(range.maxSize, range.size));
     PartitionSizeDialog dialog(QStringLiteral("Размер и место %1").arg(str(part, "path")), range, this);
+    dialog.setObjectName(QStringLiteral("partitionSizeDialog"));
+    dialog.rangeBar()->setPartition(str(part, "fstype"), part.value(QStringLiteral("used")).isDouble() ? num(part, "used") : -1,
+                                    part.value(QStringLiteral("new")).toBool());
     if (dialog.exec() != QDialog::Accepted)
         return;
     if (dialog.start() == range.start && dialog.size() == range.size)
@@ -1654,8 +1697,89 @@ bool PartitionEditorDialog::startRestore(const QJsonObject &body)
     return true;
 }
 
+QString PartitionEditorDialog::suggestedImageName(const QJsonObject &part) const
+{
+    QString mount = str(part, "fstab_mount");
+    const QJsonArray points = part.value(QStringLiteral("mountpoints")).toArray();
+    if (!points.isEmpty())
+        mount = points.first().toString();
+    return cloneImageFileName(m_names.value(m_iid, m_iid),
+                              {{str(part, "path"), str(part, "fstype"), str(part, "label"), mount}},
+                              QDateTime::currentDateTime());
+}
+
+void PartitionEditorDialog::saveImage()
+{
+    if (m_iid.isEmpty() || isRunning())
+        return;
+    const QJsonObject part = selectedPartition();
+    if (part.isEmpty())
+        return;
+    QString dir = m_settings->value(QStringLiteral("image_dir")).toString();
+    if (dir.isEmpty()) {
+        QSettings clone(ViewState::fileName(), configfile::settingsFormat());
+        dir = clone.value(QStringLiteral("clone/save_parent"), clone.value(QStringLiteral("clone/image_dir"), QDir::homePath())).toString();
+    }
+    QString file = QFileDialog::getSaveFileName(this, QStringLiteral("Сохранить %1 в образ").arg(str(part, "path")),
+                                                QDir(dir).filePath(suggestedImageName(part)),
+                                                CloneWizardDialog::imageFileFilter());
+    if (file.isEmpty())
+        return;
+    if (QFileInfo(file).suffix().isEmpty())
+        file += QStringLiteral(".dnoimg");
+    file = QDir::toNativeSeparators(file);
+    m_settings->setValue(QStringLiteral("image_dir"), QFileInfo(file).absolutePath());
+    startSaveImage(str(part, "key"), file);
+}
+
+bool PartitionEditorDialog::startSaveImage(const QString &key, const QString &path)
+{
+    if (m_iid.isEmpty() || isRunning() || key.isEmpty() || path.isEmpty())
+        return false;
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    const QJsonObject request{{QStringLiteral("run_id"), runId},
+                              {QStringLiteral("action"), QStringLiteral("save_image")},
+                              {QStringLiteral("source"), m_iid},
+                              {QStringLiteral("partitions"), QJsonArray{QJsonObject{{QStringLiteral("key"), key}}}},
+                              {QStringLiteral("image"), QJsonObject{{QStringLiteral("path"), path}}},
+                              {QStringLiteral("options"), QJsonObject{{QStringLiteral("compression"), QStringLiteral("auto")}}}};
+    m_runBody = request;
+    m_restoreError.clear();
+    m_restorePhase.clear();
+    setRunning(runId, QStringLiteral("save"));
+    m_progress->setRange(0, 100);
+    m_progress->setValue(0);
+    m_status->setText(QStringLiteral("Сохранение %1 в образ…").arg(key));
+    m_tabs->setCurrentWidget(m_log);
+    appendLog(QStringLiteral("Сохранение %1 в образ %2").arg(key, path));
+    m_connection->request("POST", QStringLiteral("/clone/runs"), request, {}, this, [this, runId](const ApiResult &result) {
+        if (result.ok || runId != m_runId)
+            return;
+        setRunning({}, {});
+        m_status->setText(QStringLiteral("Не запущено: %1").arg(result.message));
+        appendLog(m_status->text());
+        if (result.code == QLatin1String("stale"))
+            startInspect();
+    });
+    return true;
+}
+
 void PartitionEditorDialog::restoreFinished(const QJsonObject &data)
 {
+    if (m_runAction == QLatin1String("save")) {
+        const bool aborted = data.value(QStringLiteral("aborted")).toBool();
+        const bool ok = !aborted && data.value(QStringLiteral("ok")).toInt() > 0 && data.value(QStringLiteral("failed")).toInt() == 0;
+        const QString path = m_runBody.value(QStringLiteral("image")).toObject().value(QStringLiteral("path")).toString();
+        setRunning({}, {});
+        const QString error = !m_restoreError.isEmpty() ? m_restoreError
+                              : aborted                 ? QStringLiteral("прервано")
+                                                        : QStringLiteral("образ не сохранён");
+        m_status->setText(ok ? QStringLiteral("Образ сохранён: %1").arg(path) : QStringLiteral("Сохранение не удалось: %1").arg(error));
+        appendLog(m_status->text());
+        if (!ok)
+            QMessageBox::warning(this, windowTitleText, m_status->text());
+        return;
+    }
     if (m_runAction != QLatin1String("restore"))
         return;
     const bool aborted = data.value(QStringLiteral("aborted")).toBool();
@@ -1892,6 +2016,11 @@ bool PartitionEditorDialog::confirmClose()
     if (isRunning() && m_runAction == QLatin1String("restore")) {
         return QMessageBox::question(this, windowTitleText,
                                      QStringLiteral("Восстановление из образа идёт и дойдёт до конца без окна. Закрыть окно?"),
+                                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+    }
+    if (isRunning() && m_runAction == QLatin1String("save")) {
+        return QMessageBox::question(this, windowTitleText,
+                                     QStringLiteral("Образ сохраняется и дойдёт до конца без окна. Закрыть окно?"),
                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
     }
     if (isRunning() && m_runAction == QLatin1String("apply")) {

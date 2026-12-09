@@ -5,6 +5,7 @@
 
 #include "ui/tools/partitionbar.h"
 
+#include <QDateTime>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -128,6 +129,20 @@ QString cloneShortName(const QString &path);
 // Перечень имён для подсказки: первые limit через запятую и «и ещё N» (на сеансе KDE процессов
 // десятки, полный список растягивал подсказку на весь экран).
 QString cloneNamesText(const QStringList &names, int limit = 6);
+
+// Раздел в имени файла образа.
+struct CloneImagePart {
+    QString path;
+    QString fstype;
+    QString label;
+    QString mount;  // точка подключения (или строки fstab)
+};
+// Имя файла образа: «хост_разделы_дата_время.dnoimg», раздел - устройство и назначение
+// (pc1_sda3-home_2026-12-09_15-03.dnoimg); больше трёх разделов - первые три и «+N».
+// Символы, недопустимые в именах файлов Windows и Linux, заменяются дефисом.
+QString cloneImageFileName(const QString &host, const QList<CloneImagePart> &parts, const QDateTime &when);
+// Назначение раздела для имени: root, home, efi, boot, swap, последняя часть точки или метка.
+QString cloneImagePartTag(const CloneImagePart &part);
 
 // Полосы источника: selected - ключи выбранных разделов.
 QList<PartitionDisk> cloneSourceBars(const CloneInspect &inspect, const QSet<QString> &selected);

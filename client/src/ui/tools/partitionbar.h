@@ -45,6 +45,66 @@ struct PartitionDisk {
     QList<PartitionSegment> segments;
 };
 
+// Окно «Размер и место»: место от его начала до конца в линейном масштабе (МиБ) и раздел в нём.
+// Правый край тянется мышью (размер), левый - начало, середина передвигает раздел целиком (левый край
+// и середина - если раздел можно перемещать); стрелки клавиатуры сдвигают правый край на 1 МиБ, с Shift
+// на 1 ГиБ. Пределы размера - minSize и maxSize; изменение - rangeChanged(перед, размер) в МиБ.
+class PartitionRangeWidget : public QWidget
+{
+    Q_OBJECT
+
+public:
+    enum Part { None = 0, LeftEdge, RightEdge, Body };
+    static constexpr int Grip = 6;
+
+    explicit PartitionRangeWidget(QWidget *parent = nullptr);
+
+    void setLimits(qint64 total, qint64 minSize, qint64 maxSize, bool movable);
+    // Без сигнала (поля окна уже показывают эти значения).
+    void setRange(qint64 before, qint64 size);
+    void setPartition(const QString &fstype, qint64 used, bool created);
+    qint64 before() const { return m_before; }
+    qint64 size() const { return m_size; }
+    qint64 total() const { return m_total; }
+    // Прямоугольник раздела и что под точкой (тесты, курсор).
+    QRect partitionRect() const;
+    Part partAt(const QPoint &pos) const;
+
+    QSize sizeHint() const override;
+    QSize minimumSizeHint() const override;
+
+signals:
+    void rangeChanged(qint64 before, qint64 size);
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+
+private:
+    QRect barRect() const;
+    double xOf(qint64 mib) const;
+    qint64 mibAt(double x) const;
+    void apply(qint64 before, qint64 size);
+
+    qint64 m_total = 1;
+    qint64 m_minSize = 1;
+    qint64 m_maxSize = 1;
+    bool m_movable = false;
+    qint64 m_before = 0;
+    qint64 m_size = 1;
+    qint64 m_used = -1;
+    QString m_fstype;
+    bool m_created = false;
+    Part m_drag = None;
+    qint64 m_pressBefore = 0;
+    qint64 m_pressSize = 0;
+    qint64 m_pressMib = 0;
+};
+
 class PartitionBarWidget : public QWidget
 {
     Q_OBJECT

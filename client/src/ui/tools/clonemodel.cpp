@@ -332,6 +332,62 @@ QString cloneShortName(const QString &path)
     return path.startsWith(QLatin1String("/dev/")) ? path.mid(5) : path;
 }
 
+namespace {
+
+// Часть имени файла: без символов, недопустимых в Windows и Linux, без пробелов и повторов дефиса.
+QString fileSafe(const QString &text)
+{
+    QString out;
+    for (const QChar ch : text) {
+        const bool bad = ch.unicode() < 0x20 || ch.isSpace() || QStringLiteral("\\/:*?\"<>|").contains(ch);
+        const QChar next = bad ? QLatin1Char('-') : ch;
+        if (next == QLatin1Char('-') && out.endsWith(QLatin1Char('-')))
+            continue;
+        out += next;
+    }
+    while (!out.isEmpty() && QStringLiteral("-_.").contains(out.front()))
+        out.remove(0, 1);
+    while (!out.isEmpty() && QStringLiteral("-_.").contains(out.back()))
+        out.chop(1);
+    return out;
+}
+
+} // namespace
+
+QString cloneImagePartTag(const CloneImagePart &part)
+{
+    const QString mount = part.mount.trimmed();
+    if (mount == QLatin1String("/"))
+        return QStringLiteral("root");
+    if (mount == QLatin1String("/boot/efi") || mount == QLatin1String("/efi"))
+        return QStringLiteral("efi");
+    if (!mount.isEmpty() && mount.startsWith(QLatin1Char('/')))
+        return fileSafe(mount.section(QLatin1Char('/'), -1, -1));
+    if (part.fstype == QLatin1String("swap"))
+        return QStringLiteral("swap");
+    return fileSafe(part.label.trimmed());
+}
+
+QString cloneImageFileName(const QString &host, const QList<CloneImagePart> &parts, const QDateTime &when)
+{
+    QStringList pieces;
+    for (const CloneImagePart &part : parts.mid(0, 3)) {
+        const QString device = fileSafe(cloneShortName(part.path));
+        const QString tag = cloneImagePartTag(part);
+        pieces.append(tag.isEmpty() || tag == device ? device : device + QLatin1Char('-') + tag);
+    }
+    QString what = pieces.join(QLatin1Char('+'));
+    if (parts.size() > 3)
+        what += QStringLiteral("+%1").arg(parts.size() - 3);
+    QStringList name;
+    const QString safeHost = fileSafe(host).left(60);
+    name.append(safeHost.isEmpty() ? QStringLiteral("host") : safeHost);
+    if (!what.isEmpty())
+        name.append(what.left(100));
+    name.append(when.toString(QStringLiteral("yyyy-MM-dd_HH-mm")));
+    return name.join(QLatin1Char('_')) + QStringLiteral(".dnoimg");
+}
+
 QString cloneNamesText(const QStringList &names, int limit)
 {
     if (names.size() <= limit)

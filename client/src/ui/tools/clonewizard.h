@@ -197,6 +197,7 @@ private:
     void sourceModeChanged();
     void openImage(const QString &path = {});
     void checkSaveFile();
+    void suggestSaveFile();
     static QString withImageSuffix(const QString &path);
     void refreshSource();
     void updateSourceSelection();
@@ -249,6 +250,7 @@ private:
     QRadioButton *m_toImage = nullptr;
     QWidget *m_saveRow = nullptr;
     QLineEdit *m_savePath = nullptr;
+    QString m_saveAuto;  // имя файла, предложенное мастером (введённое вручную не заменяется)
     QPushButton *m_browseSave = nullptr;
     HintLabel *m_saveHint = nullptr;
     QTimer *m_saveTimer = nullptr;
