@@ -38,7 +38,11 @@
 - agent-prepare <json> - образ агента (dracut хоста) и подготовка входа: kexec или одноразовый пункт GRUB;
 - agent-enter <json> - вход в агент через несколько секунд (ответ уходит раньше);
 - agent-status - запущен ли агент (отметка, номер загрузки); agent-leave - из агента в систему;
-- agent-cleanup <json> - после возврата в систему убрать образ, пункт GRUB, загруженное ядро kexec.
+- agent-cleanup <json> - после возврата в систему убрать образ, пункт GRUB, загруженное ядро kexec;
+- install-support <json> - можно ли загрузить установщик с образа ISO (сеть, GRUB, место в /boot);
+- install-write <json> - образ ISO из stdin целиком в раздел (сверка SHA-256 и blkid в ответе);
+- install-boot <json> - ядро и initrd установщика с раздела образа в /boot и одноразовый пункт GRUB;
+- install-cleanup <json> - убрать пункт установщика и его файлы в /boot.
 
 Смонтированные разделы не изменяются, кроме сжатия btrfs на лету и раздела, который отключается
 на лету (точки не из LIVE_BLOCKED): сеансы пользователей, их службы и программы, которые в нём
@@ -46,6 +50,7 @@
 """
 
 import base64
+import hashlib
 import json
 import os
 import posixpath
@@ -5977,22 +5982,22 @@ def agent_peer():
     return bits[0] if bits and ADDRESS_RE.match(bits[0]) else ""
 
 
-def net_kind(dev):
-    """Пусто - обычная сетевая карта, иначе причина, по которой агент её не поднимет."""
+def net_kind(dev, who="агент"):
+    """Пусто - обычная сетевая карта, иначе причина, по которой агент (who) её не поднимет."""
     base = "/sys/class/net/" + dev
     if os.path.isdir(base + "/wireless") or os.path.exists(base + "/phy80211"):
-        return "Связь с хостом идёт по Wi-Fi: агент поднимает только проводную сеть"
+        return "Связь с хостом идёт по Wi-Fi: %s поднимает только проводную сеть" % who
     if os.path.isdir(base + "/bonding"):
-        return "Связь с хостом идёт через объединение карт (bond): агент его не поднимает"
+        return "Связь с хостом идёт через объединение карт (bond): %s его не поднимает" % who
     if os.path.isdir(base + "/bridge"):
-        return "Связь с хостом идёт через мост (%s): агент его не поднимает" % dev
+        return "Связь с хостом идёт через мост (%s): %s его не поднимает" % (dev, who)
     if not os.path.exists(base + "/device"):
-        return "Связь с хостом идёт через виртуальный интерфейс %s (VLAN, туннель): агент его не поднимает" % dev
+        return "Связь с хостом идёт через виртуальный интерфейс %s (VLAN, туннель): %s его не поднимает" % (dev, who)
     return ""
 
 
-def agent_network(peer=""):
-    """Сеть агента - та же карта и тот же адрес, по которым ядро видит хост сейчас."""
+def agent_network(peer="", who="агент"):
+    """Сеть агента (или установщика: who) - та же карта и тот же адрес, по которым ядро видит хост сейчас."""
     route = (ip_json(["route", "get", peer]) if peer and ADDRESS_RE.match(peer) else []) or \
         ip_json(["route", "show", "default"])
     if not route:
@@ -6000,7 +6005,7 @@ def agent_network(peer=""):
     dev = str(route[0].get("dev") or "")
     if not dev or not re.match(r"^[0-9A-Za-z._@:-]{1,32}$", dev):
         return {"ok": False, "reason": "Не найдена сетевая карта маршрута к ядру"}
-    reason = net_kind(dev)
+    reason = net_kind(dev, who)
     if reason:
         return {"ok": False, "reason": reason, "dev": dev}
     source = str(route[0].get("prefsrc") or "")
@@ -6012,7 +6017,7 @@ def agent_network(peer=""):
             if not address or item.get("local") == source:
                 address, prefix = str(item.get("local") or ""), as_int(item.get("prefixlen"))
     if not address:
-        return {"ok": False, "reason": "У %s нет адреса IPv4: агент работает только с IPv4" % dev, "dev": dev}
+        return {"ok": False, "reason": "У %s нет адреса IPv4: %s работает только с IPv4" % (dev, who), "dev": dev}
     gateway = str(route[0].get("gateway") or "")
     if not gateway:
         default = ip_json(["route", "show", "default", "dev", dev])
@@ -6073,24 +6078,57 @@ def grub_entry(text, kernel_name):
     return None
 
 
-def grub_support(kernel):
-    """Можно ли войти в агент одноразовым пунктом GRUB."""
+def mount_info(path):
+    """(тип ФС, устройство) файловой системы, где лежит path."""
+    result = run(["findmnt", "-no", "FSTYPE,SOURCE", "-T", path], timeout=30, check=False)
+    bits = (result.stdout or "").split()
+    return tuple((bits + ["", ""])[:2])
+
+
+def grub_writable(fstype, source):
+    """GRUB пишет свой файл окружения (save_env) только на простую ФС раздела: не btrfs, zfs, LVM, RAID."""
+    return fstype not in ("btrfs", "zfs") and not source.startswith(("/dev/md", "/dev/mapper/", "/dev/dm-"))
+
+
+def esp_env():
+    """Файл окружения GRUB на разделе EFI (vfat) для одноразового пункта, когда настройки GRUB лежат там,
+    куда GRUB писать не умеет: {path, uuid, grub_path} или None."""
+    for point in ("/boot/efi", "/efi"):
+        result = run(["findmnt", "-no", "FSTYPE,SOURCE", "--mountpoint", point], timeout=30, check=False)
+        bits = (result.stdout or "").split()
+        fstype, source = (bits + ["", ""])[:2]
+        if fstype != "vfat" or not grub_writable(fstype, source):
+            continue
+        uuid = blkid(source).get("uuid") or ""
+        if re.match(r"^[0-9A-Fa-f-]{4,36}$", uuid):
+            return {"path": point + "/" + INSTALL_ESP_ENV, "uuid": uuid, "grub_path": "/" + INSTALL_ESP_ENV}
+    return None
+
+
+def grub_support(kernel, esp=False):
+    """Можно ли загрузить пункт GRUB один раз. Обычно это next_entry (grub2-reboot), который GRUB сам
+    сбрасывает в grubenv своих настроек. Настройки на btrfs, zfs, LVM или RAID GRUB не перезапишет; тогда
+    при esp отметка «один раз» хранится в файле окружения на разделе EFI (env в ответе)."""
     directory = grub_dir()
     if not directory:
         return {"ok": False, "reason": "Нет настроек GRUB (/boot/grub2/grub.cfg)"}
-    if not grub_tool("reboot") or not grub_tool("editenv"):
-        return {"ok": False, "reason": "Нет grub2-reboot или grub2-editenv"}
+    if not grub_tool("editenv"):
+        return {"ok": False, "reason": "Нет grub2-editenv"}
     text = read_text(directory + "/grub.cfg")
-    if "custom.cfg" not in text or "next_entry" not in text:
-        return {"ok": False, "reason": "Настройки GRUB не читают custom.cfg или next_entry"}
+    if "custom.cfg" not in text:
+        return {"ok": False, "reason": "Настройки GRUB не читают custom.cfg"}
     if not kernel["vmlinuz"].startswith("/boot/") or not grub_entry(text, posixpath.basename(kernel["vmlinuz"])):
         return {"ok": False, "reason": "В меню GRUB нет пункта работающего ядра"}
-    result = run(["findmnt", "-no", "FSTYPE,SOURCE", "-T", directory], timeout=30, check=False)
-    bits = (result.stdout or "").split()
-    fstype, source = (bits + ["", ""])[:2]
-    if fstype in ("btrfs", "zfs") or source.startswith(("/dev/md", "/dev/mapper/", "/dev/dm-")):
-        return {"ok": False, "reason": "GRUB не сбросит одноразовый пункт: его настройки на %s" % (
-            fstype if fstype in ("btrfs", "zfs") else "LVM, RAID или шифрованном томе")}
+    fstype, source = mount_info(directory)
+    if not grub_writable(fstype, source):
+        place = fstype if fstype in ("btrfs", "zfs") else "LVM, RAID или шифрованном томе"
+        env = esp_env() if esp else None
+        if env is None:
+            return {"ok": False, "reason": "GRUB не сбросит одноразовый пункт: его настройки на %s%s" % (
+                place, " (раздела EFI с vfat для отметки тоже нет)" if esp else "")}
+        return {"ok": True, "reason": "", "dir": directory, "env": env}
+    if not grub_tool("reboot") or "next_entry" not in text:
+        return {"ok": False, "reason": "Нет grub2-reboot или настройки GRUB не читают next_entry"}
     return {"ok": True, "reason": "", "dir": directory}
 
 
@@ -6266,16 +6304,16 @@ def grub_block(op, prep, linux, kernel_path, initrd, image_name):
     return "\n".join(lines) + "\n"
 
 
-def drop_grub_block(text, op):
-    """custom.cfg без блока операции (op="" - без всех блоков агента)."""
+def drop_grub_block(text, op, tag="dno-agent"):
+    """custom.cfg без блока операции (op="" - без всех блоков вида tag: агента или установщика)."""
     out, skip = [], False
     for line in text.splitlines(True):
         stripped = line.strip()
-        if stripped.startswith("### BEGIN dno-agent ") and (not op or stripped.endswith(" " + op)):
+        if stripped.startswith("### BEGIN %s " % tag) and (not op or stripped.endswith(" " + op)):
             skip = True
             continue
         if skip:
-            if stripped.startswith("### END dno-agent "):
+            if stripped.startswith("### END %s " % tag):
                 skip = False
             continue
         out.append(line)
@@ -6488,6 +6526,390 @@ def agent_cleanup(params):
     return {"op": op, "removed": removed, "crash": crash}
 
 
+# --- Установка системы с образа ISO ------------------------------------------------------------
+# Образ ISO целиком пишется в раздел хоста (install-write), ядро и initrd установщика копируются с него
+# в /boot, одноразовый пункт GRUB грузит их с корнем установщика на этом разделе (root=live:UUID=...).
+# Дальше установку ведёт человек через VNC установщика (inst.vnc), хост выходит в сеть тем же адресом.
+
+INSTALL_TAG = "dno-install"
+INSTALL_GRUB_ID = "dno-install-"
+INSTALL_BOOT = "/boot"
+INSTALL_MOUNT = RUN_DIR + "/install"
+INSTALL_ARG_RE = re.compile(r"^[A-Za-z0-9._:=,/@+ -]{1,4000}$")
+INSTALL_PATH_RE = re.compile(r"^(/[A-Za-z0-9_.+-]{1,64}){1,6}$")
+INSTALL_UUID_MARK = "@ISO_UUID@"
+INSTALL_SPARE = 32 * MIB
+INSTALL_REQUIRED = ("wipefs", "blkid", "mount", "umount")
+# Образ в память (rd.live.ram): dracut копирует squashfs живого образа в /run, а systemd initrd монтирует
+# /run с пределом 20% памяти. Образ больше предела обрезается молча (dd без вывода ошибок), загрузка встаёт
+# на чёрном экране. Дополнительный initrd (cpio после initrd образа) кладёт хук cmdline, который до
+# копирования поднимает предел /run.
+# Отметка одноразового пункта на разделе EFI (настройки GRUB на btrfs и т. п.): файл окружения GRUB.
+INSTALL_ESP_ENV = "EFI/dno/grubenv"
+INSTALL_ESP_VAR = "dno_install"
+INSTALL_RAM_INITRD = "dno-live-ram.img"
+INSTALL_RAM_HOOK = "lib/dracut/hooks/cmdline/10-dno-live-ram.sh"
+# Установщик (anaconda) защищает раздел, смонтированный в /run/initramfs/live, вместе с его диском и не
+# предлагает этот диск для установки. Образ уже в памяти: хук pre-pivot отключает раздел образа (после
+# сверки размера копии), диск становится доступен целиком (полная переустановка).
+INSTALL_RAM_RELEASE_HOOK = "lib/dracut/hooks/pre-pivot/99-dno-live-ram.sh"
+INSTALL_RAM_RELEASE_SCRIPT = """# dno-tool: the live image is in RAM, release its partition so the installer offers the whole disk
+if getargbool 0 rd.live.ram && [ -f /run/initramfs/squashed.img ] \\
+        && grep -q " /run/initramfs/live " /proc/mounts; then
+    dno_src=$(stat -c %s /run/initramfs/live/LiveOS/squashfs.img 2>/dev/null)
+    dno_ram=$(stat -c %s /run/initramfs/squashed.img 2>/dev/null)
+    if [ -n "$dno_src" ] && [ "$dno_src" = "$dno_ram" ]; then
+        if umount /run/initramfs/live || umount -l /run/initramfs/live; then
+            echo "dno-tool: live image partition released, its disk is available for installation" > /dev/kmsg
+        fi
+    else
+        echo "dno-tool: live image copy in RAM is incomplete ($dno_ram of $dno_src bytes)" > /dev/kmsg
+    fi
+    unset dno_src dno_ram
+fi
+"""
+INSTALL_RAM_SCRIPT = """# dno-tool: room in /run for rd.live.ram (systemd limits it to 20% of memory)
+if getargbool 0 rd.live.ram; then
+    if mount -o remount,size=90% /run; then
+        echo "dno-tool: /run enlarged to 90% of memory for the live image" > /dev/kmsg
+    else
+        echo "dno-tool: /run could not be enlarged, the live image may not fit" > /dev/kmsg
+    fi
+fi
+"""
+
+
+def newc_archive(files):
+    """Архив cpio newc (формат initramfs ядра) из файлов {путь: (содержимое, права)}; каталоги уже есть
+    в предыдущем initrd."""
+    out = bytearray()
+
+    def add(name, data, mode, ino):
+        raw = name.encode("utf-8") + b"\0"
+        head = "070701" + "".join("%08X" % value for value in (
+            ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(raw), 0))
+        out.extend(head.encode("ascii") + raw)
+        out.extend(b"\0" * (-len(out) % 4))
+        out.extend(data)
+        out.extend(b"\0" * (-len(out) % 4))
+
+    for ino, (name, (data, mode)) in enumerate(sorted(files.items()), 1):
+        add(name, data, statmod.S_IFREG | mode, ino)
+    add("TRAILER!!!", b"", 0, 0)
+    out.extend(b"\0" * (-len(out) % 512))
+    return bytes(out)
+
+
+def install_dirs():
+    try:
+        names = os.listdir(INSTALL_BOOT)
+    except OSError:
+        return []
+    return sorted(posixpath.join(INSTALL_BOOT, n) for n in names if n.startswith(INSTALL_GRUB_ID))
+
+
+def secure_boot():
+    """Включена ли безопасная загрузка UEFI (переменная SecureBoot): True, False или None - неизвестно."""
+    try:
+        with open(posixpath.join(EFIVARS, "SecureBoot-" + EFI_GLOBAL), "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    return bool(len(data) >= 5 and data[4] == 1)
+
+
+def install_support(params):
+    """Можно ли загрузить установщик с раздела образа: сеть для VNC, одноразовый пункт GRUB, место в /boot."""
+    if agent_config() is not None:
+        return {"ok": False, "reason": "Хост в режиме обслуживания: установка запускается из системы"}
+    peer = str(params.get("peer") or "") or agent_peer()
+    network = agent_network(peer, "установщик")
+    kernel = agent_kernel()
+    grub = grub_support(kernel, esp=True) if not kernel["reason"] else {"ok": False, "reason": kernel["reason"]}
+    missing = [name for name in INSTALL_REQUIRED if not which(name)]
+    try:
+        boot_free = shutil.disk_usage(INSTALL_BOOT).free
+    except OSError:
+        boot_free = 0
+    warnings = []
+    secure = secure_boot()
+    if secure:
+        warnings.append("Включена безопасная загрузка: ядро установщика должно быть подписано ключом, которому "
+                        "доверяет загрузчик хоста")
+    if grub.get("env"):
+        warnings.append("Настройки GRUB на %s: отметку одноразового пункта GRUB хранит на разделе EFI (%s)"
+                        % (mount_info(grub["dir"])[0] or "этой ФС", grub["env"]["path"]))
+    leftovers = install_dirs()
+    if leftovers:
+        warnings.append("Остались файлы прежнего запуска установщика: %s (новый запуск их уберёт)" %
+                        ", ".join(leftovers))
+    reason = ""
+    if missing:
+        reason = "На хосте нет " + ", ".join(missing)
+    elif not network.get("ok"):
+        reason = network.get("reason") or "Сеть хоста не определена"
+    elif not grub.get("ok"):
+        reason = grub.get("reason") or "Одноразовый пункт GRUB недоступен"
+    memory = 0
+    for line in read_text("/proc/meminfo").splitlines():
+        if line.startswith("MemTotal:"):
+            memory = as_int(line.split()[1]) * 1024
+    return {"ok": not reason, "reason": reason, "memory": memory, "network": network, "grub": {"ok": bool(grub.get("ok")),
+            "reason": grub.get("reason") or ""}, "boot_free": boot_free, "uefi": os.path.isdir("/sys/firmware/efi"),
+            "secure_boot": secure, "hostname": read_text("/etc/hostname").strip() or os.uname()[1],
+            "warnings": warnings, "pending": bool(leftovers)}
+
+
+def install_device(device, size=0):
+    """Раздел для образа: блочное устройство раздела, не подключён, не подкачка, никем не занят."""
+    if not isinstance(device, str) or not re.match(r"^/dev/[0-9A-Za-z/._-]{1,80}$", device):
+        raise OpError("Неверный путь раздела")
+    try:
+        mode = os.stat(device).st_mode
+    except OSError:
+        raise OpError("Нет устройства %s" % device) from None
+    if not statmod.S_ISBLK(mode):
+        raise OpError("%s - не блочное устройство" % device)
+    name = posixpath.basename(os.path.realpath(device))
+    if not os.path.exists("/sys/class/block/%s/partition" % name):
+        raise OpError("%s - не раздел" % device)
+    point = mount_of_any(device)
+    if point:
+        raise OpError("Раздел %s подключён (%s)" % (device, point))
+    if os.path.realpath(device) in [os.path.realpath(p) for p in parse_swaps(read_text("/proc/swaps"))]:
+        raise OpError("Раздел %s - включённая подкачка" % device)
+    holders = sys_holders(device)
+    if holders:
+        raise OpError("Раздел %s занят: %s" % (device, ", ".join(holders)))
+    if size and device_size(device) < size:
+        raise OpError("Раздел %s меньше образа" % device)
+    return device
+
+
+def install_write(params, stdin_fd=0):
+    """Образ из stdin в раздел: подписи прежних ФС стираются, данные пишутся с исключительным открытием
+    устройства, в конце fsync и blkid. Поток короче size - ошибка."""
+    check_op(params.get("op"))
+    size = as_int(params.get("size"))
+    if size <= 0:
+        raise OpError("Неверный размер образа")
+    device = install_device(params.get("device"), size)
+    phase("Запись образа в %s" % device)
+    run(["wipefs", "-a", device], timeout=120)
+    digest = hashlib.sha256()
+    done = 0
+    last = 0.0
+    try:
+        fd = os.open(device, os.O_WRONLY | os.O_EXCL)
+    except OSError as error:
+        raise OpError("Раздел %s не открыт на запись: %s" % (device, error.strerror or error)) from None
+    try:
+        while done < size:
+            data = os.read(stdin_fd, min(CHUNK, size - done))
+            if not data:
+                break
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            digest.update(data)
+            done += len(data)
+            now = time.monotonic()
+            if now - last >= 1.0:
+                emit_progress(done, size)
+                last = now
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    emit_progress(done, size)
+    if done != size:
+        raise OpError("Поток образа оборвался: записано %d из %d байт" % (done, size))
+    if which("blockdev"):
+        run(["blockdev", "--flushbufs", device], timeout=120, check=False)
+    settle()
+    info = blkid(device)
+    return {"device": device, "bytes": done, "sha256": digest.hexdigest(), "fstype": info["fstype"],
+            "label": info["label"], "uuid": info["uuid"]}
+
+
+def install_block(op, prep, linux, initrd, kernel, initrds, args, env=None):
+    """Пункт custom.cfg: подготовка (поиск /boot) и команды linux/initrd пункта работающего ядра.
+    env - отметка «один раз» в файле окружения на разделе EFI: пункт становится пунктом по умолчанию,
+    только если отметку удалось снять (прочитана обратно), иначе грузится обычная система."""
+    lines = ["### BEGIN %s %s" % (INSTALL_TAG, op)]
+    if env:
+        var, entry = INSTALL_ESP_VAR, INSTALL_GRUB_ID + op
+        lines += ["insmod part_gpt", "insmod part_msdos", "insmod fat",
+                  "if search --no-floppy --fs-uuid --set=dno_env %s; then" % env["uuid"],
+                  "\tload_env -f ($dno_env)%s %s" % (env["grub_path"], var),
+                  '\tif [ "${%s}" = "%s" ]; then' % (var, op),
+                  "\t\tset %s=done" % var,
+                  "\t\tsave_env -f ($dno_env)%s %s" % (env["grub_path"], var),
+                  "\t\tset %s=" % var,
+                  "\t\tload_env -f ($dno_env)%s %s" % (env["grub_path"], var),
+                  '\t\tif [ "${%s}" = "done" ]; then' % var,
+                  '\t\t\tset default="%s"' % entry,
+                  "\t\tfi",
+                  "\tfi",
+                  "fi"]
+    lines += ["menuentry 'dno-tool: установка системы' --unrestricted --id %s%s {" % (INSTALL_GRUB_ID, op)]
+    lines += ["\t" + line.strip() for line in prep]
+    lines += ["\t%s %s %s" % (linux, kernel, args), "\t%s %s" % (initrd, " ".join(initrds)),
+              "}", "### END %s %s" % (INSTALL_TAG, op)]
+    return "\n".join(lines) + "\n"
+
+
+def install_unset_next(tool, prefix):
+    listed = run([tool, "list"], timeout=60, check=False).stdout if tool else ""
+    for line in (listed or "").splitlines():
+        if line.startswith("next_entry=" + prefix):
+            run([tool, "-", "unset", "next_entry"], timeout=60, check=False)
+            return True
+    return False
+
+
+def install_drop(op=""):
+    """Убрать пункты установщика из custom.cfg, их next_entry и файлы в /boot (op="" - всех запусков)."""
+    removed = []
+    for path in install_dirs():
+        if not op or posixpath.basename(path) == INSTALL_GRUB_ID + op:
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(path)
+    directory = grub_dir()
+    if directory:
+        custom = posixpath.join(directory, "custom.cfg")
+        text = read_text(custom)
+        if ("### BEGIN %s " % INSTALL_TAG) in text:
+            left = drop_grub_block(text, op, INSTALL_TAG)
+            if left != text:
+                if left.strip():
+                    with open(custom, "w", encoding="utf-8") as handle:
+                        handle.write(left)
+                else:
+                    os.unlink(custom)
+                removed.append(custom)
+        if install_unset_next(grub_tool("editenv"), INSTALL_GRUB_ID + op):
+            removed.append("next_entry")
+    env = esp_env()
+    if env and os.path.isfile(env["path"]):
+        listed = run([grub_tool("editenv"), env["path"], "list"], timeout=60, check=False).stdout or ""
+        if not op or "%s=%s" % (INSTALL_ESP_VAR, op) in listed or "%s=done" % INSTALL_ESP_VAR in listed:
+            os.unlink(env["path"])
+            removed.append(env["path"])
+            try:
+                os.rmdir(posixpath.dirname(env["path"]))
+            except OSError:
+                pass
+    return removed
+
+
+def install_boot(params):
+    """Ядро и initrd установщика с раздела образа в /boot и одноразовый пункт GRUB с параметрами окна;
+    метка UUID в параметрах заменяется UUID записанного раздела."""
+    op = check_op(params.get("op"))
+    device = install_device(params.get("device"))
+    kernel_path = str(params.get("kernel") or "")
+    initrds = params.get("initrd") or []
+    if not INSTALL_PATH_RE.match(kernel_path) or not isinstance(initrds, list) or not initrds \
+            or not all(isinstance(p, str) and INSTALL_PATH_RE.match(p) for p in initrds):
+        raise OpError("Неверный путь ядра или initrd установщика")
+    names = [posixpath.basename(kernel_path)] + [posixpath.basename(p) for p in initrds]
+    if len(set(names)) != len(names) or not all(NAME_RE.match(n) for n in names):
+        raise OpError("Неверные имена файлов установщика")
+    info = blkid(device)
+    if info["fstype"] != "iso9660":
+        raise OpError("На %s нет образа ISO 9660 (%s)" % (device, info["fstype"] or "подпись не найдена"))
+    # Сверка по UUID образа (дата из описателя): метку blkid может взять из описателя Joliet.
+    expected = str(params.get("uuid") or "")
+    if not info["uuid"]:
+        raise OpError("У образа на %s нет UUID" % device)
+    if expected and info["uuid"] != expected:
+        raise OpError("На %s другой образ (UUID %s, а не %s)" % (device, info["uuid"], expected))
+    args = str(params.get("args") or "").replace(INSTALL_UUID_MARK, info["uuid"])
+    if not INSTALL_ARG_RE.match(args):
+        raise OpError("Неверные параметры ядра установщика")
+    kernel = agent_kernel()
+    if kernel["reason"]:
+        raise OpError(kernel["reason"])
+    grub = grub_support(kernel, esp=True)
+    if not grub["ok"]:
+        raise OpError(grub["reason"])
+    entry = grub_entry(read_text(posixpath.join(grub["dir"], "grub.cfg")), posixpath.basename(kernel["vmlinuz"]))
+    if not entry:
+        raise OpError("В меню GRUB нет пункта работающего ядра")
+    prep, linux, running_kernel, initrd_command = entry
+    install_drop()
+    folder = INSTALL_GRUB_ID + op
+    target = posixpath.join(INSTALL_BOOT, folder)
+    mount = posixpath.join(INSTALL_MOUNT, op)
+    copied = 0
+    phase("Копирование ядра установщика в /boot")
+    try:
+        with TempMount(device, mount, "ro", "iso9660") as top:
+            sources = [posixpath.join(top, p.lstrip("/")) for p in [kernel_path] + list(initrds)]
+            need = 0
+            for path in sources:
+                if not os.path.isfile(path):
+                    raise OpError("На образе нет %s" % path[len(top):])
+                need += os.path.getsize(path)
+            if shutil.disk_usage(INSTALL_BOOT).free < need + INSTALL_SPARE:
+                raise OpError("В /boot мало места для ядра установщика: нужно %d МиБ" % ((need + INSTALL_SPARE) // MIB))
+            os.makedirs(target, 0o700, exist_ok=True)
+            for path, name in zip(sources, names):
+                shutil.copyfile(path, posixpath.join(target, name))
+                os.chmod(posixpath.join(target, name), 0o600)
+                copied += os.path.getsize(path)
+        initrd_names = names[1:]
+        if params.get("ram"):
+            path = posixpath.join(target, INSTALL_RAM_INITRD)
+            with open(path, "wb") as handle:
+                handle.write(newc_archive({INSTALL_RAM_HOOK: (INSTALL_RAM_SCRIPT.encode("ascii"), 0o644),
+                                           INSTALL_RAM_RELEASE_HOOK: (INSTALL_RAM_RELEASE_SCRIPT.encode("ascii"), 0o644)}))
+            os.chmod(path, 0o600)
+            initrd_names = initrd_names + [INSTALL_RAM_INITRD]
+        run(["sync"], timeout=120, check=False)
+        base = posixpath.dirname(running_kernel).rstrip("/")
+        grub_kernel = "%s/%s/%s" % (base, folder, names[0])
+        grub_initrds = ["%s/%s/%s" % (base, folder, n) for n in initrd_names]
+        custom = posixpath.join(grub["dir"], "custom.cfg")
+        original = drop_grub_block(read_text(custom), "", INSTALL_TAG)
+        with open(custom, "w", encoding="utf-8") as handle:
+            handle.write(original + ("" if not original or original.endswith("\n") else "\n")
+                         + install_block(op, prep, linux, initrd_command, grub_kernel, grub_initrds, args,
+                                         grub.get("env")))
+        entry_id = INSTALL_GRUB_ID + op
+        env = grub.get("env")
+        if env:
+            # Отметка «один раз» на разделе EFI: GRUB снимает её сам перед загрузкой пункта.
+            os.makedirs(posixpath.dirname(env["path"]), exist_ok=True)
+            tool = grub_tool("editenv")
+            if os.path.isfile(env["path"]):
+                os.unlink(env["path"])
+            run([tool, env["path"], "create"], timeout=60)
+            run([tool, env["path"], "set", "%s=%s" % (INSTALL_ESP_VAR, op)], timeout=60)
+            run(["sync"], timeout=120, check=False)
+            listed = run([tool, env["path"], "list"], timeout=60, check=False).stdout or ""
+            if "%s=%s" % (INSTALL_ESP_VAR, op) not in listed:
+                raise OpError("Отметка одноразового пункта на разделе EFI не записалась")
+        else:
+            run([grub_tool("reboot"), entry_id], timeout=60)
+            listed = run([grub_tool("editenv"), "list"], timeout=60, check=False).stdout or ""
+            if "next_entry=" + entry_id not in listed:
+                raise OpError("GRUB не принял одноразовый пункт установщика")
+    except Exception:
+        install_drop(op)
+        raise
+    return {"op": op, "entry": entry_id, "uuid": info["uuid"], "label": info["label"], "bytes": copied,
+            "kernel": grub_kernel, "args": args}
+
+
+def install_cleanup(params):
+    op = str(params.get("op") or "")
+    if op:
+        check_op(op)
+    return {"removed": install_drop(op)}
+
+
 # --- Точка входа ------------------------------------------------------------------------------
 
 
@@ -6561,6 +6983,14 @@ def main(argv, source=""):
             return reply(agent_leave())
         if command == "agent-cleanup" and len(argv) == 2:
             return reply(agent_cleanup(decode_arg(argv[1])))
+        if command == "install-support" and len(argv) == 2:
+            return reply(install_support(decode_arg(argv[1])))
+        if command == "install-write" and len(argv) == 2:
+            return reply(install_write(decode_arg(argv[1])))
+        if command == "install-boot" and len(argv) == 2:
+            return reply(install_boot(decode_arg(argv[1])))
+        if command == "install-cleanup" and len(argv) == 2:
+            return reply(install_cleanup(decode_arg(argv[1])))
         return reply({"error": "Неизвестная команда"}, 2)
     except (OpError, KeyError) as error:
         text = str(error) if isinstance(error, OpError) else "Не хватает параметра %s" % error

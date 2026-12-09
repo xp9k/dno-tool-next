@@ -1,4 +1,4 @@
-"""Маршруты редактора разделов (/partitions/*)."""
+"""Маршруты редактора разделов (/partitions/*) и установки системы с образа (/install/*)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from protocol import API_PREFIX
 from protocol.models import CLIENT_ID_HEADER
 
 
-def register_partition_routes(app: FastAPI, runtime, auth: list) -> None:
+def register_partition_routes(app: FastAPI, runtime, auth: list, owner=lambda request: None) -> None:
+    """owner(request) - пользователь программы: образ установки читается от его имени."""
     def client(request: Request) -> str:
         client_id = (request.headers.get(CLIENT_ID_HEADER) or "").strip()
         if not client_id:
@@ -20,7 +21,7 @@ def register_partition_routes(app: FastAPI, runtime, auth: list) -> None:
 
     @app.post(f"{API_PREFIX}/partitions/runs", status_code=202, dependencies=auth)
     def partitions_start(request: Request, body: dict) -> dict:
-        return runtime.partitions.start(client(request), body)
+        return runtime.partitions.start(client(request), body, owner(request))
 
     @app.post(f"{API_PREFIX}/partitions/preview", dependencies=auth)
     def partitions_preview(body: dict) -> dict:
@@ -33,6 +34,18 @@ def register_partition_routes(app: FastAPI, runtime, auth: list) -> None:
     @app.post(f"{API_PREFIX}/partitions/efi/rebuild", dependencies=auth)
     def partitions_efi_rebuild(body: dict) -> dict:
         return runtime.partitions.efi_rebuild(body)
+
+    @app.post(f"{API_PREFIX}/install/iso", dependencies=auth)
+    def install_iso(request: Request, body: dict) -> dict:
+        return runtime.partitions.open_iso(body.get("path"), owner(request))
+
+    @app.post(f"{API_PREFIX}/install/targets", dependencies=auth)
+    def install_targets(body: dict) -> dict:
+        return runtime.partitions.install_targets(body)
+
+    @app.post(f"{API_PREFIX}/partitions/runs/attach", dependencies=auth)
+    def partitions_attach(request: Request, body: dict) -> dict:
+        return runtime.partitions.attach(client(request), body)
 
     @app.get(f"{API_PREFIX}/partitions/agents", dependencies=auth)
     def partitions_agents() -> dict:

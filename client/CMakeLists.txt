@@ -166,6 +166,7 @@ add_library(dnoclient STATIC
     src/ui/tools/restoreimage.h src/ui/tools/restoreimage.cpp
     src/ui/tools/efiboot.h src/ui/tools/efiboot.cpp
     src/ui/tools/disktools.h src/ui/tools/disktools.cpp
+    src/ui/tools/remoteinstall.h src/ui/tools/remoteinstall.cpp
     src/ui/tools/partitionbar.h src/ui/tools/partitionbar.cpp
     src/ui/tools/pinger.h src/ui/tools/pinger.cpp
     src/ui/tools/pingplot.h src/ui/tools/pingplot.cpp

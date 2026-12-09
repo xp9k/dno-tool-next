@@ -51,6 +51,11 @@ QString viewerKey(const QString &iid, const QString &host, bool veyon)
     return (iid.isEmpty() ? host : iid) + (veyon ? QStringLiteral("|veyon") : QString());
 }
 
+QString installerKey(const QString &iid, const QString &host)
+{
+    return (iid.isEmpty() ? host : iid) + QStringLiteral("|install");
+}
+
 // Область окна: изображение на всю площадь, панель поверх него.
 class Stage : public QWidget
 {
@@ -416,13 +421,20 @@ void VncView::wheelEvent(QWheelEvent *event)
 // --- Окно ----------------------------------------------------------------------------------
 
 VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid, const QString &name,
-                                 const QString &host, bool control, bool veyon)
+                                 const QString &host, bool control, bool veyon, const std::optional<Direct> &direct)
     : QMainWindow(nullptr), m_connection(connection), m_iid(iid), m_host(host), m_veyon(veyon), m_control(control)
 {
     setAttribute(Qt::WA_DeleteOnClose);
     setWindowIcon(icons::icon(QStringLiteral("menu_vnc")));
     m_titleName = name.trimmed().isEmpty() ? host : name.trimmed();
     m_registryKey = viewerKey(iid, host, veyon);
+    if (direct) {
+        m_direct = true;
+        m_port = direct->port;
+        m_password = direct->password;
+        m_paramsLoaded = true;
+        m_registryKey = installerKey(iid, host);
+    }
     // Выбранный монитор - номер в раскладке, а не прямоугольник: после смены разрешения
     // или переподключения координаты другие, выбор остаётся. Запоминается для хоста.
     m_screenKey = QStringLiteral("screen:") + (iid.isEmpty() ? host : iid);
@@ -719,6 +731,10 @@ void VncViewerWindow::updateTitle()
         // Как окно удалённого доступа Veyon: пользователь сеанса, компьютер.
         const QString prefix = m_veyonUser.isEmpty() ? QString() : m_veyonUser + QStringLiteral(" - ");
         setWindowTitle(QStringLiteral("%1%2 - Veyon%3").arg(prefix, m_titleName, mode));
+        return;
+    }
+    if (m_direct) {
+        setWindowTitle(QStringLiteral("Установка - %1%2").arg(m_titleName, mode));
         return;
     }
     setWindowTitle(QStringLiteral("VNC - %1%2").arg(m_titleName, mode));
@@ -1248,6 +1264,27 @@ VncViewerWindow *openVncViewer(CoreConnection *connection, const QString &iid, c
     }
     auto *window = new VncViewerWindow(connection, iid, name, host, control, veyon);
     window->setHostInfo(hostInfo);
+    windows().insert(key, window);
+    window->show();
+    return window;
+}
+
+VncViewerWindow *openInstallerViewer(CoreConnection *connection, const QString &iid, const QString &name,
+                                     const QString &host, quint16 port, const QString &password)
+{
+    const QString key = installerKey(iid, host);
+    if (VncViewerWindow *window = windows().value(key).data()) {
+        if (window->host() == host && window->port() == port) {
+            if (window->isMinimized())
+                window->showNormal();
+            window->raise();
+            window->activateWindow();
+            return window;
+        }
+        // Новый запуск установщика (другой адрес или порт): прежнее окно закрывается.
+        window->close();
+    }
+    auto *window = new VncViewerWindow(connection, iid, name, host, true, false, VncViewerWindow::Direct{port, password});
     windows().insert(key, window);
     window->show();
     return window;

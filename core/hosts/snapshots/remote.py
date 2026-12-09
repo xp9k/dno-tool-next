@@ -167,6 +167,11 @@ class HostConnection:
             raise RemoteError(connect_reason(error)) from None
         finally:
             timer.cancel()
+        # Проверка связи раз в 15 с: хост, пропавший из сети посреди операции (перезагрузка, обрыв), закрывает
+        # соединение с ошибкой, а не оставляет ожидание ответа без конца.
+        transport = ssh.get_transport()
+        if transport is not None:
+            transport.set_keepalive(15)
         self.ssh = ssh
         sudo = should_use_sudo(self.device, creds.username)
         self.password = creds.password

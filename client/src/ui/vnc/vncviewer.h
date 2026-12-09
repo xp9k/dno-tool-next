@@ -125,9 +125,16 @@ public:
     static constexpr int MinResolutionSide = 400;
     static constexpr int ScreenDetectDelayMs = 1500;
 
-    // veyon - экран через Veyon Server хоста (туннель ядра выполняет вход Veyon).
+    // Подключение без запроса к ядру (экран установщика системы: адрес, порт и пароль известны окну).
+    struct Direct {
+        quint16 port = 0;
+        QString password;
+    };
+
+    // veyon - экран через Veyon Server хоста (туннель ядра выполняет вход Veyon); direct - адрес host,
+    // порт и пароль заданы сразу (без GET /hosts/{iid}/vnc), заголовок «Установка - <хост>».
     VncViewerWindow(CoreConnection *connection, const QString &iid, const QString &name, const QString &host,
-                    bool control, bool veyon = false);
+                    bool control, bool veyon = false, const std::optional<Direct> &direct = std::nullopt);
     ~VncViewerWindow() override;
 
     void setControl(bool control);
@@ -141,6 +148,8 @@ public:
     bool isConnected() const { return m_connected; }
     bool isVeyon() const { return m_veyon; }
     QString host() const { return m_host; }
+    quint16 port() const { return m_port; }
+    bool isDirect() const { return m_direct; }
     QList<QRect> availableScreens() const;
     // Итог функции Veyon поверх изображения (окно может быть во весь экран, строка состояния
     // главного окна не видна). state: busy, ok, error; busy держится до следующего итога.
@@ -209,6 +218,8 @@ private:
     bool m_tunnel = false;
     // Veyon Server хоста: параметры и туннель с source=veyon, окно отдельное от окна VNC.
     bool m_veyon = false;
+    // Экран установщика: параметры заданы окном, ядро их не знает.
+    bool m_direct = false;
     // Пользователь сеанса от Veyon Server (полное имя, иначе логин) - в заголовке, как у Veyon.
     QString m_veyonUser;
     bool m_passwordEntered = false;
@@ -263,6 +274,10 @@ VncViewerWindow *openVncViewer(CoreConnection *connection, const QString &iid, c
                                const QString &host, bool control, HostInfoStore *hostInfo = nullptr,
                                bool veyon = false);
 VncViewerWindow *findVncViewer(const QString &iid);
+// Экран установщика системы на хосте iid (VNC установщика с адреса host:port и паролем): своё окно,
+// не то же, что окно VNC хоста; повторный вызов поднимает его с новыми параметрами.
+VncViewerWindow *openInstallerViewer(CoreConnection *connection, const QString &iid, const QString &name,
+                                     const QString &host, quint16 port, const QString &password);
 // Закрыть все окна VNC и дождаться потоков соединений (выход из программы).
 void closeAllVncViewers();
 

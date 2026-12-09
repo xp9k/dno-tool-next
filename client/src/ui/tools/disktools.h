@@ -3,8 +3,9 @@
 // «Диски и резервные копии»: одно окно для снимков ФС, клонирования и разметки разделов. Первая
 // страница - выбор инструмента и варианта работы (снимки / и /home, папки пользователей, перенос
 // разделов с хоста на хосты, сохранение образа, перенос из образа, редактор разделов, записи загрузки
-// EFI), затем выбранный инструмент (`SnapshotsDialog`, `CloneWizardDialog`, `PartitionEditorDialog` или
-// `EfiBootDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Закрыть»
+// EFI, установка системы с ISO; группы - плитки сетки 2 x 3), затем выбранный инструмент
+// (`SnapshotsDialog`, `CloneWizardDialog`, `PartitionEditorDialog`, `EfiBootDialog` или
+// `RemoteInstallDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Закрыть»
 // общие для выбора и инструмента: у мастера они ведут по его шагам, «< Назад» с первого шага (и из
 // снимков) возвращает к выбору, закрывая инструмент с его вопросами (идущая операция). Строка
 // состояния инструмента стоит слева от кнопок. Последний выбор и вид окна - раздел [ui.disk_tools]
@@ -30,6 +31,7 @@ class CoreConnection;
 class CloneWizardDialog;
 class EfiBootDialog;
 class PartitionEditorDialog;
+class RemoteInstallDialog;
 class SnapshotsDialog;
 
 class DiskToolsDialog : public QDialog
@@ -37,9 +39,15 @@ class DiskToolsDialog : public QDialog
     Q_OBJECT
 
 public:
+    // Высота окна не следует за высотой по ширине (переносы подсказок, таблица, журнал): иначе Windows
+    // при растягивании держит окно не ниже предпочтительной высоты содержимого.
+    bool hasHeightForWidth() const override { return false; }
     // Варианты первой страницы; порядок - порядок пунктов.
     enum Tool { NoTool = -1, SnapshotsTool = 0, ProfilesTool, CloneHostsTool, CloneSaveTool, CloneImageTool,
-                PartitionEditorTool, EfiBootTool, ToolCount };
+                PartitionEditorTool, EfiBootTool, InstallTool, ToolCount };
+    // Сетка плиток первой страницы.
+    static constexpr int GridRows = 2;
+    static constexpr int GridColumns = 3;
 
     DiskToolsDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
 
@@ -54,6 +62,7 @@ public:
     CloneWizardDialog *openClone(int tool = CloneHostsTool);
     PartitionEditorDialog *openPartitionEditor();
     EfiBootDialog *openEfiBoot();
+    RemoteInstallDialog *openInstall();
     // Вернуться к выбору; false - инструмент не закрылся (операция, отказ в вопросе).
     bool showChooser();
 
@@ -65,6 +74,9 @@ public:
     CloneWizardDialog *clone() const;
     PartitionEditorDialog *partitionEditor() const;
     EfiBootDialog *efiBoot() const;
+    RemoteInstallDialog *install() const;
+    // Плитки (группы) первой страницы в порядке сетки.
+    QList<QWidget *> tiles() const { return m_tiles; }
     QRadioButton *toolButton(int tool) const;
     QPushButton *homeButton() const { return m_home; }
     QPushButton *backButton() const { return m_back; }
@@ -104,6 +116,7 @@ private:
     QPushButton *m_next = nullptr;
     QPushButton *m_close = nullptr;
     QList<QRadioButton *> m_buttons;
+    QList<QWidget *> m_tiles;
     QPointer<QDialog> m_tool;
     int m_current = NoTool;
     bool m_finishing = false;

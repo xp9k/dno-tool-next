@@ -7,10 +7,12 @@
 #include "ui/tools/clonewizard.h"
 #include "ui/tools/efiboot.h"
 #include "ui/tools/partitioneditor.h"
+#include "ui/tools/remoteinstall.h"
 #include "ui/tools/snapshots.h"
 
 #include <QButtonGroup>
 #include <QCloseEvent>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -61,6 +63,10 @@ ToolInfo toolInfo(int tool)
         return {"efi_boot", QStringLiteral("Загрузка EFI"),
                 QStringLiteral("Записи загрузки UEFI хоста: порядок загрузки, новая запись по разделу EFI и файлу "
                                "загрузчика, включение и отключение, загрузка один раз, восстановление записей")};
+    case DiskToolsDialog::InstallTool:
+        return {"topo_linux", QStringLiteral("Установка с ISO"),
+                QStringLiteral("Установить систему на хост с образа ISO этого компьютера: образ записывается в раздел "
+                               "хоста, хост загружается в установщик, установку вы ведёте через его экран по VNC")};
     default:
         return {"", QString(), QString()};
     }
@@ -83,11 +89,21 @@ DiskToolsDialog::DiskToolsDialog(CoreConnection *connection, const QJsonArray &t
     // Окно разворачивается во весь экран, как обычное.
     setWindowFlags(windowFlags() | Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint);
     setWindowTitle(chooserTitle);
-    setMinimumSize(640, 420);
+    setMinimumWidth(640);
     resize(1200, 780);
 
     auto *layout = new QVBoxLayout(this);
     m_stack = new QStackedWidget;
+    // Скрытые страницы (выбор варианта или инструмент) не задают окну минимальный размер.
+    connect(m_stack, &QStackedWidget::currentChanged, this, [this] {
+        for (int index = 0; index < m_stack->count(); ++index) {
+            QWidget *page = m_stack->widget(index);
+            page->setSizePolicy(page == m_stack->currentWidget()
+                                    ? QSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred)
+                                    : QSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored));
+        }
+        m_stack->updateGeometry();
+    });
     layout->addWidget(m_stack, 1);
     m_chooser = buildChooser();
     m_stack->addWidget(m_chooser);
@@ -138,7 +154,12 @@ QWidget *DiskToolsDialog::buildChooser()
     layout->addWidget(intro);
 
     m_choice = new QButtonGroup(this);
-    auto *groups = new QHBoxLayout;
+    // Плитки - сетка 2 x 3 с одинаковыми ячейками: пустые ячейки держат размер плиток.
+    auto *groups = new QGridLayout;
+    for (int row = 0; row < GridRows; ++row)
+        groups->setRowStretch(row, 1);
+    for (int column = 0; column < GridColumns; ++column)
+        groups->setColumnStretch(column, 1);
     const auto group = [this](const QString &title, const QList<int> &tools) {
         auto *box = new QGroupBox(title);
         auto *boxLayout = new QVBoxLayout(box);
@@ -169,11 +190,16 @@ QWidget *DiskToolsDialog::buildChooser()
         boxLayout->addStretch(1);
         return box;
     };
-    groups->addWidget(group(QStringLiteral("Снимки ФС"), {SnapshotsTool, ProfilesTool}), 1);
-    groups->addWidget(group(QStringLiteral("Клонирование разделов"), {CloneHostsTool, CloneSaveTool, CloneImageTool}), 1);
-    groups->addWidget(group(QStringLiteral("Разметка дисков"), {PartitionEditorTool, EfiBootTool}), 1);
-    layout->addLayout(groups);
-    layout->addStretch(1);
+    const auto place = [this, groups](QWidget *tile) {
+        const int index = int(m_tiles.size());
+        m_tiles.append(tile);
+        groups->addWidget(tile, index / GridColumns, index % GridColumns);
+    };
+    place(group(QStringLiteral("Снимки ФС"), {SnapshotsTool, ProfilesTool}));
+    place(group(QStringLiteral("Клонирование разделов"), {CloneHostsTool, CloneSaveTool, CloneImageTool}));
+    place(group(QStringLiteral("Разметка дисков"), {PartitionEditorTool, EfiBootTool}));
+    place(group(QStringLiteral("Установка системы"), {InstallTool}));
+    layout->addLayout(groups, 1);
     connect(m_choice, &QButtonGroup::idToggled, this, [this](int, bool on) {
         if (on)
             syncNavigation();
@@ -234,6 +260,11 @@ EfiBootDialog *DiskToolsDialog::efiBoot() const
     return qobject_cast<EfiBootDialog *>(m_tool.data());
 }
 
+RemoteInstallDialog *DiskToolsDialog::install() const
+{
+    return qobject_cast<RemoteInstallDialog *>(m_tool.data());
+}
+
 QDialog *DiskToolsDialog::openTool(int tool)
 {
     if (tool <= NoTool || tool >= ToolCount)
@@ -262,6 +293,12 @@ QDialog *DiskToolsDialog::openTool(int tool)
         connect(editor, &PartitionEditorDialog::runningChanged, this, &DiskToolsDialog::syncNavigation);
         status = editor->status();
         dialog = editor;
+    } else if (tool == InstallTool) {
+        auto *install = new RemoteInstallDialog(m_connection, tree, this);
+        install->setEmbedded();
+        connect(install, &RemoteInstallDialog::runningChanged, this, &DiskToolsDialog::syncNavigation);
+        status = install->status();
+        dialog = install;
     } else if (tool == EfiBootTool) {
         auto *efi = new EfiBootDialog(m_connection, tree, this);
         efi->setEmbedded();
@@ -317,6 +354,11 @@ EfiBootDialog *DiskToolsDialog::openEfiBoot()
     return qobject_cast<EfiBootDialog *>(openTool(EfiBootTool));
 }
 
+RemoteInstallDialog *DiskToolsDialog::openInstall()
+{
+    return qobject_cast<RemoteInstallDialog *>(openTool(InstallTool));
+}
+
 bool DiskToolsDialog::showChooser()
 {
     if (!releaseTool())
@@ -364,6 +406,11 @@ void DiskToolsDialog::syncNavigation()
     } else if (PartitionEditorDialog *editor = partitionEditor()) {
         // Во время операции с разметкой к выбору не вернуться: окно редактора держит её ход.
         m_back->setEnabled(!editor->isRunning());
+        m_next->hide();
+        m_close->show();
+    } else if (RemoteInstallDialog *tool = install()) {
+        // Во время установки к выбору не вернуться: окно держит её ход.
+        m_back->setEnabled(!tool->isRunning());
         m_next->hide();
         m_close->show();
     } else if (EfiBootDialog *efi = efiBoot()) {
@@ -443,6 +490,8 @@ void DiskToolsDialog::handleEvent(const QString &type, const QJsonObject &data)
         if (PartitionEditorDialog *tool = partitionEditor())
             tool->handleEvent(type, data);
         else if (EfiBootDialog *tool = efiBoot())
+            tool->handleEvent(type, data);
+        else if (RemoteInstallDialog *tool = install())
             tool->handleEvent(type, data);
     }
 }
