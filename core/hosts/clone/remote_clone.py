@@ -1483,6 +1483,84 @@ def signal_pids(pids, signum):
             pass
 
 
+def nm_values(text):
+    """Значения списка nmcli -g: через запятую, двоеточие, запятая и обратная косая внутри экранированы."""
+    items, current, escaped = [], "", False
+    for char in (text or "").strip():
+        if escaped:
+            current += char
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ",":
+            items.append(current)
+            current = ""
+        else:
+            current += char
+    items.append(current)
+    return [item.strip() for item in items if item.strip()]
+
+
+def network_owners():
+    """Подключение NetworkManager, по которому ядро видит хост, если оно разрешено только отдельным
+    пользователям: {"dev", "name", "users"}; иначе None.
+
+    Такое подключение (например Wi-Fi, сохранённый «только для меня») NetworkManager отключает, как
+    только у его пользователей не остаётся сеансов: их завершение оборвало бы связь посреди операции.
+    """
+    if not which("nmcli"):
+        return None
+    peer = agent_peer()
+    route = (ip_json(["route", "get", peer]) if peer else []) or ip_json(["route", "show", "default"])
+    dev = str(route[0].get("dev") or "") if route else ""
+    if not dev or not re.match(r"^[0-9A-Za-z._@:-]{1,32}$", dev):
+        return None
+    result = run_soft(["nmcli", "-g", "GENERAL.CON-UUID", "device", "show", dev], 30)
+    uuid = (result.stdout or "").strip()
+    if result.returncode != 0 or not re.match(r"^[0-9A-Fa-f-]{8,64}$", uuid):
+        return None
+    result = run_soft(["nmcli", "-g", "connection.id,connection.permissions", "connection", "show", "uuid", uuid], 30)
+    lines = (result.stdout or "").splitlines()
+    if result.returncode != 0 or not lines:
+        return None
+    users = []
+    for item in nm_values(lines[1] if len(lines) > 1 else ""):
+        kind, _, rest = item.partition(":")
+        name = rest.split(":")[0]
+        if kind == "user" and name and name not in users:
+            users.append(name)
+    if not users:
+        return None
+    name = "".join(nm_values(lines[0].replace(",", "\\,"))) or dev
+    return {"dev": dev, "name": name, "users": users}
+
+
+def network_guard(ending):
+    """Отказ до завершения сеансов, если связь с хостом держится на подключении этих пользователей.
+
+    ending - имена пользователей, чьи сеансы будут завершены. Подключение остаётся, пока у одного из
+    его пользователей есть сеанс, который не завершается.
+    """
+    net = network_owners()
+    if not net:
+        return
+    hit = [name for name in net["users"] if name in ending]
+    if not hit:
+        return
+    logged = set(user_name(item["uid"]) for item in list_sessions() or [])
+    if any(name in logged and name not in ending for name in net["users"]):
+        return
+    raise OpError(network_text(net, hit))
+
+
+def network_text(net, users):
+    who = ("пользователю " if len(users) == 1 else "пользователям ") + ", ".join(users)
+    return ("Связь с хостом идёт через сетевое подключение «%s» (%s), разрешённое только %s: при завершении сеанса "
+            "NetworkManager отключит его, и хост пропадёт из сети посреди операции. Сделайте подключение доступным "
+            "всем пользователям (в его параметрах: «Все пользователи могут подключаться к этой сети», пароль "
+            "хранить для всех) или подключите хост проводом" % (net["name"], net["dev"], who))
+
+
 def release_mounts(targets, notes):
     """Завершить всё, что работает внутри точек: сеансы пользователей, их службы, процессы.
 
@@ -1497,6 +1575,8 @@ def release_mounts(targets, notes):
     uids = sorted(set(item["uid"] for item in holders if item["uid"] >= low))
     own = own_session()
     sessions = [item for item in list_sessions() or [] if item["uid"] in uids and item["id"] != own]
+    # Ничего не завершено, пока не ясно, что связь с хостом переживёт выход этих пользователей.
+    network_guard(set(user_name(uid) for uid in uids))
     if sessions:
         phase("Завершение сеансов пользователей")
         for item in sessions:

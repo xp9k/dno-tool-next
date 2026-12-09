@@ -1153,6 +1153,96 @@ def stop_user_managers(users):
     return warnings
 
 
+def soft_run(command, timeout=30):
+    """Команда, чей сбой не ошибка: пустой вывод и код -1 вместо исключения."""
+    try:
+        return run(command, timeout=timeout, check=False)
+    except OpError as error:
+        return subprocess.CompletedProcess(command, -1, "", str(error))
+
+
+def nm_values(text):
+    """Значения списка nmcli -g: через запятую, двоеточие, запятая и обратная косая внутри экранированы."""
+    items, current, escaped = [], "", False
+    for char in (text or "").strip():
+        if escaped:
+            current += char
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ",":
+            items.append(current)
+            current = ""
+        else:
+            current += char
+    items.append(current)
+    return [item.strip() for item in items if item.strip()]
+
+
+def network_owners():
+    """Подключение NetworkManager, по которому ядро видит хост, если оно разрешено только отдельным
+    пользователям: {"dev", "name", "users"}; иначе None.
+
+    Такое подключение (например Wi-Fi, сохранённый «только для меня») NetworkManager отключает, как
+    только у его пользователей не остаётся сеансов: их завершение оборвало бы связь посреди операции.
+    """
+    if not shutil.which("nmcli"):
+        return None
+    bits = os.environ.get("SSH_CONNECTION", "").split()
+    peer = bits[0] if bits and re.match(r"^[0-9A-Fa-f.:]{2,45}$", bits[0]) else ""
+    route = []
+    for args in (["route", "get", peer] if peer else None, ["route", "show", "default"]):
+        if not args or route:
+            continue
+        try:
+            data = json.loads(soft_run(["ip", "-j"] + args).stdout or "[]")
+        except ValueError:
+            data = []
+        route = data if isinstance(data, list) else []
+    dev = str(route[0].get("dev") or "") if route and isinstance(route[0], dict) else ""
+    if not dev or not re.match(r"^[0-9A-Za-z._@:-]{1,32}$", dev):
+        return None
+    result = soft_run(["nmcli", "-g", "GENERAL.CON-UUID", "device", "show", dev])
+    uuid = (result.stdout or "").strip()
+    if result.returncode != 0 or not re.match(r"^[0-9A-Fa-f-]{8,64}$", uuid):
+        return None
+    result = soft_run(["nmcli", "-g", "connection.id,connection.permissions", "connection", "show", "uuid", uuid])
+    lines = (result.stdout or "").splitlines()
+    if result.returncode != 0 or not lines:
+        return None
+    users = []
+    for item in nm_values(lines[1] if len(lines) > 1 else ""):
+        kind, _, rest = item.partition(":")
+        name = rest.split(":")[0]
+        if kind == "user" and name and name not in users:
+            users.append(name)
+    if not users:
+        return None
+    name = "".join(nm_values(lines[0].replace(",", "\\,"))) or dev
+    return {"dev": dev, "name": name, "users": users}
+
+
+def network_guard(ending, sessions, own):
+    """Отказ до завершения сеансов, если связь с хостом держится на подключении этих пользователей.
+
+    ending - имена пользователей, чьи сеансы будут завершены; sessions - все сеансы. Подключение
+    остаётся, пока у одного из его пользователей есть сеанс, который не завершается.
+    """
+    net = network_owners()
+    if not net:
+        return
+    hit = [name for name in net["users"] if name in ending]
+    if not hit:
+        return
+    if any(item["name"] in net["users"] and item["name"] not in ending and item["id"] != own for item in sessions):
+        return
+    who = ("пользователю " if len(hit) == 1 else "пользователям ") + ", ".join(hit)
+    raise OpError("Связь с хостом идёт через сетевое подключение «%s» (%s), разрешённое только %s: при завершении "
+                  "сеанса NetworkManager отключит его, и хост пропадёт из сети посреди операции. Сделайте подключение "
+                  "доступным всем пользователям (в его параметрах: «Все пользователи могут подключаться к этой сети», "
+                  "пароль хранить для всех) или подключите хост проводом" % (net["name"], net["dev"], who))
+
+
 def end_sessions(names=None):
     """Завершить сеансы пользователей за этим компьютером (графические и консольные).
 
@@ -1171,6 +1261,8 @@ def end_sessions(names=None):
                and (names is None or item["name"] in names)]
     if not targets:
         return [], []
+    # Ничего не завершено, пока не ясно, что связь с хостом переживёт выход этих пользователей.
+    network_guard(set(item["name"] for item in targets), sessions, own)
     graceful = set()
     kde_users = set()
     for item in targets:
