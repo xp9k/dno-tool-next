@@ -946,6 +946,22 @@ void PartitionEditorDialog::rebuild()
             if (key == m_selected)
                 current = line;
         }
+        // Диск без разделов и без свободного места (ФС, LVM или RAID на всём диске) рисуется одной
+        // полосой во весь диск: иначе его нельзя выбрать на полосе.
+        if (bar.segments.isEmpty()) {
+            PartitionSegment whole;
+            whole.key = QLatin1String("disk:") + path;
+            whole.size = bar.size;
+            whole.fstype = str(disk, "fstype");
+            whole.unavailable = true;
+            whole.selected = whole.key == m_selected;
+            whole.text = whole.fstype.isEmpty() ? QStringLiteral("весь диск") : fsTitle(whole.fstype);
+            QString tip = str(disk, "table_reason");
+            if (tip.isEmpty())
+                tip = str(disk, "reason");
+            whole.toolTip = tip.isEmpty() ? QStringLiteral("%1, %2").arg(path, sizeText(bar.size)) : tip;
+            bar.segments.append(whole);
+        }
         bars.append(bar);
     }
     m_table->expandAll();
@@ -1037,6 +1053,8 @@ void PartitionEditorDialog::updateActions()
         restoreReason = queued;
     else if (isPart && part.value(QStringLiteral("extended")).toBool())
         restoreReason = QStringLiteral("Расширенный раздел");
+    else if (!free.isEmpty() && !createReason.isEmpty())
+        restoreReason = createReason;
     set(RestoreAction, isPart || !free.isEmpty(), restoreReason);
     // Сохранение читает раздел источником клонирования: хост в системе, разметка без очереди.
     QString saveReason;

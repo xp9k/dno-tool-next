@@ -291,8 +291,11 @@ class Layout:
         return min(low, part["start"]), max(high, part["start"] + part["size"])
 
     def free(self, disk: dict[str, Any]) -> list[dict[str, int]]:
-        """Свободные места диска не меньше 1 МиБ (выровненные)."""
-        if disk["table"] == "none":
+        """Свободные места диска не меньше 1 МиБ (выровненные).
+
+        Пустой диск без таблицы - свободное место во весь диск (разделы в нём создаются после таблицы);
+        диск, занятый целиком (ФС, LVM, RAID), свободного места не имеет."""
+        if disk["table"] == "none" and (disk["fstype"] or disk["holders"] or disk["partitions"]):
             return []
         first, last = self.bounds(disk)
         regions = []
