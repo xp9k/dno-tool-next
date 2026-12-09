@@ -6,6 +6,7 @@
 #include "ui/common/icons.h"
 #include "ui/common/viewstate.h"
 #include "ui/main/devicetree.h"
+#include "ui/tools/clonemodel.h"
 #include "ui/tools/efiboot.h"
 
 #include <QAction>
@@ -565,6 +566,8 @@ void PartitionEditorDialog::setEmbedded()
         layout()->setContentsMargins(0, 0, 0, 0);
     // QDialog::showEvent иначе двигает виджет, как окно, к центру родителя.
     setAttribute(Qt::WA_Moved);
+    // Минимальный размер задаёт окно-владелец.
+    setMinimumSize(0, 0);
     m_closeRow->hide();
 }
 
@@ -882,9 +885,12 @@ void PartitionEditorDialog::rebuild()
                     tip.append(QStringLiteral("Подключён: %1").arg(shown.join(QStringLiteral(", "))));
                 if (!str(item, "fstab_mount").isEmpty())
                     tip.append(QStringLiteral("В /etc/fstab: %1").arg(str(item, "fstab_mount")));
+                const QStringList sessions = item.value(QStringLiteral("sessions")).toVariant().toStringList();
+                if (!sessions.isEmpty())
+                    tip.append(QStringLiteral("Пользователи: %1").arg(cloneNamesText(sessions)));
                 const QStringList users = item.value(QStringLiteral("users")).toVariant().toStringList();
                 if (!users.isEmpty())
-                    tip.append(QStringLiteral("Используют: %1").arg(users.join(QStringLiteral(", "))));
+                    tip.append(QStringLiteral("Используют: %1").arg(cloneNamesText(users)));
                 if (!pending.isEmpty())
                     tip.append(QStringLiteral("В очереди: ") + pending.join(QStringLiteral("; ")));
                 for (int column = 0; column < ColumnCount; ++column)
@@ -1377,7 +1383,7 @@ void PartitionEditorDialog::unmountPartition()
                         : QStringLiteral("Отключить %1 (%2)?").arg(str(part, "path"),
                                                                     part.value(QStringLiteral("mountpoints")).toVariant().toStringList().join(QStringLiteral(", ")));
     if (!users.isEmpty())
-        text += QStringLiteral("\nРаздел используют: %1.").arg(users.join(QStringLiteral(", ")));
+        text += QStringLiteral("\nРаздел используют: %1.").arg(cloneNamesText(users));
     if (QMessageBox::question(this, windowTitleText, text, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
         == QMessageBox::Yes)
         startMount(true, str(part, "path"));

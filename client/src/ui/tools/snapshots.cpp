@@ -1367,6 +1367,8 @@ void SnapshotsDialog::setEmbedded()
         layout()->setContentsMargins(0, 0, 0, 0);
     // QDialog::showEvent иначе двигает виджет, как окно, к центру родителя.
     setAttribute(Qt::WA_Moved);
+    // Минимальный размер задаёт окно-владелец.
+    setMinimumSize(0, 0);
     // «Закрыть» и «Назад» - у окна-владельца, строку состояния оно забирает к себе.
     m_buttonBox->hide();
 }

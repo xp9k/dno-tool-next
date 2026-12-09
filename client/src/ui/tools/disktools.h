@@ -66,6 +66,7 @@ public:
     PartitionEditorDialog *partitionEditor() const;
     EfiBootDialog *efiBoot() const;
     QRadioButton *toolButton(int tool) const;
+    QPushButton *homeButton() const { return m_home; }
     QPushButton *backButton() const { return m_back; }
     QPushButton *nextButton() const { return m_next; }
     QPushButton *closeButton() const { return m_close; }
@@ -98,6 +99,7 @@ private:
     QHBoxLayout *m_bottom = nullptr;
     QLabel *m_chooserStatus = nullptr;
     QPointer<QLabel> m_toolStatus;
+    QPushButton *m_home = nullptr;
     QPushButton *m_back = nullptr;
     QPushButton *m_next = nullptr;
     QPushButton *m_close = nullptr;

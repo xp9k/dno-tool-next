@@ -80,8 +80,10 @@ DiskToolsDialog::DiskToolsDialog(CoreConnection *connection, const QJsonArray &t
     : QDialog(parent), m_connection(connection), m_tree(tree)
 {
     setSizeGripEnabled(true);
+    // Окно разворачивается во весь экран, как обычное.
+    setWindowFlags(windowFlags() | Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint);
     setWindowTitle(chooserTitle);
-    setMinimumSize(820, 540);
+    setMinimumSize(640, 420);
     resize(1200, 780);
 
     auto *layout = new QVBoxLayout(this);
@@ -94,6 +96,12 @@ DiskToolsDialog::DiskToolsDialog(CoreConnection *connection, const QJsonArray &t
     m_bottom = new QHBoxLayout;
     m_chooserStatus = new QLabel(QStringLiteral("Выберите вариант и нажмите «Далее»"));
     m_bottom->addWidget(m_chooserStatus, 1);
+    // «В начало» - к выбору инструмента с любого шага мастера.
+    m_home = new QPushButton(icons::icon(QStringLiteral("menu_home")), QStringLiteral("В начало"));
+    m_home->setProperty("dnoIconKey", QStringLiteral("menu_home"));
+    m_home->setToolTip(QStringLiteral("Вернуться к выбору инструмента"));
+    m_home->setAutoDefault(false);
+    m_bottom->addWidget(m_home);
     m_back = new QPushButton(QStringLiteral("< Назад"));
     m_next = new QPushButton(QStringLiteral("Далее >"));
     m_next->setDefault(true);
@@ -102,6 +110,7 @@ DiskToolsDialog::DiskToolsDialog(CoreConnection *connection, const QJsonArray &t
     m_bottom->addWidget(m_next);
     m_bottom->addWidget(m_close);
     layout->addLayout(m_bottom);
+    connect(m_home, &QPushButton::clicked, this, [this] { showChooser(); });
     connect(m_back, &QPushButton::clicked, this, &DiskToolsDialog::goBack);
     connect(m_next, &QPushButton::clicked, this, &DiskToolsDialog::goNext);
     connect(m_close, &QPushButton::clicked, this, &DiskToolsDialog::reject);
@@ -341,6 +350,8 @@ void DiskToolsDialog::goBack()
 
 void DiskToolsDialog::syncNavigation()
 {
+    // «В начало» - у мастера клонирования: у остальных инструментов к выбору ведёт «Назад».
+    m_home->setVisible(clone() != nullptr);
     if (CloneWizardDialog *wizard = clone()) {
         // Кнопки мастера скрыты, их состояние повторяют общие.
         const int page = wizard->currentPage();
@@ -349,6 +360,7 @@ void DiskToolsDialog::syncNavigation()
         m_next->setText(wizard->nextButton()->text());
         m_next->setEnabled(wizard->nextButton()->isEnabled());
         m_close->setVisible(wizard->closeAllowed());
+        m_home->setEnabled(!wizard->isRunning());
     } else if (PartitionEditorDialog *editor = partitionEditor()) {
         // Во время операции с разметкой к выбору не вернуться: окно редактора держит её ход.
         m_back->setEnabled(!editor->isRunning());

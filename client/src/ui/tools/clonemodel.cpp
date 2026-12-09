@@ -62,10 +62,10 @@ QString partitionTip(const ClonePartition &part)
         lines.append(QStringLiteral("Смонтирован: %1").arg(part.mountpoints.join(QStringLiteral(", "))));
     else if (!part.fstabMount.isEmpty())
         lines.append(QStringLiteral("В fstab: %1").arg(part.fstabMount));
-    if (!part.users.isEmpty())
-        lines.append(QStringLiteral("Работают: %1").arg(part.users.join(QStringLiteral(", "))));
     if (!part.sessions.isEmpty())
-        lines.append(QStringLiteral("Пользователи: %1").arg(part.sessions.join(QStringLiteral(", "))));
+        lines.append(QStringLiteral("Пользователи: %1").arg(cloneNamesText(part.sessions)));
+    if (!part.users.isEmpty())
+        lines.append(QStringLiteral("Работают: %1").arg(cloneNamesText(part.users)));
     if (!part.reason.isEmpty())
         lines.append(part.reason);
     return lines.join(QLatin1Char('\n'));
@@ -330,6 +330,13 @@ QString cloneStateText(const QString &state)
 QString cloneShortName(const QString &path)
 {
     return path.startsWith(QLatin1String("/dev/")) ? path.mid(5) : path;
+}
+
+QString cloneNamesText(const QStringList &names, int limit)
+{
+    if (names.size() <= limit)
+        return names.join(QStringLiteral(", "));
+    return QStringLiteral("%1 и ещё %2").arg(names.mid(0, limit).join(QStringLiteral(", "))).arg(names.size() - limit);
 }
 
 QList<PartitionDisk> cloneSourceBars(const CloneInspect &inspect, const QSet<QString> &selected)

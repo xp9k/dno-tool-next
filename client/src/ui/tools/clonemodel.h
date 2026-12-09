@@ -125,6 +125,9 @@ QString cloneActionText(const ClonePlanRow &row);
 QString cloneStateText(const QString &state);
 // Имя устройства без /dev/.
 QString cloneShortName(const QString &path);
+// Перечень имён для подсказки: первые limit через запятую и «и ещё N» (на сеансе KDE процессов
+// десятки, полный список растягивал подсказку на весь экран).
+QString cloneNamesText(const QStringList &names, int limit = 6);
 
 // Полосы источника: selected - ключи выбранных разделов.
 QList<PartitionDisk> cloneSourceBars(const CloneInspect &inspect, const QSet<QString> &selected);

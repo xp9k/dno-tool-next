@@ -810,6 +810,8 @@ void CloneWizardDialog::setEmbedded()
         layout()->setContentsMargins(0, 0, 0, 0);
     // QDialog::showEvent иначе двигает виджет, как окно, к центру родителя.
     setAttribute(Qt::WA_Moved);
+    // Минимальный размер задаёт окно-владелец.
+    setMinimumSize(0, 0);
     // Кнопки шагов - у окна-владельца (navigationChanged), строку состояния оно забирает к себе.
     m_back->hide();
     m_next->hide();

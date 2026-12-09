@@ -469,8 +469,17 @@ void EfiBootDialog::build(const QJsonArray *tree)
     m_toolbar->addWidget(spacer);
     m_toolbar->addAction(makeAction(ResetAction, QStringLiteral("Сбросить"), "ve_undo",
                                     QStringLiteral("Вернуть записи, как на хосте")));
-    m_toolbar->addAction(makeAction(ApplyAction, QStringLiteral("Применить"), "result_success",
-                                    QStringLiteral("Записать изменения в NVRAM хоста")));
+    // «Применить» - с подписью: своя кнопка, панель не переводит её в «только значки».
+    auto *apply = new QToolButton;
+    apply->setDefaultAction(makeAction(ApplyAction, QStringLiteral("Применить"), "result_success",
+                                       QStringLiteral("Записать изменения в NVRAM хоста")));
+    apply->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    // Стиль панели ограничивает кнопки шириной значка: подписи нужна своя ширина.
+    apply->setStyleSheet(QStringLiteral("QToolButton { max-width: 1000px; padding: 0 6px; }"));
+    apply->setIconSize(m_toolbar->iconSize());
+    apply->setAutoRaise(true);
+    connect(m_toolbar, &QToolBar::iconSizeChanged, apply, &QToolButton::setIconSize);
+    m_toolbar->addWidget(apply);
     layout->addWidget(m_toolbar);
 
     m_table = new QTreeWidget;
@@ -521,15 +530,22 @@ void EfiBootDialog::build(const QJsonArray *tree)
     });
 
     auto *bottom = new QHBoxLayout;
-    bottom->addWidget(new QLabel(QStringLiteral("Задержка меню прошивки:")));
+    // Подпись и поле задержки - вплотную и своей ширины: строку состояния встроенного окна забирает
+    // владелец, и без растяжки после поля они делили бы всю ширину строки.
+    auto *timeoutLabel = new QLabel(QStringLiteral("&Задержка меню прошивки:"));
+    timeoutLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    bottom->addWidget(timeoutLabel);
     m_timeout = new QSpinBox;
     m_timeout->setRange(0, 65535);
     m_timeout->setSuffix(QStringLiteral(" с"));
     m_timeout->setEnabled(false);
+    m_timeout->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    timeoutLabel->setBuddy(m_timeout);
     bottom->addWidget(m_timeout);
     m_status = new QLabel;
     m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
     bottom->addWidget(m_status, 1);
+    bottom->addStretch(0);
     auto *close = new QPushButton(QStringLiteral("Закрыть"));
     connect(close, &QPushButton::clicked, this, &EfiBootDialog::reject);
     bottom->addWidget(close);
@@ -582,6 +598,8 @@ void EfiBootDialog::setEmbedded()
         layout()->setContentsMargins(0, 0, 0, 0);
     // QDialog::showEvent иначе двигает виджет, как окно, к центру родителя.
     setAttribute(Qt::WA_Moved);
+    // Минимальный размер задаёт окно-владелец.
+    setMinimumSize(0, 0);
     m_closeButton->hide();
 }
 
