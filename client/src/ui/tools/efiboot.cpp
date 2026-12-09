@@ -425,7 +425,8 @@ void EfiBootDialog::build(const QJsonArray *tree)
     layout->addWidget(m_hint);
 
     // Панель как у главного окна (значки 32x32, только значки: подписи - в подсказках).
-    m_toolbar = new BaseToolbar;
+    auto *toolbar = new BaseToolbar;
+    m_toolbar = toolbar;
     m_toolbar->addAction(makeAction(CreateAction, QStringLiteral("Создать…"), "menu_new_file",
                                     QStringLiteral("Новая запись: раздел EFI и файл загрузчика на нём")));
     m_toolbar->addAction(makeAction(EditAction, QStringLiteral("Изменить…"), "menu_edit_file",
@@ -469,17 +470,9 @@ void EfiBootDialog::build(const QJsonArray *tree)
     m_toolbar->addWidget(spacer);
     m_toolbar->addAction(makeAction(ResetAction, QStringLiteral("Сбросить"), "ve_undo",
                                     QStringLiteral("Вернуть записи, как на хосте")));
-    // «Применить» - с подписью: своя кнопка, панель не переводит её в «только значки».
-    auto *apply = new QToolButton;
-    apply->setDefaultAction(makeAction(ApplyAction, QStringLiteral("Применить"), "result_success",
-                                       QStringLiteral("Записать изменения в NVRAM хоста")));
-    apply->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    // Стиль панели ограничивает кнопки шириной значка: подписи нужна своя ширина.
-    apply->setStyleSheet(QStringLiteral("QToolButton { max-width: 1000px; padding: 0 6px; }"));
-    apply->setIconSize(m_toolbar->iconSize());
-    apply->setAutoRaise(true);
-    connect(m_toolbar, &QToolBar::iconSizeChanged, apply, &QToolButton::setIconSize);
-    m_toolbar->addWidget(apply);
+    // «Применить» - с подписью.
+    toolbar->addLabeledAction(makeAction(ApplyAction, QStringLiteral("Применить"), "result_success",
+                                         QStringLiteral("Записать изменения в NVRAM хоста")));
     layout->addWidget(m_toolbar);
 
     m_table = new QTreeWidget;

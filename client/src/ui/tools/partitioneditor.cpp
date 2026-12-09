@@ -6,6 +6,7 @@
 #include "ui/common/icons.h"
 #include "ui/common/viewstate.h"
 #include "ui/main/devicetree.h"
+#include "ui/main/toolbars.h"
 #include "ui/tools/clonemodel.h"
 #include "ui/tools/efiboot.h"
 
@@ -367,9 +368,9 @@ QWidget *PartitionEditorDialog::buildRight()
     head->addWidget(m_progress);
     layout->addLayout(head);
 
-    m_toolbar = new QToolBar;
-    m_toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_toolbar->setIconSize(QSize(16, 16));
+    // Панель как у главного окна (значки 32x32, только значки: подписи - в подсказках).
+    auto *toolbar = new BaseToolbar;
+    m_toolbar = toolbar;
     // Кнопка-меню группы: пункты - действия, кнопка выключена, когда выключены все пункты.
     const auto group = [this](const QString &text, const char *icon, const QList<QAction *> &items) {
         auto *menu = new QMenu(this);
@@ -443,23 +444,21 @@ QWidget *PartitionEditorDialog::buildRight()
     m_agentBar->hide();
     layout->addWidget(m_agentBar);
     layout->addWidget(m_toolbar);
-    m_toolbar->installEventFilter(this);
-    fitToolbar();
-    // Действия очереди - у вкладок очереди и журнала: на узком окне панель разделов прячет хвост в меню.
-    m_queueBar = new QToolBar;
-    m_queueBar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_queueBar->setIconSize(QSize(16, 16));
+    // Действия очереди - у правого края панели, «Применить» - с подписью.
+    auto *spacer = new QWidget;
+    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    toolbar->addWidget(spacer);
     // «Отменить»: последняя операция очереди убирается и с полос.
     QAction *undo = makeAction(UndoAction, QStringLiteral("Отменить"), "ve_undo",
                                QStringLiteral("Убрать последнюю операцию из очереди (Ctrl+Z)"));
     undo->setShortcut(QKeySequence::Undo);
     undo->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     addAction(undo);
-    m_queueBar->addAction(undo);
-    m_queueBar->addAction(makeAction(ClearAction, QStringLiteral("Очистить"), "menu_uncheck_all",
-                                     QStringLiteral("Убрать все операции из очереди")));
-    m_queueBar->addAction(makeAction(ApplyAction, QStringLiteral("Применить"), "result_success",
-                                     QStringLiteral("Выполнить очередь операций на хосте")));
+    toolbar->addAction(undo);
+    toolbar->addAction(makeAction(ClearAction, QStringLiteral("Очистить"), "menu_uncheck_all",
+                                  QStringLiteral("Убрать все операции из очереди")));
+    toolbar->addLabeledAction(makeAction(ApplyAction, QStringLiteral("Применить"), "result_success",
+                                         QStringLiteral("Выполнить очередь операций на хосте")));
 
     connect(action(CreateAction), &QAction::triggered, this, &PartitionEditorDialog::createPartition);
     connect(action(DeleteAction), &QAction::triggered, this, &PartitionEditorDialog::deletePartition);
@@ -547,7 +546,6 @@ QWidget *PartitionEditorDialog::buildRight()
     m_log->setMaximumBlockCount(5000);
     m_tabs->addTab(m_queue, QStringLiteral("Очередь"));
     m_tabs->addTab(m_log, QStringLiteral("Журнал"));
-    m_tabs->setCornerWidget(m_queueBar, Qt::TopRightCorner);
     lowerLayout->addWidget(m_tabs, 1);
     m_vsplit->addWidget(lower);
     m_vsplit->setStretchFactor(0, 3);
@@ -744,27 +742,6 @@ void PartitionEditorDialog::refreshSelection()
     }
     m_bar->setDisks(m_barDisks);
     updateActions();
-}
-
-void PartitionEditorDialog::fitToolbar()
-{
-    // Подписи кнопок, пока помещаются; на узком окне или крупном шрифте - только значки (подсказки
-    // остаются), чтобы ничего не уходило в меню переполнения.
-    if (m_fittingToolbar)
-        return;
-    m_fittingToolbar = true;
-    m_toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    const int needed = m_toolbar->sizeHint().width();
-    if (m_toolbar->width() < needed)
-        m_toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    m_fittingToolbar = false;
-}
-
-bool PartitionEditorDialog::eventFilter(QObject *watched, QEvent *event)
-{
-    if (watched == m_toolbar && (event->type() == QEvent::Resize || event->type() == QEvent::FontChange))
-        QTimer::singleShot(0, this, &PartitionEditorDialog::fitToolbar);
-    return QDialog::eventFilter(watched, event);
 }
 
 void PartitionEditorDialog::fitBars()

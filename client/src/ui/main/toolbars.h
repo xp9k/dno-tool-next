@@ -26,6 +26,10 @@ class BaseToolbar : public QToolBar
 public:
     explicit BaseToolbar(QWidget *parent = nullptr);
 
+    // Кнопка действия с подписью рядом со значком (значок - размера панели): стиль панели ограничивает
+    // остальные кнопки шириной значка, этой даётся ширина подписи.
+    QToolButton *addLabeledAction(QAction *action);
+
 protected:
     QAction *addIconAction(const QString &text, const QString &iconKey, const QString &tip, bool toggle = false);
     bool event(QEvent *event) override;

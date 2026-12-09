@@ -50,6 +50,19 @@ BaseToolbar::BaseToolbar(QWidget *parent) : QToolBar(parent)
     setStyleSheet(QLatin1String(ToolbarQss));
 }
 
+QToolButton *BaseToolbar::addLabeledAction(QAction *action)
+{
+    auto *button = new QToolButton;
+    button->setDefaultAction(action);
+    button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    button->setStyleSheet(QStringLiteral("QToolButton { max-width: 1000px; padding: 0 6px; }"));
+    button->setIconSize(iconSize());
+    button->setAutoRaise(true);
+    connect(this, &QToolBar::iconSizeChanged, button, &QToolButton::setIconSize);
+    addWidget(button);
+    return button;
+}
+
 QAction *BaseToolbar::addIconAction(const QString &text, const QString &iconKey, const QString &tip, bool toggle)
 {
     auto *action = new QAction(toggle ? icons::toggleIcon(iconKey) : icons::icon(iconKey), text, this);

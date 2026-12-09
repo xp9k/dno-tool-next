@@ -125,7 +125,6 @@ public slots:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
-    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     QWidget *buildRight();
@@ -134,7 +133,6 @@ private:
     void requestPreview();
     void rebuild();
     void fitBars();
-    void fitToolbar();
     void refreshSelection();
     void updateActions();
     void setRunning(const QString &runId, const QString &action);
@@ -170,10 +168,8 @@ private:
     QLineEdit *m_search = nullptr;
     QLabel *m_title = nullptr;
     QToolBar *m_toolbar = nullptr;
-    QToolBar *m_queueBar = nullptr;
     QToolButton *m_refreshButton = nullptr;
     QScrollArea *m_barScroll = nullptr;
-    bool m_fittingToolbar = false;
     QList<QPair<QAction *, QList<QAction *>>> m_groups;  // кнопки-меню панели и их пункты
     QProgressBar *m_progress = nullptr;
     PartitionBarWidget *m_bar = nullptr;
