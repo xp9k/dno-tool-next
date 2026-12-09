@@ -350,7 +350,7 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
         if (arg == QLatin1String("run"))
             QObject::connect(map, &dno::TopologyMapDialog::loaded, map, [map] { map->startScan(); });
     } else if (name == QLatin1String("disktools")) {
-        // «Снимки и клонирование»: страница выбора инструмента.
+        // «Диски и резервные копии»: страница выбора инструмента.
         window.openDiskTools(false);
     } else if (name == QLatin1String("partitions")) {
         // «Редактор разделов» с разметкой-образцом первого хоста дерева и операцией в очереди.

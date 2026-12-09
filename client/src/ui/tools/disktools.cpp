@@ -72,7 +72,7 @@ bool isCloneTool(int tool)
            || tool == DiskToolsDialog::CloneImageTool;
 }
 
-const QString chooserTitle = QStringLiteral("Снимки и клонирование: выбор инструмента");
+const QString chooserTitle = QStringLiteral("Диски и резервные копии: выбор инструмента");
 
 } // namespace
 
@@ -434,7 +434,10 @@ void DiskToolsDialog::handleEvent(const QString &type, const QJsonObject &data)
         if (SnapshotsDialog *tool = snapshots())
             tool->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("clone."))) {
+        // Клонирование ведут мастер и «Восстановить из образа» редактора разделов.
         if (CloneWizardDialog *tool = clone())
+            tool->handleEvent(type, data);
+        else if (PartitionEditorDialog *tool = partitionEditor())
             tool->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("partitions."))) {
         if (PartitionEditorDialog *tool = partitionEditor())

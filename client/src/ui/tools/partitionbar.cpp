@@ -1,6 +1,7 @@
 #include "ui/tools/partitionbar.h"
 
 #include <QHelpEvent>
+#include <QKeyEvent>
 #include <QLocale>
 #include <QMouseEvent>
 #include <QPainter>
@@ -28,16 +29,48 @@ QColor textOn(const QColor &background)
     return background.lightnessF() > 0.55 ? QColor(20, 20, 20) : QColor(250, 250, 250);
 }
 
+QString sizeText(qint64 value)
+{
+    const QString units[] = {QStringLiteral("Б"), QStringLiteral("КиБ"), QStringLiteral("МиБ"), QStringLiteral("ГиБ"),
+                             QStringLiteral("ТиБ")};
+    double size = double(std::max<qint64>(value, 0));
+    int unit = 0;
+    while (size >= 1024 && unit < 4) {
+        size /= 1024;
+        ++unit;
+    }
+    const QString number = unit == 0 ? QString::number(qint64(size)) : QLocale().toString(size, 'f', 1);
+    return number + QLatin1Char(' ') + units[unit];
+}
+
+qint64 alignUp(qint64 value, qint64 align)
+{
+    return (value + align - 1) / align * align;
+}
+
+qint64 alignDown(qint64 value, qint64 align)
+{
+    return value / align * align;
+}
+
+qint64 alignNear(qint64 value, qint64 align)
+{
+    return (value + align / 2) / align * align;
+}
+
 } // namespace
 
 PartitionBarWidget::PartitionBarWidget(QWidget *parent) : QWidget(parent)
 {
     setMouseTracking(true);
+    setFocusPolicy(Qt::ClickFocus);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 }
 
 void PartitionBarWidget::setDisks(const QList<PartitionDisk> &disks)
 {
+    // Новая разметка (ответ ядра) во время перетаскивания: прежние пределы больше не верны.
+    cancelDrag();
     m_disks = disks;
     updateGeometry();
     update();
@@ -47,6 +80,23 @@ void PartitionBarWidget::setPlaceholder(const QString &text)
 {
     m_placeholder = text;
     update();
+}
+
+void PartitionBarWidget::setInteractive(bool interactive)
+{
+    m_interactive = interactive;
+    if (!interactive) {
+        cancelDrag();
+        unsetCursor();
+    }
+}
+
+QPoint PartitionBarWidget::edgePoint(int disk, int segment, bool left) const
+{
+    const QRect rect = segmentRect(disk, segment);
+    if (rect.isNull())
+        return {};
+    return QPoint(left ? rect.left() + 1 : rect.left() + rect.width() - 2, rect.center().y());
 }
 
 QColor PartitionBarWidget::fsColor(const QString &fstype)
@@ -213,18 +263,288 @@ void PartitionBarWidget::paintEvent(QPaintEvent *)
         for (int segment = 0; segment < item.segments.size(); ++segment)
             paintSegment(painter, segmentRect(disk, segment), item.segments.at(segment));
     }
+    if (isDragging() && m_drag.moved) {
+        // Место раздела (сам раздел и свободное рядом) рисуется заново: свободное, а поверх - раздел
+        // на новом месте.
+        const QRect bar = barRect(m_drag.disk);
+        const int left = int(std::floor(m_drag.anchors.constFirst().first));
+        const int right = int(std::ceil(m_drag.anchors.constLast().first));
+        PartitionSegment free;
+        free.kind = PartitionSegment::Free;
+        paintSegment(painter, QRect(left, bar.top(), std::max(1, right - left), bar.height()), free);
+        PartitionSegment moved = m_disks.at(m_drag.disk).segments.at(m_drag.segment);
+        moved.start = m_drag.newStart;
+        moved.size = m_drag.newSize;
+        moved.selected = true;
+        moved.text = sizeText(m_drag.newSize);
+        const double from = dragX(m_drag.newStart);
+        const double to = dragX(m_drag.newStart + m_drag.newSize);
+        paintSegment(painter, QRect(int(std::lround(from)), bar.top(), std::max(2, int(std::lround(to - from))), bar.height()),
+                     moved);
+    }
+}
+
+bool PartitionBarWidget::edgeAt(const QPoint &pos, int *diskOut, int *segmentOut, bool *leftOut) const
+{
+    if (!m_interactive)
+        return false;
+    // Сначала край, у которого точка внутри отрезка (граница двух разделов принадлежит тому, на чьей
+    // стороне точка), затем - рядом снаружи.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int disk = 0; disk < m_disks.size(); ++disk) {
+            const QRect bar = barRect(disk);
+            if (pos.y() < bar.top() || pos.y() > bar.bottom())
+                continue;
+            const QList<PartitionSegment> &segments = m_disks.at(disk).segments;
+            for (int segment = 0; segment < segments.size(); ++segment) {
+                const PartitionSegment &item = segments.at(segment);
+                if (!item.resizable)
+                    continue;
+                const QRect rect = segmentRect(disk, segment);
+                const int x = pos.x();
+                const int begin = rect.left();
+                const int end = rect.left() + rect.width();
+                const bool canRight = item.minSize < item.maxSize;
+                const bool canLeft = item.movable;
+                bool nearLeft = false;
+                bool nearRight = false;
+                if (pass == 0) {
+                    nearLeft = canLeft && x >= begin && x < begin + Grip;
+                    nearRight = canRight && x < end && x >= end - Grip;
+                    if (nearLeft && nearRight) {
+                        // Узкий отрезок: ближняя половина.
+                        nearLeft = x < begin + rect.width() / 2;
+                        nearRight = !nearLeft;
+                    }
+                } else {
+                    nearLeft = canLeft && x < begin && x >= begin - Grip;
+                    nearRight = canRight && x >= end && x <= end + Grip;
+                }
+                if (nearLeft || nearRight) {
+                    *diskOut = disk;
+                    *segmentOut = segment;
+                    *leftOut = nearLeft;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+double PartitionBarWidget::byteX(int disk, qint64 byte) const
+{
+    const QList<PartitionSegment> &segments = m_disks.at(disk).segments;
+    for (int segment = 0; segment < segments.size(); ++segment) {
+        const PartitionSegment &item = segments.at(segment);
+        if (byte >= item.start && byte <= item.start + item.size) {
+            const QRect rect = segmentRect(disk, segment);
+            return rect.left() + (item.size > 0 ? double(byte - item.start) / double(item.size) * rect.width() : 0.0);
+        }
+    }
+    for (int segment = 0; segment < segments.size(); ++segment) {
+        if (byte < segments.at(segment).start)
+            return segmentRect(disk, segment).left();
+    }
+    const QRect bar = barRect(disk);
+    return bar.left() + bar.width();
+}
+
+qint64 PartitionBarWidget::dragByte(double x) const
+{
+    const auto &points = m_drag.anchors;
+    if (points.isEmpty())
+        return 0;
+    if (x <= points.constFirst().first)
+        return points.constFirst().second;
+    for (int i = 1; i < points.size(); ++i) {
+        const auto &[x1, b1] = points.at(i);
+        if (x > x1)
+            continue;
+        const auto &[x0, b0] = points.at(i - 1);
+        if (x1 - x0 < 0.5)
+            return b1;
+        return b0 + qint64(std::llround((x - x0) / (x1 - x0) * double(b1 - b0)));
+    }
+    return points.constLast().second;
+}
+
+double PartitionBarWidget::dragX(qint64 byte) const
+{
+    const auto &points = m_drag.anchors;
+    if (points.isEmpty())
+        return 0;
+    if (byte <= points.constFirst().second)
+        return points.constFirst().first;
+    for (int i = 1; i < points.size(); ++i) {
+        const auto &[x1, b1] = points.at(i);
+        if (byte > b1)
+            continue;
+        const auto &[x0, b0] = points.at(i - 1);
+        if (b1 == b0)
+            return x1;
+        return x0 + double(byte - b0) / double(b1 - b0) * (x1 - x0);
+    }
+    return points.constLast().first;
+}
+
+void PartitionBarWidget::dragTo(double x)
+{
+    const PartitionSegment &item = m_disks.at(m_drag.disk).segments.at(m_drag.segment);
+    const qint64 start = m_drag.start;
+    const qint64 end = m_drag.start + m_drag.size;
+    const qint64 byte = dragByte(x);
+    qint64 newStart = start;
+    qint64 newSize = m_drag.size;
+    if (!m_drag.left) {
+        // Правый край: конец кратен 1 МиБ или совпадает с концом свободного места.
+        const qint64 high = std::min(item.maxEnd, start + item.maxSize);
+        const qint64 low = start + item.minSize;
+        qint64 newEnd = alignNear(byte, Align);
+        if (newEnd >= high || high - byte < Align / 2)
+            newEnd = high;
+        if (newEnd < low)
+            newEnd = std::min(alignUp(low, Align), high);
+        newSize = newEnd - start;
+    } else {
+        // Левый край: начало кратно 1 МиБ, конец на месте, пока размер в пределах; иначе раздел
+        // передвигается целиком.
+        newStart = std::max(alignNear(byte, Align), alignUp(item.minStart, Align));
+        newSize = std::clamp(end - newStart, item.minSize, std::max(item.minSize, item.maxSize));
+        if (newSize != end - newStart && newSize != m_drag.size) {
+            const qint64 aligned = alignUp(newStart + newSize, Align) - newStart;
+            newSize = aligned <= item.maxSize ? aligned : alignDown(newStart + item.maxSize, Align) - newStart;
+        }
+        if (newStart + newSize > item.maxEnd)
+            newStart = alignDown(item.maxEnd - newSize, Align);
+    }
+    if (newStart != m_drag.newStart || newSize != m_drag.newSize) {
+        m_drag.newStart = newStart;
+        m_drag.newSize = newSize;
+        update();
+    }
+}
+
+QString PartitionBarWidget::dragText() const
+{
+    const PartitionSegment &item = m_disks.at(m_drag.disk).segments.at(m_drag.segment);
+    QStringList lines{QStringLiteral("Размер: %1 (было %2)").arg(sizeText(m_drag.newSize), sizeText(m_drag.size))};
+    if (item.movable)
+        lines.append(QStringLiteral("Свободно перед: %1").arg(sizeText(m_drag.newStart - item.minStart)));
+    lines.append(QStringLiteral("Свободно после: %1").arg(sizeText(item.maxEnd - m_drag.newStart - m_drag.newSize)));
+    return lines.join(QLatin1Char('\n'));
+}
+
+void PartitionBarWidget::cancelDrag()
+{
+    if (!isDragging())
+        return;
+    m_drag = Drag();
+    QToolTip::hideText();
+    update();
 }
 
 void PartitionBarWidget::mousePressEvent(QMouseEvent *event)
 {
-    const QString key = keyAt(event->position().toPoint());
+    const QPoint pos = event->position().toPoint();
+    int disk = -1;
+    int segment = -1;
+    bool left = false;
+    if (event->button() == Qt::LeftButton && edgeAt(pos, &disk, &segment, &left)) {
+        // Раздел выбирается (окно может перестроить полосы), затем начинается перетаскивание края.
+        const QString key = m_disks.at(disk).segments.at(segment).key;
+        emit segmentClicked(key);
+        disk = -1;
+        for (int d = 0; d < m_disks.size() && disk < 0; ++d) {
+            for (int s = 0; s < m_disks.at(d).segments.size(); ++s) {
+                if (m_disks.at(d).segments.at(s).key == key && m_disks.at(d).segments.at(s).resizable) {
+                    disk = d;
+                    segment = s;
+                    break;
+                }
+            }
+        }
+        if (disk < 0)
+            return;
+        const PartitionSegment &item = m_disks.at(disk).segments.at(segment);
+        const QRect rect = segmentRect(disk, segment);
+        const double begin = rect.left();
+        const double end = rect.left() + rect.width();
+        m_drag = Drag();
+        m_drag.disk = disk;
+        m_drag.segment = segment;
+        m_drag.left = left;
+        m_drag.pressX = event->position().x();
+        m_drag.start = m_drag.newStart = item.start;
+        m_drag.size = m_drag.newSize = item.size;
+        const qint64 low = std::min(item.minStart, item.start);
+        const qint64 high = std::max(item.maxEnd, item.start + item.size);
+        m_drag.anchors = {{std::min(byteX(disk, low), begin), low}, {begin, item.start},
+                          {end, item.start + item.size}, {std::max(byteX(disk, high), end), high}};
+        event->accept();
+        return;
+    }
+    const QString key = keyAt(pos);
     if (!key.isEmpty())
         emit segmentClicked(key);
     QWidget::mousePressEvent(event);
 }
 
+void PartitionBarWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    if (isDragging()) {
+        const double x = event->position().x();
+        if (!m_drag.moved && std::abs(x - m_drag.pressX) < 3)
+            return;
+        m_drag.moved = true;
+        dragTo(x);
+        QToolTip::showText(event->globalPosition().toPoint(), dragText(), this);
+        return;
+    }
+    int disk = -1;
+    int segment = -1;
+    bool left = false;
+    if (edgeAt(event->position().toPoint(), &disk, &segment, &left))
+        setCursor(Qt::SizeHorCursor);
+    else
+        unsetCursor();
+    QWidget::mouseMoveEvent(event);
+}
+
+void PartitionBarWidget::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (!isDragging() || event->button() != Qt::LeftButton) {
+        QWidget::mouseReleaseEvent(event);
+        return;
+    }
+    const Drag drag = m_drag;
+    const QString key = m_disks.at(drag.disk).segments.at(drag.segment).key;
+    cancelDrag();
+    if (drag.moved && (drag.newStart != drag.start || drag.newSize != drag.size))
+        emit segmentResized(key, drag.newStart, drag.newSize);
+}
+
+void PartitionBarWidget::keyPressEvent(QKeyEvent *event)
+{
+    if (isDragging() && event->key() == Qt::Key_Escape) {
+        cancelDrag();
+        event->accept();
+        return;
+    }
+    QWidget::keyPressEvent(event);
+}
+
+void PartitionBarWidget::leaveEvent(QEvent *event)
+{
+    if (!isDragging())
+        unsetCursor();
+    QWidget::leaveEvent(event);
+}
+
 bool PartitionBarWidget::event(QEvent *event)
 {
+    if (event->type() == QEvent::ToolTip && isDragging())
+        return true;
     if (event->type() == QEvent::ToolTip) {
         auto *help = static_cast<QHelpEvent *>(event);
         for (int disk = 0; disk < m_disks.size(); ++disk) {

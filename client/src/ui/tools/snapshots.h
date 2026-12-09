@@ -138,7 +138,7 @@ public:
     // Скрывает меню и столбцы другого варианта.
     void setMode(Mode mode);
     Mode mode() const { return m_mode; }
-    // Окно внутри другого окна («Снимки и клонирование»): дочерний виджет, свою геометрию не хранит.
+    // Окно внутри другого окна («Диски и резервные копии»): дочерний виджет, свою геометрию не хранит.
     void setEmbedded();
     // Действие по отмеченным хостам без окон подтверждения (их показывают кнопки):
     // scan, create {name, comment, targets}, restore {reboot, logout}, delete, backup {directory, skip_cache},

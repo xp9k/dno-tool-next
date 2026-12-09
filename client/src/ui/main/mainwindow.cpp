@@ -430,7 +430,7 @@ void MainWindow::setupMenu()
             [this] { openCameras(); });
     connect(add(tools, QStringLiteral("menu_topology"), QStringLiteral("Карта сети")), &QAction::triggered, this,
             [this] { openTopology(); });
-    connect(add(tools, QStringLiteral("menu_archive"), QStringLiteral("Снимки и клонирование")), &QAction::triggered, this,
+    connect(add(tools, QStringLiteral("menu_archive"), QStringLiteral("Диски и резервные копии")), &QAction::triggered, this,
             [this] { openDiskTools(); });
 
     QMenu *help = m_menuBar->addMenu(QStringLiteral("❓ Помощь"));

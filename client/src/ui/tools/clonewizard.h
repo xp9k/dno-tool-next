@@ -65,6 +65,8 @@ public:
                        BlockedBadge, SkippedBadge };
     // Монитор темы (default, online, offline) с отметкой состояния.
     static QIcon targetStatusIcon(const QString &monitor, int badge);
+    // Фильтр окна выбора файла образа (.dnoimg).
+    static QString imageFileFilter();
     enum PlanColumn { PlanSourceColumn = 0, PlanNeedColumn, PlanActionColumn, PlanDeviceColumn, PlanSizeColumn,
                       PlanMountColumn, PlanNoteColumn, PlanColumnCount };
     enum RunColumn { RunHostColumn = 0, RunPhaseColumn, RunProgressColumn, RunBytesColumn, RunRateColumn, RunEtaColumn,
@@ -81,7 +83,7 @@ public:
     void handleEvent(const QString &type, const QJsonObject &data);
     void setVariant(Variant variant);
     Variant variant() const { return m_variant; }
-    // Окно внутри другого окна («Снимки и клонирование»): дочерний виджет, свою геометрию не хранит.
+    // Окно внутри другого окна («Диски и резервные копии»): дочерний виджет, свою геометрию не хранит.
     void setEmbedded();
 
     int currentPage() const;
@@ -195,7 +197,6 @@ private:
     void sourceModeChanged();
     void openImage(const QString &path = {});
     void checkSaveFile();
-    static QString imageFileFilter();
     static QString withImageSuffix(const QString &path);
     void refreshSource();
     void updateSourceSelection();

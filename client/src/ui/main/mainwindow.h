@@ -189,7 +189,7 @@ public:
     AboutDialog *openAbout(bool modal = true);
     FFmpegDialog *openFFmpeg(bool modal = true);
     DiagnosticsDialog *openDiagnostics(bool modal = true);
-    // «Снимки и клонирование»: первая страница - выбор инструмента и варианта (снимки ФС, папки
+    // «Диски и резервные копии»: первая страница - выбор инструмента и варианта (снимки ФС, папки
     // пользователей, клонирование разделов с хоста на хосты, в образ, из образа); окно одно.
     DiskToolsDialog *openDiskTools(bool modal = false);
     // То же окно сразу с инструментом: снимки / и /home; мастер клонирования с хоста на хосты.

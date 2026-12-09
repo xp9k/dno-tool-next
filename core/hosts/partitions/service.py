@@ -110,6 +110,10 @@ class PartitionService:
         self._inspections: dict[str, tuple[float, dict[str, Any]]] = {}
         self._efi: dict[str, tuple[float, dict[str, Any]]] = {}
         self.agents = AgentSessions(publish)
+        # Анализ хоста в системе передаётся клонированию: «Восстановить из образа» строит план и запуск
+        # клонирования по разметке, которую видит окно (анализ из агента не передаётся: клонирование
+        # хосты в режиме обслуживания не берёт).
+        self.inspected: Callable[[str, dict[str, Any]], None] = lambda _iid, _data: None
 
     # ------------------------------------------------------------------ анализ в памяти
 
@@ -556,6 +560,8 @@ class PartitionService:
         data = connection.run_script(["inspect"], timeout=600)
         data.pop("stale_keys", None)
         self.remember(run.iid, data)
+        if self.agents.get(run.iid) is None:
+            self.inspected(run.iid, data)
         self._event(run, "partitions.inspect", {"inspect": data, "fingerprint": model.fingerprint(data)})
         return data
 

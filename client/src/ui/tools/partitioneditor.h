@@ -8,6 +8,10 @@
 // после предыдущих (POST /partitions/preview), «Применить» выполняет очередь на хосте
 // (/partitions/runs, события partitions.*). Подключение и отключение выполняются сразу.
 // «Загрузка EFI» открывает окно записей загрузки UEFI хоста (EfiBootDialog).
+// Край раздела на полосе тянется мышью: отпускание добавляет в очередь «Размер и место» (resize).
+// «Восстановить из образа» (RestoreImageDialog) разворачивает раздел образа .dnoimg на выбранный раздел
+// или в свободное место запуском клонирования из образа (/clone/runs, события clone.*): выполняется
+// сразу, как подключение, и только с пустой очередью; в конце разметка читается заново.
 // «Режим обслуживания» перезапускает хост в среду из памяти (агент ядра, action agent_enter): диски там
 // не подключены, поэтому доступны все действия; плашка над панелью показывает режим и возвращает хост
 // в систему (agent_leave). Состояние режима - событие partitions.agent и GET /partitions/agents.
@@ -55,14 +59,14 @@ public:
                   ColumnCount };
     enum Action { CreateAction = 0, DeleteAction, ResizeAction, FormatAction, LabelAction, NameAction, TypeAction,
                   UuidAction, CheckAction, MountAction, UnmountAction, TableAction, UndoAction, ClearAction, ApplyAction,
-                  RefreshAction, EfiAction, AgentAction, MoveAction, ActionCount };
+                  RefreshAction, EfiAction, AgentAction, MoveAction, RestoreAction, ActionCount };
     static constexpr int KeyRole = Qt::UserRole + 80;
     static constexpr qint64 Mib = 1024 * 1024;
 
     PartitionEditorDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
 
     void handleEvent(const QString &type, const QJsonObject &data);
-    // Окно внутри другого окна («Снимки и клонирование»): дочерний виджет, кнопки «Закрыть» нет.
+    // Окно внутри другого окна («Диски и резервные копии»): дочерний виджет, кнопки «Закрыть» нет.
     void setEmbedded();
 
     DeviceTreeView *hostTree() const { return m_hosts; }
@@ -101,6 +105,8 @@ public:
     // Очередь на хост без вопроса (его задаёт «Применить»).
     bool startApply();
     bool startMount(bool unmount, const QString &device, const QString &point = {}, bool force = false);
+    // Восстановление из образа: тело запуска клонирования (RestoreImageDialog::runBody) без run_id.
+    bool startRestore(const QJsonObject &body);
 
     // Новый номер раздела очереди (id операции create).
     QString nextId();
@@ -152,6 +158,8 @@ private:
     void newUuid();
     void checkPartition();
     void moveFolder();
+    void restoreImage();
+    void restoreFinished(const QJsonObject &data);
     void mountPartition();
     void unmountPartition();
     void newTable();
@@ -194,6 +202,8 @@ private:
     QString m_runId;
     QString m_runAction;
     QJsonObject m_runBody;
+    QString m_restoreError;  // последняя ошибка цели при восстановлении из образа
+    QString m_restorePhase;
     int m_previewSeq = 0;
     int m_nextId = 1;
     bool m_syncing = false;
