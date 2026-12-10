@@ -149,6 +149,7 @@ $shots = [ordered]@{
     "pinger" = "pinger"; "pinger-run" = "pinger:run"; "topology" = "topology"
     "diagnostics" = "diagnostics"; "monitor" = "monitor"
     "snapshots" = "snapshots:scan"; "snapshots-run" = "snapshots:run"; "snapshots-deploy" = "snapshots:deploy"
+    "disktools" = "disktools"; "clone-source" = "clone"; "clone-plan" = "clone:plan"; "partitions" = "partitions"
     "cameras" = "cameras:0"; "cameraswall" = "cameras:61"
     "camerasettings" = "camerasettings:0"; "camerasconn" = "camerasettings:1"; "camerasview" = "camerasettings:2"
     "camerasrecord" = "camerasettings:3"; "camerasenc" = "camerasettings:4"; "ffmpeg" = "ffmpeg"
