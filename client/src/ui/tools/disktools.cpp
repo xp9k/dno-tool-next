@@ -297,6 +297,7 @@ QDialog *DiskToolsDialog::openTool(int tool)
         auto *install = new RemoteInstallDialog(m_connection, tree, this);
         install->setEmbedded();
         connect(install, &RemoteInstallDialog::runningChanged, this, &DiskToolsDialog::syncNavigation);
+        connect(install, &RemoteInstallDialog::navigationChanged, this, &DiskToolsDialog::syncNavigation);
         status = install->status();
         dialog = install;
     } else if (tool == EfiBootTool) {
@@ -376,6 +377,10 @@ void DiskToolsDialog::goNext()
         wizard->goNext();
         return;
     }
+    if (RemoteInstallDialog *tool = install()) {
+        tool->goNext();
+        return;
+    }
     if (!m_tool && selectedTool() != NoTool)
         openTool(selectedTool());
 }
@@ -386,6 +391,8 @@ void DiskToolsDialog::goBack()
     CloneWizardDialog *wizard = clone();
     if (wizard && wizard->currentPage() != CloneWizardDialog::SourcePage)
         wizard->goBack();
+    else if (RemoteInstallDialog *tool = install(); tool && tool->currentPage() != RemoteInstallDialog::PreparePage)
+        tool->goBack();
     else if (m_tool)
         showChooser();
 }
@@ -409,9 +416,11 @@ void DiskToolsDialog::syncNavigation()
         m_next->hide();
         m_close->show();
     } else if (RemoteInstallDialog *tool = install()) {
-        // Во время установки к выбору не вернуться: окно держит её ход.
+        // Во время установки назад не вернуться: окно держит её ход.
         m_back->setEnabled(!tool->isRunning());
-        m_next->hide();
+        m_next->setVisible(tool->currentPage() == RemoteInstallDialog::PreparePage);
+        m_next->setText(QStringLiteral("Далее >"));
+        m_next->setEnabled(tool->canGoNext());
         m_close->show();
     } else if (EfiBootDialog *efi = efiBoot()) {
         // Во время изменения записей к выбору не вернуться: окно держит ход операции.

@@ -10,7 +10,7 @@
 // У свободного места два варианта: начало и конец области. «Образ в память» (живой образ, rd.live.ram=1):
 // раздел образа после загрузки не нужен, установщик может стереть весь диск (полная переустановка). «Начать установку»
 // запускает install: образ потоком с ядра в раздел, ядро и initrd установщика в /boot, одноразовый
-// пункт GRUB, перезагрузка; когда установщик открывает экран по VNC, окно «Установка - <хост>»
+// пункт GRUB, перезагрузка (страница «Выполнение»; «Подготовка» - образ, установщик и место); когда установщик открывает экран по VNC, окно «Установка - <хост>»
 // открывается само (кнопка «Экран установки» - снова). «Убрать пункт загрузки» - install_cleanup.
 // Установка идёт и без окна: снова открытое окно при выборе хоста подключается к ней
 // (POST /partitions/runs/attach) и показывает ход, экран и «Прервать».
@@ -29,6 +29,7 @@ class QProgressBar;
 class QPushButton;
 class QSettings;
 class QSplitter;
+class QStackedWidget;
 class QTimer;
 class QTreeWidget;
 
@@ -73,6 +74,13 @@ public:
     HintLabel *hint() const { return m_hint; }
     HintLabel *startReasonLabel() const { return m_startReason; }
     bool isRunning() const { return !m_runId.isEmpty(); }
+    // Страницы: «Подготовка» (образ, установщик, место) и «Выполнение» (запуск, журнал).
+    enum Page { PreparePage = 0, JobPage };
+    int currentPage() const;
+    void setPage(int page);
+    bool canGoNext() const;
+    void goNext();
+    void goBack();
     QString runAction() const { return m_runAction; }
 
     // Сведения об образе (ответ POST /install/iso), проверка хоста (install-support), места для образа
@@ -103,6 +111,7 @@ public:
 
 signals:
     void runningChanged(bool running);
+    void navigationChanged();
 
 public slots:
     void reject() override;
@@ -135,7 +144,7 @@ private:
     QLineEdit *m_search = nullptr;
     QTimer *m_hostTimer = nullptr;
     QSplitter *m_split = nullptr;
-    QSplitter *m_vsplit = nullptr;
+    QStackedWidget *m_pages = nullptr;
     QLabel *m_title = nullptr;
     HintLabel *m_hint = nullptr;
     HintLabel *m_startReason = nullptr;

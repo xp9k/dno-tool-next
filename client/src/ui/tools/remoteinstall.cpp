@@ -30,6 +30,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTime>
 #include <QTimer>
 #include <QToolButton>
@@ -180,7 +181,10 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     isoLayout->addWidget(m_isoInfo);
     auto *topRow = new QHBoxLayout;
     topRow->addWidget(isoBox, 1);
-    layout->addLayout(topRow);
+    auto *prep = new QWidget;
+    auto *prepLayout = new QVBoxLayout(prep);
+    prepLayout->setContentsMargins(0, 6, 0, 0);
+    prepLayout->addLayout(topRow);
     connect(browse, &QPushButton::clicked, this, &RemoteInstallDialog::browseIso);
     connect(m_isoPath, &QLineEdit::editingFinished, this, [this] {
         if (m_isoPath->text().trimmed() != str(m_iso, "path"))
@@ -208,10 +212,7 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     m_targets->header()->setStretchLastSection(true);
     m_targets->setMinimumHeight(40);
     placeLayout->addWidget(m_targets, 1);
-    // Место и журнал делят высоту сплиттером: окно не требует высоты под все поля сразу.
-    m_vsplit = new QSplitter(Qt::Vertical);
-    m_vsplit->setChildrenCollapsible(false);
-    m_vsplit->addWidget(placeBox);
+    prepLayout->addWidget(placeBox, 1);
     connect(m_targets, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
         if (m_syncing)
             return;
@@ -255,7 +256,15 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     connect(m_ram, &QCheckBox::toggled, this, &RemoteInstallDialog::updateActions);
 
     topRow->addWidget(setupBox, 1);
-    layout->addWidget(m_vsplit, 1);
+    // Две страницы (шаги «Далее» и «Назад» ведёт окно-владелец): «Подготовка» (образ, установщик, место) и «Выполнение» (запуск и журнал).
+    m_pages = new QStackedWidget;
+    auto *job = new QWidget;
+    auto *jobLayout = new QVBoxLayout(job);
+    jobLayout->setContentsMargins(0, 6, 0, 0);
+    m_pages->addWidget(prep);
+    m_pages->addWidget(job);
+    connect(m_pages, &QStackedWidget::currentChanged, this, &RemoteInstallDialog::navigationChanged);
+    layout->addWidget(m_pages, 1);
     connect(regen, &QToolButton::clicked, this, [this] { m_password->setText(generatePassword()); });
     connect(m_password, &QLineEdit::textChanged, this, &RemoteInstallDialog::updateActions);
     connect(m_lang, &QComboBox::currentIndexChanged, this, &RemoteInstallDialog::updateActions);
@@ -279,7 +288,7 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     m_startReason = new HintLabel;
     m_startReason->setWordWrap(false);
     buttons->addWidget(m_startReason, 1);
-    layout->addLayout(buttons);
+    jobLayout->addLayout(buttons);
     connect(m_start, &QPushButton::clicked, this, [this] {
         if (isRunning() && m_runAction == QLatin1String("install"))
             m_connection->request("POST", QStringLiteral("/partitions/runs/%1/cancel").arg(m_runId), QJsonObject(), {},
@@ -300,11 +309,7 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     m_journal->setMaximumBlockCount(500);
     m_journal->setPlaceholderText(QStringLiteral("Журнал установки"));
     m_journal->setMinimumHeight(30);
-    m_vsplit->addWidget(m_journal);
-    // Место и журнал делят высоту поровну.
-    m_vsplit->setStretchFactor(0, 1);
-    m_vsplit->setStretchFactor(1, 1);
-    m_vsplit->setSizes({400, 400});
+    jobLayout->addWidget(m_journal, 1);
 
     // Окну высоту не задаёт: при малой высоте поля сжимаются (без прокрутки).
     right->setMinimumHeight(1);
@@ -339,9 +344,6 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     const QByteArray split = m_settings->value(QStringLiteral("splitter")).toByteArray();
     if (!split.isEmpty())
         m_split->restoreState(split);
-    const QByteArray vsplit = m_settings->value(QStringLiteral("place_journal")).toByteArray();
-    if (!vsplit.isEmpty())
-        m_vsplit->restoreState(vsplit);
     const int lang = m_lang->findData(m_settings->value(QStringLiteral("lang")).toString());
     if (lang >= 0)
         m_lang->setCurrentIndex(lang);
@@ -355,6 +357,34 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
             QTimer::singleShot(0, this, [this, last] { openIso(last); });
     }
     updateActions();
+}
+
+int RemoteInstallDialog::currentPage() const
+{
+    return m_pages->currentIndex();
+}
+
+void RemoteInstallDialog::setPage(int page)
+{
+    m_pages->setCurrentIndex(page);
+}
+
+bool RemoteInstallDialog::canGoNext() const
+{
+    return currentPage() == PreparePage && !m_iid.isEmpty() && !isRunning();
+}
+
+void RemoteInstallDialog::goNext()
+{
+    if (canGoNext())
+        setPage(JobPage);
+}
+
+void RemoteInstallDialog::goBack()
+{
+    // Во время установки страница «Выполнение» держит её ход.
+    if (currentPage() == JobPage && !isRunning())
+        setPage(PreparePage);
 }
 
 void RemoteInstallDialog::setEmbedded()
@@ -761,6 +791,7 @@ void RemoteInstallDialog::updateActions()
     const bool running = isRunning();
     const bool installing = running && m_runAction == QLatin1String("install");
     const QString reason = startReason();
+    emit navigationChanged();
     m_start->setText(installing ? QStringLiteral("Прервать") : QStringLiteral("Начать установку"));
     m_start->setEnabled(installing || (!running && reason.isEmpty()));
     m_start->setToolTip(installing ? QStringLiteral("Прервать запись образа или ожидание установщика") : reason);
@@ -834,6 +865,9 @@ void RemoteInstallDialog::setRunning(const QString &runId, const QString &action
     m_progress->setRange(0, 0);
     m_progress->setTextVisible(false);
     updateActions();
+    // Установка идёт: показать страницу «Выполнение».
+    if (action == QLatin1String("install") && !runId.isEmpty())
+        setPage(JobPage);
     if (was != isRunning())
         emit runningChanged(isRunning());
 }
@@ -1024,7 +1058,6 @@ bool RemoteInstallDialog::confirmClose()
 void RemoteInstallDialog::saveState()
 {
     m_settings->setValue(QStringLiteral("splitter"), m_split->saveState());
-    m_settings->setValue(QStringLiteral("place_journal"), m_vsplit->saveState());
 }
 
 void RemoteInstallDialog::reject()
