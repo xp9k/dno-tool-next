@@ -100,7 +100,7 @@ VncConfigWidget::VncConfigWidget(const QJsonObject &settings, QWidget *parent) :
     tabLayout->addStretch();
     widgetLayout->addWidget(tab);
     auto *wizardHint = new QLabel(QStringLiteral(
-        "Установка и обновление VNC-сервера на хостах выполняется Мастером настройки (Помощь - Мастер настройки)."));
+        "Установка и обновление VNC-сервера на хостах выполняется Мастером настройки (Помощь > Инструменты > Мастер настройки)."));
     wizardHint->setWordWrap(true);
     wizardHint->setStyleSheet(QStringLiteral("color: gray;"));
     widgetLayout->addWidget(wizardHint);

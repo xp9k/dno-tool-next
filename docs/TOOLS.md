@@ -3,8 +3,8 @@
 Руководство для авторов новых инструментов (модулей ядра и окон программы), которым нужно что-то
 хранить. Рабочий пример - `examples/tool_storage/notes_tool.py` (инструмент «Журнал хостов»), его
 проверка - `tests/test_tool_example.py`. Реализация - `core/storage/tooldata.py`, тесты -
-`tests/test_tool_storage.py`, клиент - `client/src/core/tooldata.*`, маршруты - раздел «Данные
-инструментов» в `docs/API.md`.
+`tests/test_tool_storage.py`, клиент - `client/src/core/tooldata.*`, маршруты - раздел «Хранилище,
+данные инструментов, перенос (база SQLite)» в `docs/API.md`.
 
 ## Куда класть данные
 
@@ -92,6 +92,7 @@ storage.hosts.all(key="note")    # {iid: {"note": ...}}
 storage.hosts.by_key("note")     # {iid: значение}
 storage.hosts.hosts()            # iid, у которых есть данные
 storage.hosts.clear(iid)
+storage.hosts.delete(iid, "note")  # True, если ключ был
 storage.hosts.set_secret(iid, "token", "..."); storage.hosts.get_secret(iid, "token")
 ```
 
@@ -156,7 +157,7 @@ with storage.transaction():        # атомарно; одно событие �
     storage.hosts.set(iid, "last_at", now)
 ```
 
-Любое изменение публикует программам `storage.changed {namespace, keys, iids?, tables?}`
+Любое изменение публикует программам `storage.changed {namespace, keys, iids?, tables?, reloaded?}` (`reloaded` - данные инструмента удалены целиком)
 (`docs/API.md`). Внутри ядра:
 
 ```python

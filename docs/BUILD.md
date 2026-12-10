@@ -4,10 +4,10 @@
 
 | Что | Скрипт | Результат |
 | --- | --- | --- |
-| Windows | `.\scripts\build_win.ps1 [-Variant all\|installed\|portable] [-Core pyinstaller\|nuitka] [-Zip] [-CoreOnedir] [-SkipSmoke]` | `dist\dno-tool\` и `dist\dno-tool-portable\` (с `-Zip` ещё `dist\dno-tool-<версия>-windows.zip` и `-windows-portable.zip`). Варианты - условная компиляция: установленный хранит системные данные в `%ProgramData%\dno-tool` (клиент `-DDNO_PORTABLE=OFF`), переносной - в `data\` рядом с программой (клиент `-DDNO_PORTABLE=ON`, ядро с `DNO_PORTABLE=1`: признак `dno-portable` внутри сборки, проверяет `check_core_bundle.py`) |
-| МОС 12 и МОС 13 | `.\scripts\build_linux.ps1 [-Variant all\|mos12\|mos13] [-Core pyinstaller\|nuitka] [-SkipSmoke] [-RebuildImage]` | `dist\rpm\dno-tool-<версия>-1.mos12.x86_64.rpm` и `...mos13...` |
-| Весь дистрибутив | `.\scripts\build_all.ps1 [-Only windows,installed,portable,linux,mos12,mos13] [-Core pyinstaller\|nuitka]` | запускает два предыдущих (Windows с `-Zip`); без `-Only` - всё |
-| Выпуск на GitHub | `.\scripts\release.ps1 [-Build -Core pyinstaller\|nuitka] [-Auto] [-DryRun] [-Replace] [-Yes] [-NotesFile файл]` | релиз `vX.Y.Z` с двумя zip и двумя RPM |
+| Windows | `.\scripts\build_win.ps1 [-Variant all\|installed\|portable] [-Core pyinstaller\|nuitka] [-Zip] [-CoreOnedir] [-SkipSmoke] [-Check] [-Jobs N]` | `dist\nuitka\dno-tool\` и `dist\nuitka\dno-tool-portable\` (ядро Nuitka, по умолчанию; с `-Core pyinstaller` - в `dist\`; `-CoreOnedir` - только с `-Core pyinstaller`; с `-Zip` ещё `dist\dno-tool-<версия>-windows.zip` и `-windows-portable.zip`). Варианты - условная компиляция: установленный хранит системные данные в `%ProgramData%\dno-tool` (клиент `-DDNO_PORTABLE=OFF`), переносной - в `data\` рядом с программой (клиент `-DDNO_PORTABLE=ON`, ядро с `DNO_PORTABLE=1`: признак `dno-portable` внутри сборки, проверяет `check_core_bundle.py`) |
+| МОС 12 и МОС 13 | `.\scripts\build_linux.ps1 [-Variant all\|mos12\|mos13] [-Core pyinstaller\|nuitka] [-SkipSmoke] [-RebuildImage] [-Check] [-Mos12QtVersion X] [-Mos13QtVersion X] [-Distribution имя]` | `dist\rpm-nuitka\dno-tool-<версия>-1.mos12.x86_64.rpm` и `...mos13...` |
+| Весь дистрибутив | `.\scripts\build_all.ps1 [-Only windows,installed,portable,linux,mos12,mos13] [-Core pyinstaller\|nuitka] [-CoreOnedir] [-SkipSmoke] [-Check]` | запускает два предыдущих (Windows с `-Zip`); без `-Only` - всё |
+| Выпуск на GitHub | `.\scripts\release.ps1 [-Build] [-Core auto\|pyinstaller\|nuitka] [-Auto] [-DryRun] [-Replace] [-Yes] [-NotesFile файл] [-Repo владелец/репозиторий]` | релиз `vX.Y.Z` с двумя zip и двумя RPM (с `-Build` нужен `-Core pyinstaller` или `-Core nuitka`; `auto`, по умолчанию, ищет готовый набор) |
 | Клиент для разработки | `.\scripts\build_client.ps1 [-Config Debug\|Release] [-Target цель] [-Test выражение] [-NoTests]` | `client\build\dno-tool.exe`, ctest |
 
 Общее у всех скриптов (`scripts/build_common.ps1`):
@@ -68,9 +68,10 @@ Linux собирается из Windows на WSL-стенде (дистрибу�
 dist\dno-tool\
   dno-tool.exe        загрузчик клиента со значком (600 КБ, без зависимостей)
   dno-core.exe        ядро: один файл со всеми библиотеками внутри (57 МБ)
-  qt.conf             Plugins = bin
+  qt.conf             Plugins = bin, QmlImports = bin/qml
   assets\             темы, значки, музыка
-  bin\                dno-tool-app.dll (клиент), DLL Qt и рантайм MinGW, плагины Qt
+  LICENSE, THIRD_PARTY.md  лицензии
+  bin\                dno-tool-app.dll (клиент), DLL Qt и рантайм MinGW, плагины Qt, модули QML (bin\qml) для вывода видео камер
 ```
 
 - Загрузчик нужен потому, что DLL Qt подключены к клиенту неявно, а загрузчик Windows ищет их
@@ -82,24 +83,24 @@ dist\dno-tool\
 - Раскладка включается опцией CMake `DNO_SPLIT_LAYOUT` (только `build_win.ps1`). Обычная сборка
   для разработки, тестов и снимков остаётся одним `dno-tool.exe`.
 - Значок и сведения о версии exe - `client/launcher/dno-tool.rc.in` (значок
-  `client/assets/icons/favicon.ico`, 16..256 пикселей); тот же значок у `dno-core.exe`. Значок окна
+  `client/assets/icons/favicon.ico`, 16..256 пикселей); тот же значок у `dno-core.exe` (оба значка после сборки проверяет `packaging/check_exe_icon.py`, затем запускается `dno-core.exe --help`). Значок окна
   клиент ставит сам.
 - `windeployqt` запускается на `bin\dno-tool-app.dll`: DLL и плагины ложатся в `bin`.
 
 ## Ядро
 
-Ядро - **один файл** `dno-core.exe` / `dno-core`: PyInstaller onefile по `packaging/dno-core.spec`, один spec
-для Windows и Linux, лишнее исключено (tkinter, unittest, setuptools, `PIL._avif`, `watchfiles` и др.).
+Ядро - **один файл** `dno-core.exe` / `dno-core` в обоих видах сборки: Nuitka onefile (`packaging/build_core_nuitka.py`, по умолчанию)
+или PyInstaller onefile (`packaging/dno-core.spec`, точка входа `packaging/dno_core_entry.py`, один spec для Windows и Linux), лишнее исключено (tkinter, unittest, setuptools, `PIL._avif`, `watchfiles` и др.).
 Размер файла 57 МБ на Windows и около 79 МБ на Linux. Основной вес - FFmpeg 9 из PyAV (`av.libs`, 64 МБ),
 убрать его без собственной сборки FFmpeg нельзя: он нужен записи камер.
 
 Цена одного файла (измерено на Windows, Python 3.14):
 
-| | один файл (по умолчанию) | папкой (`-CoreOnedir`, `DNO_CORE_ONEDIR=1`) |
+| | один файл (по умолчанию) | папкой (`-CoreOnedir`, `DNO_CORE_ONEDIR=1`, только PyInstaller) |
 | --- | --- | --- |
 | Размер | 57 МБ | 126 МБ, 237 файлов |
 | Запуск ядра | распаковывает ~140 МБ во временный каталог: 2,7-3,5 с на Linux, 1-4 с на Windows | 0,4-0,8 с |
-| Временные файлы | `_MEI*` в TEMP или /tmp на время работы, убираются сами | нет |
+| Временные файлы | `_MEI*` (PyInstaller) или `_MEInuitka_*` (Nuitka) в TEMP или /tmp на время работы, убираются сами | нет |
 
 - **Служба Windows с onefile не проверена.** PyInstaller запускает второй процесс-распаковщик, а
   диспетчер служб ждёт тот процесс, который запустил сам: служба может не стартовать (ошибка 1053 или

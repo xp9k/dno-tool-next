@@ -1372,7 +1372,7 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
         return {"snapshots": runtime.device_info.snapshots()}
 
     @app.post(f"{API_PREFIX}/device-info/report", dependencies=auth)
-    def device_info_report(body: dict) -> dict:
+    def device_info_report(body: dict, request: Request) -> dict:
         try:
             return runtime.device_info.report(body, client_user(request))
         except OSError as error:
