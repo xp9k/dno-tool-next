@@ -19,6 +19,7 @@
 - install - установка системы (core/hosts/install): свежий анализ, раздел для образа (новый в свободном
   месте или перезаписываемый), образ ISO потоком с компьютера ядра со сверкой SHA-256, ядро и initrd
   установщика в /boot и одноразовый пункт GRUB, перезагрузка и ожидание VNC установщика;
+  Место written (образ уже записан в раздел раньше) пропускает создание раздела и запись образа;
 - install_cleanup - убрать пункт установщика и его файлы в /boot (установку передумали запускать).
 
 События (у всех client_id, run_id, iid):
@@ -74,6 +75,8 @@ CANCEL_ACTIONS = READ_ACTIONS + ("install",)
 INSTALL_WINDOW = 20 * 60
 INSTALL_POLL = 5.0
 INSTALL_VNC_PORT = 5901
+# Окно, открытое заново: столько секунд ждать ответа экрана установщика на хосте.
+INSTALL_PROBE = 2.0
 INSTALL_READ = 1024 * 1024
 # Запись образа: столько секунд хост не принимает данные (окно канала не открывается) - связь считается
 # потерянной, запуск освобождает хост (иначе он ждал бы мёртвое соединение бесконечно).
@@ -144,6 +147,11 @@ class PartitionService:
         self._busy: dict[str, str] = {}
         self._inspections: dict[str, tuple[float, dict[str, Any]]] = {}
         self._efi: dict[str, tuple[float, dict[str, Any]]] = {}
+        # Экран установщика последней установки хоста {address, port, password}: окно, открытое после
+        # конца запуска, подключается к нему с паролем этой установки.
+        self._installers: dict[str, dict[str, Any]] = {}
+        # Образы, записанные в разделы хоста раньше (install-images при проверке хоста): раздел -> IsoInfo.
+        self._images: dict[str, dict[str, Any]] = {}
         self.agents = AgentSessions(publish)
         # Анализ хоста в системе передаётся клонированию: «Восстановить из образа» строит план и запуск
         # клонирования по разметке, которую видит окно (анализ из агента не передаётся: клонирование
@@ -253,13 +261,19 @@ class PartitionService:
         iid = body.get("iid")
         if not isinstance(iid, str) or not iid:
             raise Invalid("Нужен iid хоста")
-        size = body.get("size")
-        if type(size) is not int or size <= 0:
-            raise Invalid("Нужен размер образа (size)")
+        size = body.get("size") or 0
+        if type(size) is not int or size < 0:
+            raise Invalid("size - размер образа (0 - файла нет, только разделы с образом)")
+        iso_uuid = body.get("uuid") or ""
+        if not isinstance(iso_uuid, str):
+            raise Invalid("uuid образа - строка")
         inspect = self.inspection(iid)
         disks = install_plan.layout(inspect)
-        return {"iid": iid, "need": install_plan.iso_bytes(size), "disks": disks,
-                "items": install_plan.choices(inspect, size, disks), "fingerprint": model.fingerprint(inspect)}
+        with self._lock:
+            images = dict(self._images.get(iid) or {})
+        return {"iid": iid, "need": install_plan.iso_bytes(size) if size else 0, "disks": disks,
+                "items": install_plan.choices(inspect, size, disks, iso_uuid, images),
+                "fingerprint": model.fingerprint(inspect)}
 
     # ------------------------------------------------------------------ запуск
 
@@ -388,17 +402,45 @@ class PartitionService:
 
     def attach(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Окно установки снова открыто (или открыто в другой программе): идущая установка хоста переходит
-        к нему, события запуска дальше получает оно, прервать её может тоже оно."""
+        к нему, события запуска дальше получает оно, прервать её может тоже оно. Запуска нет, а экран
+        установщика на хосте отвечает (установка закончилась у ядра, окно закрывали) - installer {address,
+        port, password, remembered}: пароль знает ядро, если установку запускало оно, иначе пусто."""
         iid = body.get("iid")
         if not isinstance(iid, str) or not iid:
             raise Invalid("Нужен iid хоста")
         with self._lock:
             run = next((r for r in self._runs.values()
                         if r.iid == iid and r.action == "install" and r.finished is None and not r.abort.is_set()), None)
-            if run is None:
-                return {"run": None}
-            run.client_id = client_id
-            return {"run": self._describe(run)}
+            if run is not None:
+                run.client_id = client_id
+                return {"run": self._describe(run)}
+            remembered = dict(self._installers.get(iid) or {})
+        installer = self._installer_screen(iid, remembered)
+        return {"run": None, "installer": installer} if installer else {"run": None}
+
+    def _installer_screen(self, iid: str, remembered: dict[str, Any]) -> dict[str, Any] | None:
+        """Экран установщика хоста, если он отвечает: адрес прежней установки или адрес хоста из списка."""
+        address = str(remembered.get("address") or "")
+        if not address:
+            try:
+                address = self._device(iid).host
+            except (Invalid, NotFound):
+                return None
+        port = int(remembered.get("port") or self.install_vnc_port)
+        if not address or not self._rfb_answers(address, port, INSTALL_PROBE):
+            return None
+        return {"address": address, "port": port, "password": str(remembered.get("password") or ""),
+                "remembered": bool(remembered)}
+
+    @staticmethod
+    def _rfb_answers(address: str, port: int, timeout: float) -> bool:
+        """На порту отвечает сервер RFB."""
+        try:
+            with socket.create_connection((address, port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                return sock.recv(12).startswith(b"RFB ")
+        except OSError:
+            return False
 
     def client_gone(self, client_id: str) -> None:
         """Поток событий окна закрыт: анализ прекращается, операции с разметкой доходят до конца."""
@@ -787,10 +829,12 @@ class PartitionService:
             raise Invalid("Пароль VNC - от 6 до 8 латинских букв и цифр")
         if not isinstance(body.get("reboot", True), bool) or not isinstance(body.get("ram", False), bool):
             raise Invalid("reboot и ram - да или нет")
-        try:
-            info = install_iso.read_iso(body.get("iso"), owner)
-        except install_iso.IsoError as error:
-            raise Invalid(str(error)) from None
+        info = self._image_for(iid, body)
+        if info is None:
+            try:
+                info = install_iso.read_iso(body.get("iso"), owner)
+            except install_iso.IsoError as error:
+                raise Invalid(str(error)) from None
         if info.error:
             raise Invalid(info.error)
         if body.get("ram") and not info.live_size:
@@ -799,18 +843,52 @@ class PartitionService:
         if body.get("fingerprint") != model.fingerprint(inspect):
             raise Stale("Разметка хоста обновилась: выберите место для образа заново", [iid])
         try:
-            install_plan.resolve(inspect, body.get("target"), info.size)
+            install_plan.resolve(inspect, body.get("target"), info.size, info.uuid, self._images_of(iid))
         except model.ModelError as error:
             raise Invalid(str(error)) from None
         return info
+
+    def _images_of(self, iid: str) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._images.get(iid) or {})
+
+    def _image_for(self, iid: str, body: dict[str, Any]) -> Any:
+        """Место written с образом, найденным на хосте: сведения образа с раздела (файл ISO не нужен);
+        None - место не такое, образ читается из файла."""
+        key = (body.get("target") or {}).get("key") if isinstance(body.get("target"), dict) else None
+        if not isinstance(key, str) or not key.startswith("written:"):
+            return None
+        image = self._images_of(iid).get(key[len("written:"):])
+        if image is None and not body.get("iso"):
+            raise Invalid("Образ в разделе %s не найден: проверьте хост заново" % key[len("written:"):])
+        return image
+
+    def _scan_images(self, run: _Run, connection: CloneConnection) -> list[dict[str, Any]]:
+        """Образы, записанные в разделы хоста раньше: ядро запоминает их сведения для мест written."""
+        try:
+            reply = connection.run_script(["install-images", _encode({})], timeout=180)
+        except RemoteError as error:
+            log.warning("Образы на разделах хоста %s не прочитаны: %s", run.iid, error)
+            reply = {}
+        found = {}
+        for item in reply.get("images") or []:
+            if isinstance(item, dict) and item.get("device"):
+                found[str(item["device"])] = install_iso.partition_image(item)
+        with self._lock:
+            self._images[run.iid] = found
+        return [{"device": device, "label": info.label, "uuid": info.uuid, "size": info.size,
+                 "live_size": info.live_size, "error": info.error,
+                 "installer": info.installer.title if info.installer else ""} for device, info in found.items()]
 
     def _install_event(self, run: _Run, stage: str, **data: Any) -> None:
         run.install = {**run.install, "stage": stage, **data}
         self._event(run, "partitions.install", {"stage": stage, **data})
 
-    def _install_support(self, run: _Run, connection: CloneConnection) -> dict[str, Any]:
+    def _install_support(self, run: _Run, connection: CloneConnection, images: bool = True) -> dict[str, Any]:
         support = connection.run_script(["install-support", _encode({"peer": self._core_address(connection)})],
                                         timeout=120)
+        if images:
+            support["images"] = self._scan_images(run, connection)
         self._event(run, "partitions.install_support", {"support": support})
         return support
 
@@ -834,11 +912,11 @@ class PartitionService:
         if (fresh.get("busy") or {}).get("snapshots"):
             raise RemoteError("На хосте идёт операция «Снимков ФС»")
         try:
-            target = install_plan.resolve(fresh, body["target"], info.size)
+            target = install_plan.resolve(fresh, body["target"], info.size, info.uuid, self._images_of(run.iid))
         except model.ModelError as error:
             raise RemoteError(str(error)) from None
         self._state(run, "preparing", "Проверка хоста")
-        support = self._install_support(run, connection)
+        support = self._install_support(run, connection, images=False)
         if not support.get("ok"):
             raise RemoteError(support.get("reason") or "Установку на этом хосте не запустить")
         installer = info.installer
@@ -886,8 +964,11 @@ class PartitionService:
                 if target["kind"] == "shrink":
                     result["notes"].append("Раздел %s уменьшен" % target["device"])
                 result["notes"].append("Создан раздел %s для образа" % device)
-            self._write_iso(run, connection, op, device, info)
-            result["notes"].append("Образ %s записан в %s" % (info.name, device))
+            if target["kind"] == "written":
+                result["notes"].append("Образ %s уже в разделе %s: запись пропущена" % (info.label or info.name, device))
+            else:
+                self._write_iso(run, connection, op, device, info)
+                result["notes"].append("Образ %s записан в %s" % (info.name, device))
             self._state(run, "applying", "Пункт загрузки установщика")
             reply = connection.run_script(["install-boot", _encode({
                 "op": op, "device": device, "uuid": info.uuid, "kernel": installer.kernel,
@@ -898,6 +979,8 @@ class PartitionService:
         network = support.get("network") or {}
         vnc = {"address": str(network.get("address") or ""), "port": self.install_vnc_port, "password": password}
         result["vnc"] = vnc
+        with self._lock:
+            self._installers[run.iid] = dict(vnc)
         if body.get("reboot", True) is False:
             self._install_event(run, "ready", **vnc)
             result["notes"].append("Установщик загрузится при следующей перезагрузке хоста")
@@ -991,13 +1074,8 @@ class PartitionService:
         if run.abort.wait(self.install_poll):
             raise Aborted()
         while time.monotonic() < deadline:
-            try:
-                with socket.create_connection((address, self.install_vnc_port), timeout=5) as sock:
-                    sock.settimeout(5)
-                    if sock.recv(12).startswith(b"RFB "):
-                        return True
-            except OSError:
-                pass
+            if self._rfb_answers(address, self.install_vnc_port, 5):
+                return True
             self._state(run, "rebooting", "Ожидание установщика")
             if run.abort.wait(self.install_poll):
                 raise Aborted()

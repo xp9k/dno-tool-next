@@ -42,6 +42,7 @@
 - install-support <json> - можно ли загрузить установщик с образа ISO (сеть, GRUB, место в /boot);
 - install-write <json> - образ ISO из stdin целиком в раздел (сверка SHA-256 и blkid в ответе);
 - install-boot <json> - ядро и initrd установщика с раздела образа в /boot и одноразовый пункт GRUB;
+- install-images <json> - разделы ISO 9660 хоста (образы, записанные раньше): настройки загрузчика и файлы;
 - install-cleanup <json> - убрать пункт установщика и его файлы в /boot.
 
 Смонтированные разделы не изменяются, кроме сжатия btrfs на лету и раздела, который отключается
@@ -6023,10 +6024,17 @@ def agent_network(peer="", who="агент"):
         default = ip_json(["route", "show", "default", "dev", dev])
         gateway = str(default[0].get("gateway") or "") if default else ""
     mac = read_text("/sys/class/net/%s/address" % dev).strip().lower()
+    # NetworkManager может подменять MAC карты (cloned-mac-address, случайный MAC): после перезагрузки в
+    # агент или установщик у карты снова заводской MAC, и карта ищется по нему (ip link: permaddr).
+    link = ip_json(["link", "show", "dev", dev])
+    permanent = str((link[0].get("permaddr") if link else "") or "").strip().lower()
+    cloned = ""
+    if re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", permanent) and permanent != mac:
+        cloned, mac = mac, permanent
     if not re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", mac):
         return {"ok": False, "reason": "Не прочитан MAC-адрес %s" % dev, "dev": dev}
-    return {"ok": True, "reason": "", "dev": dev, "mac": mac, "address": address, "prefix": prefix,
-            "gateway": gateway}
+    return {"ok": True, "reason": "", "dev": dev, "mac": mac, "cloned_mac": cloned, "address": address,
+            "prefix": prefix, "gateway": gateway}
 
 
 def agent_kernel():
@@ -6533,6 +6541,11 @@ def agent_cleanup(params):
 
 INSTALL_TAG = "dno-install"
 INSTALL_GRUB_ID = "dno-install-"
+
+
+def install_name(op):
+    """Имя пункта GRUB и каталога в /boot: номер запуска уже начинается с «install-»."""
+    return INSTALL_GRUB_ID + (op[len("install-"):] if op.startswith("install-") else op)
 INSTALL_BOOT = "/boot"
 INSTALL_MOUNT = RUN_DIR + "/install"
 INSTALL_ARG_RE = re.compile(r"^[A-Za-z0-9._:=,/@+ -]{1,4000}$")
@@ -6547,7 +6560,7 @@ INSTALL_REQUIRED = ("wipefs", "blkid", "mount", "umount")
 # Отметка одноразового пункта на разделе EFI (настройки GRUB на btrfs и т. п.): файл окружения GRUB.
 INSTALL_ESP_ENV = "EFI/dno/grubenv"
 INSTALL_ESP_VAR = "dno_install"
-INSTALL_RAM_INITRD = "dno-live-ram.img"
+INSTALL_RAM_INITRD = "dno-install.img"
 INSTALL_RAM_HOOK = "lib/dracut/hooks/cmdline/10-dno-live-ram.sh"
 # Установщик (anaconda) защищает раздел, смонтированный в /run/initramfs/live, вместе с его диском и не
 # предлагает этот диск для установки. Образ уже в памяти: хук pre-pivot отключает раздел образа (после
@@ -6568,6 +6581,116 @@ if getargbool 0 rd.live.ram && [ -f /run/initramfs/squashed.img ] \\
     unset dno_src dno_ram
 fi
 """
+# Журнал установщика на /boot хоста: установщик живёт в памяти, и после возврата в систему его журнал
+# пропадает. Хук pre-pivot (параметр dno.log=<UUID ФС>:<каталог>) ставит в корень установщика службу,
+# которая сохраняет состояние сети, сообщения ядра и журнал в INSTALL_LOG_DIR на ФС /boot хоста; она
+# пишет каждые 15 с первые INSTALL_LOG_PASSES проходов (пока установщик ещё не трогает диски) и ещё раз при
+# остановке (выключение, перезагрузка: последние записи журнала показывают причину), и не трогает раздел,
+# если его уже подключил установщик (или его уже нет). Каталог не начинается с
+# INSTALL_GRUB_ID: уборка пункта установщика его не удаляет, его читает install-support.
+INSTALL_LOG_DIR = "dno-installer-log"
+INSTALL_LOG_ARG = "dno.log"
+INSTALL_LOG_HOOK = "lib/dracut/hooks/pre-pivot/98-dno-install-log.sh"
+INSTALL_LOG_RUN = "lib/dracut/hooks/pre-pivot/dno-install-log.run"
+INSTALL_LOG_UNIT = "lib/dracut/hooks/pre-pivot/dno-install-log.unit"
+INSTALL_LOG_HOOK_SCRIPT = """# dno-tool: installer log to the host's /boot (dno.log=<fs uuid>:<directory>)
+dno_log=$(getarg dno.log=)
+if [ -n "$dno_log" ] && [ -d /sysroot/etc/systemd/system ]; then
+    { echo "uptime $(cat /proc/uptime)"; echo "== initrd network"; ip -br link; ip addr; ip route; } > /run/dno-install-initrd.txt 2>&1
+    echo "$dno_log" > /run/dno-install-log.target
+    cp /lib/dracut/hooks/pre-pivot/dno-install-log.run /sysroot/etc/dno-install-log.sh
+    chmod 755 /sysroot/etc/dno-install-log.sh
+    cp /lib/dracut/hooks/pre-pivot/dno-install-log.unit /sysroot/etc/systemd/system/dno-install-log.service
+    for dno_t in anaconda.target multi-user.target; do
+        mkdir -p /sysroot/etc/systemd/system/$dno_t.wants
+        ln -sf ../dno-install-log.service /sysroot/etc/systemd/system/$dno_t.wants/dno-install-log.service
+    done
+    echo "dno-tool: installer log goes to $dno_log" > /dev/kmsg
+fi
+unset dno_log dno_t
+"""
+INSTALL_LOG_UNIT_TEXT = """[Unit]
+Description=dno-tool: installer log to the host's /boot
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/etc/dno-install-log.sh
+ExecStop=/etc/dno-install-log.sh final
+TimeoutStopSec=30
+"""
+INSTALL_LOG_PASSES = 12
+INSTALL_LOG_SCRIPT = """#!/bin/sh
+# dno-tool: save the installer network state, kernel messages and journal to the host's /boot
+target=$(cat /run/dno-install-log.target 2>/dev/null) || exit 0
+uuid=${target%%:*}
+dir=${target#*:}
+mnt=/run/dno-install-log
+out=/run/dno-install-log.txt
+hist=/run/dno-install-log.history
+fix=0
+n=0
+[ "$1" = final ] && n=${PASSES}
+while :; do
+    n=$((n + 1))
+    # installer network: if the gateway does not answer, turn off NIC offloads, then restart the link once
+    gw=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+    ok=no
+    [ -n "$gw" ] && ping -c 2 -W 1 -I dno0 "$gw" >/dev/null 2>&1 && ok=yes
+    stats=$(cat /sys/class/net/dno0/statistics/rx_packets /sys/class/net/dno0/statistics/tx_packets 2>/dev/null | tr '\n' ' ')
+    echo "$(cut -d' ' -f1 /proc/uptime) pass=$n gateway=$ok rx/tx=$stats neigh=$(ip neigh show dev dno0 2>/dev/null | awk '{print $1"="$NF}' | tr '\n' ' ')" >> "$hist"
+    if [ "$ok" = no ] && [ "$1" != final ]; then
+        if [ $fix -eq 0 ]; then
+            ethtool -K dno0 rx off tx off sg off tso off gso off gro off >> "$hist" 2>&1
+            echo "offload off" >> "$hist"
+        elif [ $fix -eq 1 ]; then
+            ip link set dno0 down; sleep 2; ip link set dno0 up
+            echo "link restarted" >> "$hist"
+        fi
+        fix=$((fix + 1))
+    fi
+    {
+        echo "== $(date) pass $n $1"
+        cat /proc/cmdline
+        echo "== links"; ip -br link; ip addr; ip route; ip neigh
+        echo "== NetworkManager"; nmcli -f DEVICE,TYPE,STATE,CONNECTION device 2>&1; nmcli -f NAME,UUID,DEVICE,TYPE connection show 2>&1
+        for f in /sys/class/net/*; do echo "$f carrier=$(cat $f/carrier 2>/dev/null) operstate=$(cat $f/operstate 2>/dev/null) address=$(cat $f/address 2>/dev/null)"; done
+        echo "== listening"; ss -ltn 2>&1
+        echo "== counters"; ip -s link 2>&1
+        for dev in /sys/class/net/*; do
+            d=${dev##*/}; [ "$d" = lo ] && continue
+            echo "-- $d"; ethtool -i "$d" 2>&1; ethtool "$d" 2>&1 | grep -iE 'speed|duplex|link detected|auto-neg'
+            ethtool -S "$d" 2>&1 | grep -iE 'rx|tx|err|drop|miss' | head -n 30
+        done
+        echo "== offload"; ethtool -k dno0 2>&1 | grep -E 'checksum|segmentation|scatter|receive-offload' | grep -v fixed
+        echo "== snmp"; grep -E '^(Ip|Icmp|Udp|Tcp):' /proc/net/snmp 2>&1
+        echo "== reach"; [ -n "$gw" ] && ping -c 2 -W 1 -I dno0 "$gw" 2>&1 | tail -n 3; ip neigh 2>&1
+        echo "== history"; cat "$hist" 2>&1
+        echo "== arp sysctl"; sysctl net.ipv4.conf.all.arp_ignore net.ipv4.conf.all.arp_filter net.ipv4.conf.all.rp_filter net.ipv4.conf.dno0.arp_ignore net.ipv4.conf.dno0.rp_filter 2>&1
+        echo "== firewall"; for u in firewalld nftables iptables ebtables arptables; do echo "$u: $(systemctl is-active $u 2>&1)"; done
+        nft list ruleset 2>&1 | head -n 200; iptables-save 2>&1 | head -n 80; arptables -L 2>&1 | head -n 20
+        echo "== nic kernel"; dmesg 2>&1 | grep -iE 'r8169|r8168|realtek.*eth|dno0|enp1s0|link (up|down)|eth0' | head -n 60
+        echo "== initrd"; cat /run/dno-install-initrd.txt 2>&1
+        echo "== kernel"; dmesg 2>&1 | tail -n 500
+        echo "== journal"; journalctl -b --no-pager -o short-monotonic 2>&1 | grep -iE 'networkmanager|dno0|carrier|link|r816|eth|enp|dhcp|vnc|anaconda|firmware|reboot|shutdown|error|fail' | grep -v 'blivet' | tail -n 2000
+        echo "== journal tail"; journalctl -b --no-pager -o short-monotonic -n 300 2>&1
+    } > "$out" 2>&1
+    dev=$(blkid -U "$uuid" 2>/dev/null)
+    if [ -n "$dev" ] && ! grep -q "^$dev " /proc/mounts; then
+        opt=rw
+        [ "$(blkid -o value -s TYPE "$dev" 2>/dev/null)" = btrfs ] && opt=rw,subvolid=5
+        mkdir -p "$mnt"
+        if mount -o "$opt" "$dev" "$mnt"; then
+            mkdir -p "$mnt$dir" && cp "$out" "$mnt$dir/installer.log"
+            sync
+            umount "$mnt" || umount -l "$mnt"
+        fi
+    fi
+    [ $n -ge ${PASSES} ] && exit 0
+    sleep 15
+done
+""".replace("${PASSES}", str(INSTALL_LOG_PASSES))
 INSTALL_RAM_SCRIPT = """# dno-tool: room in /run for rd.live.ram (systemd limits it to 20% of memory)
 if getargbool 0 rd.live.ram; then
     if mount -o remount,size=90% /run; then
@@ -6598,6 +6721,83 @@ def newc_archive(files):
     add("TRAILER!!!", b"", 0, 0)
     out.extend(b"\0" * (-len(out) % 512))
     return bytes(out)
+
+
+def install_log_target():
+    """dno.log для установщика: UUID ФС, где лежит /boot, и путь INSTALL_LOG_DIR от её корня (у btrfs - от
+    верхнего тома); пусто - не определить."""
+    result = run(["findmnt", "-n", "-o", "UUID,FSROOT,TARGET", "--target", INSTALL_BOOT], timeout=30, check=False)
+    parts = (result.stdout or "").split()
+    if len(parts) != 3 or not re.match(r"^[0-9A-Fa-f-]{8,64}$", parts[0]):
+        return ""
+    uuid, fsroot, target = parts
+    inside = posixpath.relpath(INSTALL_BOOT, target) if target != INSTALL_BOOT else ""
+    path = posixpath.normpath(posixpath.join("/", fsroot.lstrip("/"), "" if inside in ("", ".") else inside,
+                                             INSTALL_LOG_DIR))
+    if not re.match(r"^(/[A-Za-z0-9_.@+-]{1,64}){1,8}$", path):
+        return ""
+    return "%s=%s:%s" % (INSTALL_LOG_ARG, uuid.lower(), path)
+
+
+def install_log():
+    """Журнал установщика прошлой загрузки на /boot: {path, time, size} или None."""
+    path = posixpath.join(INSTALL_BOOT, INSTALL_LOG_DIR, "installer.log")
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return {"path": path, "time": int(info.st_mtime), "size": info.st_size}
+
+
+INSTALL_IMAGE_CONFIGS = ("EFI/BOOT/grub.cfg", "boot/grub2/grub.cfg", "boot/grub/grub.cfg", "EFI/BOOT/BOOT.conf",
+                         "isolinux/isolinux.cfg", "syslinux/syslinux.cfg", "isolinux.cfg")
+INSTALL_IMAGE_SKIP = ("Packages", "repodata", "packages", "pool", "dists")
+INSTALL_IMAGE_FILES = 5000
+
+
+def install_image_files(top):
+    """Настройки загрузчика и размеры файлов образа (до трёх уровней, без каталогов пакетов)."""
+    configs, files = {}, {}
+    for name in INSTALL_IMAGE_CONFIGS:
+        path = posixpath.join(top, name)
+        if os.path.isfile(path) and os.path.getsize(path) <= 1024 * 1024:
+            with open(path, "rb") as handle:
+                configs[name] = handle.read().decode("utf-8", "replace")
+    for root, dirs, names in os.walk(top):
+        depth = root[len(top):].count("/")
+        dirs[:] = [] if depth >= 3 else [d for d in dirs if d not in INSTALL_IMAGE_SKIP]
+        for name in names:
+            path = posixpath.join(root, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                files["/" + posixpath.relpath(path, top)] = os.path.getsize(path)
+            if len(files) >= INSTALL_IMAGE_FILES:
+                return configs, files
+    return configs, files
+
+
+def install_images(params):
+    """Разделы ISO 9660 на дисках хоста (образы, записанные раньше): {images: [{device, size, label, uuid,
+    configs, files, error}]}; ядро само находит в них пункт установки."""
+    images = []
+    for node in lsblk_nodes():
+        if node.get("type") != "part" or (node.get("fstype") or "") != "iso9660":
+            continue
+        device = node.get("path") or ""
+        info = blkid(device)
+        item = {"device": device, "size": as_int(node.get("size")), "label": info.get("label") or "",
+                "uuid": info.get("uuid") or "", "configs": {}, "files": {}, "error": ""}
+        points = node.get("mountpoints") or []
+        try:
+            if points:
+                item["configs"], item["files"] = install_image_files(points[0])
+            else:
+                with TempMount(device, posixpath.join(INSTALL_MOUNT, "scan-" + posixpath.basename(device)), "ro",
+                               "iso9660") as top:
+                    item["configs"], item["files"] = install_image_files(top)
+        except Exception as error:  # noqa: BLE001 - раздел не читается: причина в ответе
+            item["error"] = str(error) or error.__class__.__name__
+        images.append(item)
+    return {"images": images}
 
 
 def install_dirs():
@@ -6657,7 +6857,7 @@ def install_support(params):
     return {"ok": not reason, "reason": reason, "memory": memory, "network": network, "grub": {"ok": bool(grub.get("ok")),
             "reason": grub.get("reason") or ""}, "boot_free": boot_free, "uefi": os.path.isdir("/sys/firmware/efi"),
             "secure_boot": secure, "hostname": read_text("/etc/hostname").strip() or os.uname()[1],
-            "warnings": warnings, "pending": bool(leftovers)}
+            "warnings": warnings, "pending": bool(leftovers), "installer_log": install_log()}
 
 
 def install_device(device, size=0):
@@ -6738,7 +6938,7 @@ def install_block(op, prep, linux, initrd, kernel, initrds, args, env=None):
     только если отметку удалось снять (прочитана обратно), иначе грузится обычная система."""
     lines = ["### BEGIN %s %s" % (INSTALL_TAG, op)]
     if env:
-        var, entry = INSTALL_ESP_VAR, INSTALL_GRUB_ID + op
+        var, entry = INSTALL_ESP_VAR, install_name(op)
         lines += ["insmod part_gpt", "insmod part_msdos", "insmod fat",
                   "if search --no-floppy --fs-uuid --set=dno_env %s; then" % env["uuid"],
                   "\tload_env -f ($dno_env)%s %s" % (env["grub_path"], var),
@@ -6752,7 +6952,7 @@ def install_block(op, prep, linux, initrd, kernel, initrds, args, env=None):
                   "\t\tfi",
                   "\tfi",
                   "fi"]
-    lines += ["menuentry 'dno-tool: установка системы' --unrestricted --id %s%s {" % (INSTALL_GRUB_ID, op)]
+    lines += ["menuentry 'dno-tool: установка системы' --unrestricted --id %s {" % install_name(op)]
     lines += ["\t" + line.strip() for line in prep]
     lines += ["\t%s %s %s" % (linux, kernel, args), "\t%s %s" % (initrd, " ".join(initrds)),
               "}", "### END %s %s" % (INSTALL_TAG, op)]
@@ -6772,7 +6972,7 @@ def install_drop(op=""):
     """Убрать пункты установщика из custom.cfg, их next_entry и файлы в /boot (op="" - всех запусков)."""
     removed = []
     for path in install_dirs():
-        if not op or posixpath.basename(path) == INSTALL_GRUB_ID + op:
+        if not op or posixpath.basename(path) == install_name(op):
             shutil.rmtree(path, ignore_errors=True)
             removed.append(path)
     directory = grub_dir()
@@ -6788,7 +6988,7 @@ def install_drop(op=""):
                 else:
                     os.unlink(custom)
                 removed.append(custom)
-        if install_unset_next(grub_tool("editenv"), INSTALL_GRUB_ID + op):
+        if install_unset_next(grub_tool("editenv"), install_name(op)):
             removed.append("next_entry")
     env = esp_env()
     if env and os.path.isfile(env["path"]):
@@ -6839,7 +7039,7 @@ def install_boot(params):
         raise OpError("В меню GRUB нет пункта работающего ядра")
     prep, linux, running_kernel, initrd_command = entry
     install_drop()
-    folder = INSTALL_GRUB_ID + op
+    folder = install_name(op)
     target = posixpath.join(INSTALL_BOOT, folder)
     mount = posixpath.join(INSTALL_MOUNT, op)
     copied = 0
@@ -6860,13 +7060,22 @@ def install_boot(params):
                 os.chmod(posixpath.join(target, name), 0o600)
                 copied += os.path.getsize(path)
         initrd_names = names[1:]
+        # Свой initrd после initrd образа: хуки образа в памяти (действуют только с rd.live.ram) и журнал
+        # установщика на /boot хоста.
+        log_arg = install_log_target()
+        if log_arg:
+            args = (args + " " + log_arg).strip()
+        files = {INSTALL_LOG_HOOK: (INSTALL_LOG_HOOK_SCRIPT.encode("ascii"), 0o644),
+                 INSTALL_LOG_RUN: (INSTALL_LOG_SCRIPT.encode("ascii"), 0o755),
+                 INSTALL_LOG_UNIT: (INSTALL_LOG_UNIT_TEXT.encode("ascii"), 0o644)}
         if params.get("ram"):
-            path = posixpath.join(target, INSTALL_RAM_INITRD)
-            with open(path, "wb") as handle:
-                handle.write(newc_archive({INSTALL_RAM_HOOK: (INSTALL_RAM_SCRIPT.encode("ascii"), 0o644),
-                                           INSTALL_RAM_RELEASE_HOOK: (INSTALL_RAM_RELEASE_SCRIPT.encode("ascii"), 0o644)}))
-            os.chmod(path, 0o600)
-            initrd_names = initrd_names + [INSTALL_RAM_INITRD]
+            files[INSTALL_RAM_HOOK] = (INSTALL_RAM_SCRIPT.encode("ascii"), 0o644)
+            files[INSTALL_RAM_RELEASE_HOOK] = (INSTALL_RAM_RELEASE_SCRIPT.encode("ascii"), 0o644)
+        path = posixpath.join(target, INSTALL_RAM_INITRD)
+        with open(path, "wb") as handle:
+            handle.write(newc_archive(files))
+        os.chmod(path, 0o600)
+        initrd_names = initrd_names + [INSTALL_RAM_INITRD]
         run(["sync"], timeout=120, check=False)
         base = posixpath.dirname(running_kernel).rstrip("/")
         grub_kernel = "%s/%s/%s" % (base, folder, names[0])
@@ -6877,7 +7086,7 @@ def install_boot(params):
             handle.write(original + ("" if not original or original.endswith("\n") else "\n")
                          + install_block(op, prep, linux, initrd_command, grub_kernel, grub_initrds, args,
                                          grub.get("env")))
-        entry_id = INSTALL_GRUB_ID + op
+        entry_id = install_name(op)
         env = grub.get("env")
         if env:
             # Отметка «один раз» на разделе EFI: GRUB снимает её сам перед загрузкой пункта.
@@ -6989,6 +7198,8 @@ def main(argv, source=""):
             return reply(install_write(decode_arg(argv[1])))
         if command == "install-boot" and len(argv) == 2:
             return reply(install_boot(decode_arg(argv[1])))
+        if command == "install-images" and len(argv) == 2:
+            return reply(install_images(decode_arg(argv[1])))
         if command == "install-cleanup" and len(argv) == 2:
             return reply(install_cleanup(decode_arg(argv[1])))
         return reply({"error": "Неизвестная команда"}, 2)

@@ -1,7 +1,8 @@
 """Место для образа установки на хосте: свободное место диска (новый раздел), место в конце раздела,
-который уменьшается (данные остаются; btrfs - и подключённый, в том числе системный), или
-несмонтированный раздел, который перезаписывается целиком. Выбор окна проверяется по анализу разметки
-хоста."""
+который уменьшается (данные остаются; btrfs - и подключённый, в том числе системный),
+несмонтированный раздел, который перезаписывается целиком, или раздел, куда этот образ уже записан
+раньше (запись пропускается: UUID образа сверяет и хост перед пунктом загрузки). Выбор окна
+проверяется по анализу разметки хоста."""
 
 from __future__ import annotations
 
@@ -60,12 +61,53 @@ def layout(inspect: dict[str, Any]) -> list[dict[str, Any]]:
     return model.simulate(inspect, [])["disks"]
 
 
-def choices(inspect: dict[str, Any], size: int, disks: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Места для образа: {key, kind (free, shrink, partition), disk, device, start, size, text, reason, warning};
-    у свободного места два варианта: начало (free:) и конец (free_end:, end) области."""
+def written_choice(disk: dict[str, Any], part: dict[str, Any], size: int, iso_uuid: str,
+                   images: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Раздел с образом, записанным раньше: найденный на хосте (images: раздел -> install_iso.IsoInfo) или
+    ISO 9660 с UUID выбранного файла. None - раздел не такой."""
+    if part.get("fstype") != "iso9660":
+        return None
+    image = (images or {}).get(part["path"])
+    uuid = str(part.get("uuid") or "").lower()
+    same = bool(iso_uuid) and uuid == iso_uuid.lower()
+    if image is None and not same:
+        return None
+    reason = ""
+    if part.get("mountpoints"):
+        reason = "Раздел подключён (%s)" % ", ".join(part["mountpoints"])
+    elif image is not None and image.error:
+        reason = image.error
+    elif image is None and size and int(part.get("size") or 0) < int(size):
+        reason = "Раздел меньше образа: образ записан не целиком"
+    label = image.label if image is not None else ""
+    item = {"key": "written:" + part["path"], "kind": "written", "disk": disk["path"], "device": part["path"],
+            "start": int(part.get("start") or 0), "size": int(part.get("size") or 0), "same": same,
+            "label": label, "live_size": image.live_size if image is not None else 0,
+            "text": "Загрузка с раздела %s: образ %s(%s)" % (part["path"], "«%s» " % label if label else "",
+                                                         size_text(int(part.get("size") or 0))),
+            "reason": reason, "warning": "" if reason else "Образ не записывается заново, раздел не меняется"}
+    if image is not None and image.installer is not None:
+        item["installer"] = image.installer.title
+    return item
+
+
+def choices(inspect: dict[str, Any], size: int, disks: list[dict[str, Any]] | None = None,
+            iso_uuid: str = "", images: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Места для образа: {key, kind (written, free, shrink, partition), disk, device, start, size, text, reason,
+    warning}; у свободного места два варианта: начало (free:) и конец (free_end:, end) области; written - раздел,
+    с образом, записанным раньше (найденный на хосте или с UUID iso_uuid; такие места идут первыми). size 0 -
+    файла образа нет: только разделы с образом."""
     need = iso_bytes(size)
     items: list[dict[str, Any]] = []
-    for disk in layout(inspect) if disks is None else disks:
+    disks = layout(inspect) if disks is None else disks
+    for disk in disks:
+        for part in disk.get("partitions") or []:
+            written = written_choice(disk, part, size, iso_uuid, images)
+            if written:
+                items.append(written)
+    if not size:
+        return items
+    for disk in disks:
         disk_reason = disk.get("reason") or ("" if disk.get("table") in ("gpt", "dos")
                                              else "На диске нет таблицы разделов")
         for region in disk.get("free") or []:
@@ -147,17 +189,20 @@ def shrink_choice(disk: dict[str, Any], part: dict[str, Any], need: int, disk_re
             "reason": reason, "warning": warning}
 
 
-def resolve(inspect: dict[str, Any], target: Any, size: int) -> dict[str, Any]:
+def resolve(inspect: dict[str, Any], target: Any, size: int, iso_uuid: str = "",
+            images: dict[str, Any] | None = None) -> dict[str, Any]:
     """Проверить выбор окна {key}: {kind, device, disk, operations (очередь редактора для нового раздела)};
     ошибка - model.ModelError."""
     key = target.get("key") if isinstance(target, dict) else None
     if not isinstance(key, str) or not key:
         raise model.ModelError("Не выбрано место для образа")
-    item = next((i for i in choices(inspect, size) if i["key"] == key), None)
+    item = next((i for i in choices(inspect, size, iso_uuid=iso_uuid, images=images) if i["key"] == key), None)
     if item is None:
         raise model.ModelError("Места %s на хосте нет: обновите разметку" % key)
     if item["reason"]:
         raise model.ModelError(item["reason"])
+    if item["kind"] == "written":
+        return {"kind": "written", "device": item["device"], "disk": item["disk"], "operations": []}
     if item["kind"] == "partition":
         return {"kind": "partition", "device": item["device"], "disk": item["disk"], "operations": []}
     disk = next(d for d in inspect["disks"] if d["path"] == item["disk"])

@@ -13,7 +13,10 @@
 // пункт GRUB, перезагрузка (страница «Выполнение»; «Подготовка» - образ, установщик и место); когда установщик открывает экран по VNC, окно «Установка - <хост>»
 // открывается само (кнопка «Экран установки» - снова). «Убрать пункт загрузки» - install_cleanup.
 // Установка идёт и без окна: снова открытое окно при выборе хоста подключается к ней
-// (POST /partitions/runs/attach) и показывает ход, экран и «Прервать».
+// (POST /partitions/runs/attach) и показывает ход, экран и «Прервать»; запуска нет, а экран установщика
+// отвечает - кнопка «Экран установки» ведёт к нему. Пароль VNC один на программу: по умолчанию задаётся при
+// сборке (DNO_INSTALL_VNC_PASSWORD), в окне его можно изменить. Раздел, куда этот образ уже записан, - отдельное место (written): образ
+// не записывается заново.
 
 #include <QDialog>
 #include <QHash>
@@ -97,12 +100,16 @@ public:
     // Параметры экрана установщика (address, port, password) последнего запуска.
     QJsonObject vnc() const { return m_vnc; }
 
-    // Пароль VNC установщика: 8 латинских букв и цифр.
-    static QString generatePassword();
+    // Пароль VNC установщика по умолчанию (задаётся при сборке, DNO_INSTALL_VNC_PASSWORD); в окне его можно
+    // изменить, изменённый хранится в [ui.remote_install] password.
+    static QString defaultPassword();
 
     bool startInspect();
     // Идущая на хосте установка (ответ POST /partitions/runs/attach, поле run): окно подключается к ней.
     void adoptRun(const QJsonObject &run);
+    // Запуска нет, а экран установщика хоста отвечает (ответ attach, поле installer {address, port, password}):
+    // кнопка «Экран установки» ведёт к нему. Пароль - из ответа, иначе пароль программы.
+    void adoptInstaller(const QJsonObject &installer);
     // Запуск install без вопроса (его задаёт «Начать установку»).
     bool startInstall();
     bool startCleanup();
@@ -134,6 +141,9 @@ private:
     void log(const QString &line);
     bool confirmClose();
     void saveState();
+    void savePassword();
+    // Размер корня живого образа выбранного места: образа в разделе хоста или файла ISO.
+    qint64 liveSize() const;
     QString hostName() const;
     QJsonObject target() const;
 
@@ -178,6 +188,8 @@ private:
     int m_targetsRequest = 0;
     int m_attachRequest = 0;
     bool m_syncing = false;
+    // Экран установщика найден при открытии окна (а не получен от своего запуска).
+    bool m_installerFound = false;
 };
 
 } // namespace dno

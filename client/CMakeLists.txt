@@ -194,6 +194,13 @@ target_compile_definitions(dnoclient PUBLIC DNO_CLIENT_VERSION="${PROJECT_VERSIO
 if(DNO_DEV_CORE)
     target_compile_definitions(dnoclient PRIVATE DNO_DEV_PROJECT_ROOT="${DNO_PROJECT_ROOT}")
 endif()
+# Пароль VNC установщика (окно «Установка с ISO»): один на программу, в окне его можно изменить.
+set(DNO_INSTALL_VNC_PASSWORD "dnotool1" CACHE STRING "Пароль VNC установщика по умолчанию: от 6 до 8 латинских букв и цифр")
+set(_dno_alnum "[A-Za-z0-9]")
+if(NOT DNO_INSTALL_VNC_PASSWORD MATCHES "^${_dno_alnum}${_dno_alnum}${_dno_alnum}${_dno_alnum}${_dno_alnum}${_dno_alnum}${_dno_alnum}?${_dno_alnum}?$")
+    message(FATAL_ERROR "DNO_INSTALL_VNC_PASSWORD: нужно от 6 до 8 латинских букв и цифр")
+endif()
+target_compile_definitions(dnoclient PRIVATE DNO_INSTALL_VNC_PASSWORD="${DNO_INSTALL_VNC_PASSWORD}")
 if(DNO_PORTABLE AND WIN32)
     target_compile_definitions(dnoclient PRIVATE DNO_PORTABLE_BUILD=1)
 else()

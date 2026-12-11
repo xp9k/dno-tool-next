@@ -362,45 +362,78 @@ def read_iso(path: Any, owner: Any = None) -> IsoInfo:
         reader = IsoReader(handle)
         info = IsoInfo(path=str(file_path), name=file_path.name, size=size, label=reader.label, uuid=reader.uuid,
                        entries=reader.top())
-        installer = None
-        for config in GRUB_CONFIGS + ISOLINUX_CONFIGS:
+
+        def read(config: str) -> str | None:
             data = reader.read_file(config)
-            if data is None:
-                continue
-            text = data.decode("utf-8", "replace")
-            items = isolinux_entries(text) if config in ISOLINUX_CONFIGS else grub_entries(text)
-            installer = pick_installer(items, config)
-            if installer is not None:
-                break
-        if installer is None:
-            info.error = "На образе не найден пункт установки Anaconda (systemd.unit=anaconda.target или inst.stage2)"
-            return info
-        kernel = reader.find(installer.kernel)
-        if kernel is None or kernel.is_dir:
-            info.error = f"На образе нет ядра установщика {installer.kernel}"
-            return info
-        installer.kernel_size = kernel.size
-        total = 0
-        for item in installer.initrd:
-            found = reader.find(item)
-            if found is None or found.is_dir:
-                info.error = f"На образе нет initrd установщика {item}"
-                return info
-            total += found.size
-        if not installer.initrd:
-            info.error = "У пункта установки нет initrd"
-            return info
-        installer.initrd_size = total
-        info.installer = installer
-        if any(word.startswith("root=live:") for word in installer.args.split()):
-            for name in LIVE_IMAGES:
-                found = reader.find(name)
-                if found is not None and not found.is_dir:
-                    info.live_size = found.size
-                    break
-        if not info.uuid:
-            info.error = "У образа нет даты описателя: раздел с ним не найти по UUID"
+            return None if data is None else data.decode("utf-8", "replace")
+
+        def find(path: str) -> int | None:
+            found = reader.find(path)
+            return None if found is None or found.is_dir else found.size
+
+        return _complete(info, read, find)
+
+
+def _complete(info: IsoInfo, read: Any, find: Any) -> IsoInfo:
+    """Пункт установки, размеры ядра, initrd и корня живого образа: read(настройки) - текст или None,
+    find(путь) - размер файла или None."""
+    installer = None
+    for config in GRUB_CONFIGS + ISOLINUX_CONFIGS:
+        text = read(config)
+        if text is None:
+            continue
+        items = isolinux_entries(text) if config in ISOLINUX_CONFIGS else grub_entries(text)
+        installer = pick_installer(items, config)
+        if installer is not None:
+            break
+    if installer is None:
+        info.error = "На образе не найден пункт установки Anaconda (systemd.unit=anaconda.target или inst.stage2)"
         return info
+    kernel = find(installer.kernel)
+    if kernel is None:
+        info.error = f"На образе нет ядра установщика {installer.kernel}"
+        return info
+    installer.kernel_size = kernel
+    total = 0
+    for item in installer.initrd:
+        found = find(item)
+        if found is None:
+            info.error = f"На образе нет initrd установщика {item}"
+            return info
+        total += found
+    if not installer.initrd:
+        info.error = "У пункта установки нет initrd"
+        return info
+    installer.initrd_size = total
+    info.installer = installer
+    if any(word.startswith("root=live:") for word in installer.args.split()):
+        for name in LIVE_IMAGES:
+            found = find("/" + name)
+            if found is not None:
+                info.live_size = found
+                break
+    if not info.uuid:
+        info.error = "У образа нет даты описателя: раздел с ним не найти по UUID"
+    return info
+
+
+def partition_image(item: dict[str, Any]) -> IsoInfo:
+    """Образ, записанный в раздел хоста раньше (ответ install-images скрипта хоста: device, size, label, uuid,
+    configs, files): пункт установки читается с раздела, файл образа на компьютере ядра не нужен."""
+    device = str(item.get("device") or "")
+    info = IsoInfo(path="", name=device, size=int(item.get("size") or 0), label=str(item.get("label") or ""),
+                   uuid=str(item.get("uuid") or ""))
+    if item.get("error"):
+        info.error = "Раздел не прочитан: %s" % item["error"]
+        return info
+    configs = item.get("configs") if isinstance(item.get("configs"), dict) else {}
+    files = item.get("files") if isinstance(item.get("files"), dict) else {}
+    lowered = {str(k).lower(): int(v) for k, v in files.items() if isinstance(v, int)}
+
+    def find(path: str) -> int | None:
+        return lowered.get(("/" + path.lstrip("/")).lower())
+
+    return _complete(info, lambda config: configs.get(config), find)
 
 
 # --------------------------------------------------------------------------- параметры ядра

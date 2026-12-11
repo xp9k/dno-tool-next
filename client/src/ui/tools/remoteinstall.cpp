@@ -26,9 +26,9 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTime>
@@ -89,14 +89,9 @@ const QRegularExpression &passwordPattern()
 
 } // namespace
 
-QString RemoteInstallDialog::generatePassword()
+QString RemoteInstallDialog::defaultPassword()
 {
-    // Без похожих знаков (0/O, 1/l/I): пароль вводят с экрана.
-    static const QString alphabet = QStringLiteral("abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789");
-    QString password;
-    for (int i = 0; i < 8; ++i)
-        password.append(alphabet.at(int(QRandomGenerator::system()->bounded(alphabet.size()))));
-    return password;
+    return QStringLiteral(DNO_INSTALL_VNC_PASSWORD);
 }
 
 RemoteInstallDialog::RemoteInstallDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent)
@@ -170,7 +165,7 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     auto *isoLayout = new QVBoxLayout(isoBox);
     auto *isoRow = new QHBoxLayout;
     m_isoPath = new QLineEdit;
-    m_isoPath->setPlaceholderText(QStringLiteral("Файл образа на этом компьютере"));
+    m_isoPath->setPlaceholderText(QStringLiteral("Файл образа на этом компьютере (для загрузки с раздела хоста не нужен)"));
     auto *browse = new QPushButton(QStringLiteral("Обзор…"));
     browse->setAutoDefault(false);
     isoRow->addWidget(m_isoPath, 1);
@@ -230,18 +225,13 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     m_lang->addItem(QStringLiteral("Русский"), QStringLiteral("ru_RU"));
     m_lang->addItem(QStringLiteral("English"), QStringLiteral("en_US"));
     form->addRow(QStringLiteral("Язык:"), m_lang);
-    auto *passRow = new QHBoxLayout;
-    m_password = new QLineEdit(generatePassword());
+    m_password = new QLineEdit(defaultPassword());
     m_password->setMaxLength(8);
-    m_password->setToolTip(QStringLiteral("Пароль экрана установщика (VNC): от 6 до 8 латинских букв и цифр"));
-    auto *regen = new QToolButton;
-    regen->setIcon(icons::icon(QStringLiteral("menu_refresh")));
-    regen->setProperty("dnoIconKey", QStringLiteral("menu_refresh"));
-    regen->setToolTip(QStringLiteral("Новый пароль"));
-    regen->setAutoRaise(true);
-    passRow->addWidget(m_password, 1);
-    passRow->addWidget(regen);
-    form->addRow(QStringLiteral("Пароль VNC:"), passRow);
+    m_password->setToolTip(QStringLiteral(
+        "Пароль экрана установщика (VNC): от 6 до 8 латинских букв и цифр. Один на программу (значение по умолчанию "
+        "задаётся при сборке), изменённый запоминается: окно, открытое заново, подключается с ним к экрану уже "
+        "запущенного установщика."));
+    form->addRow(QStringLiteral("Пароль VNC:"), m_password);
     m_reboot = new QCheckBox(QStringLiteral("Сразу перезагрузить хост"));
     m_reboot->setChecked(true);
     m_reboot->setToolTip(QStringLiteral("Без отметки установщик загрузится при следующей перезагрузке хоста"));
@@ -265,8 +255,9 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     m_pages->addWidget(job);
     connect(m_pages, &QStackedWidget::currentChanged, this, &RemoteInstallDialog::navigationChanged);
     layout->addWidget(m_pages, 1);
-    connect(regen, &QToolButton::clicked, this, [this] { m_password->setText(generatePassword()); });
     connect(m_password, &QLineEdit::textChanged, this, &RemoteInstallDialog::updateActions);
+    connect(m_password, &QLineEdit::textChanged, this, &RemoteInstallDialog::savePassword);
+
     connect(m_lang, &QComboBox::currentIndexChanged, this, &RemoteInstallDialog::updateActions);
 
     auto *buttons = new QHBoxLayout;
@@ -349,6 +340,11 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
         m_lang->setCurrentIndex(lang);
     m_reboot->setChecked(m_settings->value(QStringLiteral("reboot"), true).toBool());
     m_ram->setChecked(m_settings->value(QStringLiteral("ram"), false).toBool());
+    const QString kept = m_settings->value(QStringLiteral("password")).toString();
+    if (passwordPattern().match(kept).hasMatch()) {
+        const QSignalBlocker blocker(m_password);
+        m_password->setText(kept);
+    }
     const QString last = m_settings->value(QStringLiteral("iso")).toString();
     if (!last.isEmpty()) {
         m_isoPath->setText(last);
@@ -422,6 +418,7 @@ void RemoteInstallDialog::hostChanged()
     m_fingerprint.clear();
     m_targetKey.clear();
     m_vnc = {};
+    m_installerFound = false;
     m_title->setText(iid.isEmpty() ? QStringLiteral("Отметьте хост в дереве") : hostName());
     rebuildTargets();
     if (!iid.isEmpty())
@@ -442,10 +439,15 @@ void RemoteInstallDialog::attachOrInspect()
                                   return;
                               const QJsonObject run = result.ok
                                   ? result.data.toObject().value(QStringLiteral("run")).toObject() : QJsonObject();
-                              if (run.isEmpty())
-                                  startInspect();
-                              else
+                              if (!run.isEmpty()) {
                                   adoptRun(run);
+                                  return;
+                              }
+                              const QJsonObject installer = result.ok
+                                  ? result.data.toObject().value(QStringLiteral("installer")).toObject() : QJsonObject();
+                              if (!installer.isEmpty())
+                                  adoptInstaller(installer);
+                              startInspect();
                           });
 }
 
@@ -465,6 +467,40 @@ void RemoteInstallDialog::adoptRun(const QJsonObject &run)
     if (stage == QLatin1String("write") || stage == QLatin1String("rebooting"))
         onInstall(install);
     updateActions();
+}
+
+void RemoteInstallDialog::adoptInstaller(const QJsonObject &installer)
+{
+    // Запуска установки нет, а экран установщика на хосте отвечает: пароль - той установки (его помнит
+    // ядро) или пароль программы.
+    QString password = str(installer, "password");
+    if (password.isEmpty())
+        password = m_password->text();
+    const QString where = QStringLiteral("%1:%2").arg(str(installer, "address")).arg(installer.value(QStringLiteral("port")).toInt());
+    m_vnc = QJsonObject{{QStringLiteral("address"), installer.value(QStringLiteral("address"))},
+                        {QStringLiteral("port"), installer.value(QStringLiteral("port"))},
+                        {QStringLiteral("password"), password}};
+    m_installerFound = true;
+    log(QStringLiteral("На хосте открыт экран установщика %1 (установка начата раньше): кнопка «Экран установки»").arg(where));
+    setPage(JobPage);
+    updateActions();
+}
+
+qint64 RemoteInstallDialog::liveSize() const
+{
+    const QJsonObject place = target();
+    return str(place, "kind") == QLatin1String("written") ? num(place, "live_size") : num(m_iso, "live_size");
+}
+
+void RemoteInstallDialog::savePassword()
+{
+    // Пароль сборки не записывается: сборка с другим паролем меняет его, пока его не изменили в окне.
+    if (!m_settings || !passwordPattern().match(m_password->text()).hasMatch())
+        return;
+    if (m_password->text() == defaultPassword())
+        m_settings->remove(QStringLiteral("password"));
+    else
+        m_settings->setValue(QStringLiteral("password"), m_password->text());
 }
 
 void RemoteInstallDialog::browseIso()
@@ -490,6 +526,8 @@ void RemoteInstallDialog::openIso(const QString &path)
     rebuildTargets();
     if (path.isEmpty()) {
         m_isoInfo->clear();
+        m_settings->remove(QStringLiteral("iso"));
+        loadTargets();
         updateActions();
         return;
     }
@@ -544,18 +582,27 @@ void RemoteInstallDialog::applySupport(const QJsonObject &support)
     }
     for (const QJsonValue &warning : support.value(QStringLiteral("warnings")).toArray())
         lines << warning.toString();
+    for (const QJsonValue &value : support.value(QStringLiteral("images")).toArray()) {
+        const QJsonObject image = value.toObject();
+        if (str(image, "error").isEmpty())
+            lines << QStringLiteral("В разделе %1 уже записан образ %2: установщик можно загрузить с него без файла ISO")
+                         .arg(str(image, "device"), str(image, "label").isEmpty() ? QStringLiteral("без метки")
+                                                                                  : QStringLiteral("«%1»").arg(str(image, "label")));
+    }
     m_hint->setText(lines.join(QLatin1Char('\n')));
     updateActions();
 }
 
 void RemoteInstallDialog::loadTargets()
 {
-    if (m_iid.isEmpty() || m_iso.isEmpty() || m_fingerprint.isEmpty() || !m_connection)
+    // Без файла образа ядро даёт только разделы хоста с образом, записанным раньше (загрузка с раздела).
+    if (m_iid.isEmpty() || m_fingerprint.isEmpty() || !m_connection)
         return;
     const int request = ++m_targetsRequest;
     const QString iid = m_iid;
     m_connection->request("POST", QStringLiteral("/install/targets"),
-                          QJsonObject{{QStringLiteral("iid"), iid}, {QStringLiteral("size"), double(num(m_iso, "size"))}},
+                          QJsonObject{{QStringLiteral("iid"), iid}, {QStringLiteral("size"), double(num(m_iso, "size"))},
+                                      {QStringLiteral("uuid"), str(m_iso, "uuid")}},
                           {}, this, [this, request, iid](const ApiResult &result) {
                               if (request != m_targetsRequest || iid != m_iid)
                                   return;
@@ -594,14 +641,27 @@ void RemoteInstallDialog::applyTargets(const QJsonObject &targets)
     }
     // Без свободного места - место в конце диска (последний раздел уменьшается на размер образа);
     // раздел с данными сам не выбирается: его перезапись выбирает человек.
-    m_targetKey = !keep.isEmpty() ? keep : !firstFree.isEmpty() ? firstFree : !endOfDisk.isEmpty() ? endOfDisk : anyShrink;
+    // Файла образа нет: остаётся загрузка с раздела, где образ уже записан.
+    QString written;
+    for (const QJsonValue &value : targets.value(QStringLiteral("items")).toArray()) {
+        const QJsonObject item = value.toObject();
+        if (str(item, "kind") == QLatin1String("written") && str(item, "reason").isEmpty()) {
+            written = str(item, "key");
+            break;
+        }
+    }
+    if (m_iso.isEmpty() && !written.isEmpty())
+        m_targetKey = !keep.isEmpty() ? keep : written;
+    else
+        m_targetKey = !keep.isEmpty() ? keep : !firstFree.isEmpty() ? firstFree : !endOfDisk.isEmpty() ? endOfDisk : anyShrink;
     rebuildTargets();
 }
 
 void RemoteInstallDialog::selectTarget(const QString &key)
 {
-    // Щелчок по разделу полосы: перезапись, а если она недоступна - место в конце раздела.
-    for (const QString &candidate : {key, QStringLiteral("shrink:") + key}) {
+    // Щелчок по разделу полосы: уже записанный в него образ, затем перезапись, а если она недоступна - место
+    // в конце раздела.
+    for (const QString &candidate : {QStringLiteral("written:") + key, key, QStringLiteral("shrink:") + key}) {
         for (const QJsonValue &value : m_targetsData.value(QStringLiteral("items")).toArray()) {
             const QJsonObject item = value.toObject();
             if (str(item, "key") == candidate && str(item, "reason").isEmpty()) {
@@ -640,8 +700,8 @@ void RemoteInstallDialog::rebuildTargets()
         line->setToolTip(NoteColumn, line->text(NoteColumn));
         line->setData(PlaceColumn, KeyRole, str(item, "key"));
         const QString kind = str(item, "kind");
-        line->setIcon(PlaceColumn, icons::icon(kind == QLatin1String("partition") ? QStringLiteral("info_storage")
-                                                                                 : QStringLiteral("menu_new_file")));
+        line->setIcon(PlaceColumn, icons::icon(kind == QLatin1String("partition") || kind == QLatin1String("written")
+                                                   ? QStringLiteral("info_storage") : QStringLiteral("menu_new_file")));
         if (!reason.isEmpty()) {
             line->setDisabled(true);
             for (int column = 0; column < ColumnCount; ++column)
@@ -675,6 +735,13 @@ void RemoteInstallDialog::rebuildTargets()
                                                                                               : str(choice, "warning"));
             segment.selected = segment.key == m_targetKey;
             segment.replaced = segment.selected;
+            // Раздел, куда образ уже записан: его можно выбрать, даже если перезаписать нельзя.
+            const QJsonObject written = byKey.value(QStringLiteral("written:") + segment.key);
+            if (!written.isEmpty() && str(written, "reason").isEmpty()) {
+                segment.unavailable = false;
+                segment.toolTip = str(written, "text") + QLatin1Char('\n') + str(written, "warning");
+                segment.selected = segment.selected || QStringLiteral("written:") + segment.key == m_targetKey;
+            }
             const QJsonObject shrink = byKey.value(QStringLiteral("shrink:") + segment.key);
             if (!shrink.isEmpty() && QStringLiteral("shrink:") + segment.key == m_targetKey) {
                 // Уменьшаемый раздел и новый раздел образа в его конце.
@@ -747,10 +814,13 @@ QString RemoteInstallDialog::startReason() const
 {
     if (m_iid.isEmpty())
         return QStringLiteral("Отметьте хост в дереве");
-    if (m_iso.isEmpty())
-        return m_isoError.isEmpty() ? QStringLiteral("Выберите образ ISO") : m_isoError;
-    if (!m_isoError.isEmpty())
-        return m_isoError;
+    const bool fromPartition = str(target(), "kind") == QLatin1String("written");
+    if (!fromPartition) {
+        if (m_iso.isEmpty())
+            return m_isoError.isEmpty() ? QStringLiteral("Выберите образ ISO или раздел хоста с образом") : m_isoError;
+        if (!m_isoError.isEmpty())
+            return m_isoError;
+    }
     if (m_support.isEmpty())
         return QStringLiteral("Хост ещё не проверен");
     if (!m_support.value(QStringLiteral("ok")).toBool())
@@ -760,9 +830,9 @@ QString RemoteInstallDialog::startReason() const
     if (!passwordPattern().match(m_password->text()).hasMatch())
         return QStringLiteral("Пароль VNC - от 6 до 8 латинских букв и цифр");
     if (m_ram->isChecked()) {
-        const qint64 need = num(m_iso, "live_size") + 2LL * 1024 * 1024 * 1024;
+        const qint64 need = liveSize() + 2LL * 1024 * 1024 * 1024;
         const qint64 memory = num(m_support, "memory");
-        if (num(m_iso, "live_size") <= 0)
+        if (liveSize() <= 0)
             return QStringLiteral("Образ в память - только у живого образа");
         if (memory > 0 && memory < need)
             return QStringLiteral("Памяти хоста (%1) мало для образа в памяти: нужно %2").arg(sizeText(memory), sizeText(need));
@@ -793,6 +863,11 @@ void RemoteInstallDialog::updateActions()
     const QString reason = startReason();
     emit navigationChanged();
     m_start->setText(installing ? QStringLiteral("Прервать") : QStringLiteral("Начать установку"));
+    const QString startIcon = installing ? QStringLiteral("menu_abort") : QStringLiteral("ve_play");
+    if (m_start->property("dnoIconKey").toString() != startIcon) {
+        m_start->setIcon(icons::icon(startIcon));
+        m_start->setProperty("dnoIconKey", startIcon);
+    }
     m_start->setEnabled(installing || (!running && reason.isEmpty()));
     m_start->setToolTip(installing ? QStringLiteral("Прервать запись образа или ожидание установщика") : reason);
     // Причина видна, когда хост выбран и проверен (до этого её показывает строка состояния).
@@ -806,9 +881,10 @@ void RemoteInstallDialog::updateActions()
     m_password->setEnabled(!running);
     m_lang->setEnabled(!running);
     m_reboot->setEnabled(!running);
-    const bool live = num(m_iso, "live_size") > 0;
+    const bool live = liveSize() > 0;
     m_ram->setEnabled(!running && live);
-    if (!live && m_ram->isChecked())
+    // Без выбранного места отметку не снимать: она понадобится, когда место появится.
+    if (!live && m_ram->isChecked() && !target().isEmpty())
         m_ram->setChecked(false);
     m_isoPath->setEnabled(!running);
 }
@@ -833,9 +909,15 @@ void RemoteInstallDialog::askStart()
             lines << QStringLiteral("- на время уменьшения %1 отключится: сеансы пользователей на хосте завершатся")
                          .arg(place.value(QStringLiteral("points")).toVariant().toStringList().join(QStringLiteral(", ")));
     }
+    else if (str(place, "kind") == QLatin1String("written"))
+        lines << QStringLiteral("- установщик загрузится с раздела %1 (образ %2): образ не записывается заново, раздел "
+                                "не меняется")
+                     .arg(str(place, "device"), str(place, "label").isEmpty() ? QStringLiteral("без метки")
+                                                                              : QStringLiteral("«%1»").arg(str(place, "label")));
     else
         lines << QStringLiteral("- раздел %1 будет перезаписан образом: ВСЕ ДАННЫЕ РАЗДЕЛА ПРОПАДУТ").arg(str(place, "device"));
-    lines << QStringLiteral("- образ %1 (%2) будет записан туда по сети").arg(str(m_iso, "name"), sizeText(num(m_iso, "size")));
+    if (str(place, "kind") != QLatin1String("written"))
+        lines << QStringLiteral("- образ %1 (%2) будет записан туда по сети").arg(str(m_iso, "name"), sizeText(num(m_iso, "size")));
     lines << QStringLiteral("- в загрузку хоста добавится одноразовый пункт установщика");
     lines << (m_reboot->isChecked() ? QStringLiteral("- хост сразу перезагрузится в установщик")
                                     : QStringLiteral("- установщик загрузится при следующей перезагрузке хоста"));
@@ -901,7 +983,11 @@ bool RemoteInstallDialog::startInstall()
     m_vnc = {};
     setRunning(runId, QStringLiteral("install"));
     m_status->setText(QStringLiteral("Установка…"));
-    log(QStringLiteral("Начата установка с %1 на %2").arg(str(m_iso, "name"), hostName()));
+    const QJsonObject place = target();
+    log(QStringLiteral("Начата установка с %1 на %2")
+            .arg(str(place, "kind") == QLatin1String("written") ? QStringLiteral("раздела %1").arg(str(place, "device"))
+                                                                : str(m_iso, "name"),
+                 hostName()));
     m_settings->setValue(QStringLiteral("lang"), m_lang->currentData());
     m_settings->setValue(QStringLiteral("reboot"), m_reboot->isChecked());
     m_settings->setValue(QStringLiteral("ram"), m_ram->isChecked());
@@ -1013,9 +1099,19 @@ void RemoteInstallDialog::onFinished(const QJsonObject &data)
     setRunning({}, {});
     const QStringList notes = data.value(QStringLiteral("notes")).toVariant().toStringList();
     if (action == QLatin1String("install_inspect")) {
-        m_status->setText(ok ? QStringLiteral("Хост проверен") : QStringLiteral("Проверка не удалась: %1").arg(error));
+        // Хост в установщике (SSH там нет): проверка не проходит, а экран установки доступен.
+        const bool inInstaller = !ok && !str(m_vnc, "address").isEmpty();
+        if (ok && m_installerFound) {
+            // Хост отвечает из своей системы: найденный экран VNC - не установщик.
+            m_installerFound = false;
+            m_vnc = {};
+        }
+        m_status->setText(ok ? QStringLiteral("Хост проверен")
+                          : inInstaller ? QStringLiteral("Хост в установщике: ведите установку в окне экрана")
+                                        : QStringLiteral("Проверка не удалась: %1").arg(error));
         if (ok)
             loadTargets();
+        updateActions();
         return;
     }
     for (const QString &note : notes)
