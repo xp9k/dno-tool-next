@@ -114,7 +114,7 @@ struct ServerInit {
 struct Event {
     enum Type {
         Resize,         // width, height
-        Screens,        // screens
+        Screens,        // screens, для одного экрана также screenId и flags
         RawRect,        // x, y, width, height, data (пиксели в формате клиента)
         FillRect,       // Tight: color 0xRRGGBB
         JpegRect,       // Tight: data (JPEG, декодирует рабочий поток)
@@ -142,6 +142,7 @@ struct Event {
     int maxDivisor = 0;
     quint32 color = 0;
     quint32 flags = 0;
+    quint32 screenId = 0;
     QByteArray data;
     QByteArray mask;
     QList<quint32> colors;
@@ -162,6 +163,7 @@ std::optional<VeyonFeature> parseVeyonFeature(const QByteArray &payload);
 QByteArray msgSetPixelFormat(const PixelFormat &format);
 QByteArray msgSetEncodings(const QList<qint32> &encodings);
 QByteArray msgUpdateRequest(bool incremental, int x, int y, int width, int height);
+QByteArray msgSetDesktopSize(QSize size, quint32 screenId, quint32 flags);
 // Размер кадра для «живого» клиента kmsvnc (0x0 - полный размер). Отправлять только
 // после ScalingInfo с версией не ниже ServerScalingVersion: чужой сервер на неизвестное
 // сообщение закрывает соединение.

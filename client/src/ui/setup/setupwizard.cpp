@@ -36,10 +36,12 @@
 #include <QHeaderView>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QTextBrowser>
@@ -170,6 +172,8 @@ QList<WizardService> wizardServices()
         {QStringLiteral("packages"), QStringLiteral("Пакеты"), QString()},
         {QStringLiteral("veyon"), QStringLiteral("Veyon"), QString()},
         {QStringLiteral("vnc"), QStringLiteral("VNC"), QString()},
+        {QStringLiteral("agent"), QStringLiteral("Агент"),
+         QStringLiteral("Агент - агент хоста: сам присылает сведения и держит запись хоста в актуальном виде")},
     };
 }
 
@@ -192,6 +196,8 @@ QList<WizardStep> wizardSteps()
          QStringLiteral("key_exists"), QStringLiteral("remote"), QStringLiteral("prepare")},
         {QStringLiteral("remote_packages"), QStringLiteral("Пакеты"), QStringLiteral("Удалённые: дополнительные пакеты"),
          QStringLiteral("menu_commands"), QStringLiteral("remote"), QStringLiteral("packages")},
+        {QStringLiteral("remote_agent"), QStringLiteral("Агент"), QStringLiteral("Удалённые: агент хоста"),
+         QStringLiteral("menu_hosts"), QStringLiteral("remote"), QStringLiteral("agent")},
         {QStringLiteral("remote"), QStringLiteral("Установка"), QStringLiteral("Удалённые: потоковая установка сервисов"),
          QStringLiteral("menu_sftp"), QStringLiteral("remote"), {}},
         {QStringLiteral("summary"), QStringLiteral("Готово"), QStringLiteral("Сводка и сохранение"), QStringLiteral("result_success"), {}, {}},
@@ -892,6 +898,151 @@ QString WizardVncPage::summaryHtml(const WizardContext &ctx) const
                                                                                               : QStringLiteral(", с паролем"));
 }
 
+// --- Агент хоста -------------------------------------------------------------------------------
+
+WizardAgentPage::WizardAgentPage(CoreConnection *connection, QWidget *parent)
+    : WizardPage(parent), m_connection(connection)
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(24, 20, 24, 20);
+    layout->setSpacing(10);
+    layout->addWidget(wizardHint(QStringLiteral(
+        "Агент хоста раз в такт (по умолчанию минута) сообщает ядру адрес и MAC компьютера; у хоста с отметкой "
+        "«Агент обновляет адрес и MAC» (вкладка «Агент» свойств хоста) запись следует за ними. Агент подключается к этой машине сам, поэтому сервер агентов должен "
+        "принимать подключения, а порт - быть доступен хостам. Установленный мастером агент сразу привязан к своему "
+        "хосту. Агентами управляет окно «Настройки > Данные > Агенты хостов».")));
+    m_status = new QLabel;
+    m_status->setStyleSheet(QStringLiteral("font-weight: bold;"));
+    m_status->setWordWrap(true);
+    layout->addWidget(m_status);
+    auto *form = new QFormLayout;
+    m_port = new QSpinBox;
+    m_port->setRange(1, 65535);
+    m_port->setValue(8802);
+    form->addRow(QStringLiteral("Порт сервера агентов:"), m_port);
+    m_address = new QLineEdit;
+    m_address->setPlaceholderText(QStringLiteral("Авто: адрес, по которому мастер подключился к хосту"));
+    form->addRow(QStringLiteral("Адрес ядра для агентов:"), m_address);
+    // Такт агент берёт из каждого ответа ядра: смена действует и на уже установленные агенты.
+    m_interval = new QSpinBox;
+    m_interval->setRange(10, 3600);
+    m_interval->setValue(60);
+    m_interval->setSuffix(QStringLiteral(" с"));
+    m_interval->setToolTip(QStringLiteral("Как часто агент присылает отчёт. Действует и на установленные агенты"));
+    form->addRow(QStringLiteral("Отчёт агента раз в:"), m_interval);
+    layout->addLayout(form);
+    m_enable = new QPushButton(QStringLiteral("Включить сервер агентов"));
+    connect(m_enable, &QPushButton::clicked, this, &WizardAgentPage::enableServer);
+    auto *row = new QHBoxLayout;
+    row->addWidget(m_enable);
+    row->addStretch(1);
+    layout->addLayout(row);
+    layout->addStretch(1);
+    connect(connection, &CoreConnection::eventReceived, this, [this](const QJsonObject &event) {
+        if (event.value(QStringLiteral("type")).toString() == QLatin1String("agents.server"))
+            load();
+    });
+}
+
+void WizardAgentPage::onEnter(WizardContext &)
+{
+    load();
+}
+
+void WizardAgentPage::load()
+{
+    m_connection->get(QStringLiteral("/agents"), this, [this](const ApiResult &result) {
+        if (!result.ok) {
+            m_status->setText(result.message);
+            return;
+        }
+        apply(result.object());
+    });
+}
+
+void WizardAgentPage::apply(const QJsonObject &document)
+{
+    const QJsonObject settings = document.value(QStringLiteral("settings")).toObject();
+    const QJsonObject server = document.value(QStringLiteral("server")).toObject();
+    m_running = server.value(QStringLiteral("running")).toBool();
+    if (!m_port->hasFocus())
+        m_port->setValue(settings.value(QStringLiteral("listen_port")).toInt(8802));
+    if (!m_address->isModified())
+        m_address->setText(settings.value(QStringLiteral("public_address")).toString());
+    const bool scheduleEdited = scheduleModified();
+    m_savedInterval = settings.value(QStringLiteral("interval_sec")).toInt(60);
+    if (!scheduleEdited) {
+        m_interval->setValue(m_savedInterval);
+    }
+    const QString error = server.value(QStringLiteral("error")).toString();
+    m_status->setText(m_running ? QStringLiteral("Сервер агентов принимает подключения на порту %1.")
+                                      .arg(server.value(QStringLiteral("port")).toInt())
+                                : QStringLiteral("Сервер агентов выключен%1. Включите его, иначе агенты не установятся.")
+                                      .arg(error.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(error)));
+    m_status->setStyleSheet(m_running ? QStringLiteral("font-weight: bold; color: #27ae60;")
+                                      : QStringLiteral("font-weight: bold; color: #c0392b;"));
+    m_enable->setText(m_running ? QStringLiteral("Применить") : QStringLiteral("Включить сервер агентов"));
+    const bool manage = m_connection->canManageMachine();
+    m_enable->setEnabled(manage);
+    m_port->setEnabled(manage);
+    m_interval->setEnabled(manage);
+    m_address->setReadOnly(!manage);
+    emit stateChanged();
+}
+
+void WizardAgentPage::enableServer()
+{
+    const QJsonObject body{{QStringLiteral("listen_enabled"), true},
+                           {QStringLiteral("listen_port"), m_port->value()},
+                           {QStringLiteral("public_address"), m_address->text().trimmed()},
+                           {QStringLiteral("interval_sec"), m_interval->value()}};
+    m_enable->setEnabled(false);
+    m_connection->request("PATCH", QStringLiteral("/agents/settings"), body, {}, this,
+                          [this](const ApiResult &result) {
+                              m_enable->setEnabled(true);
+                              if (!result.ok) {
+                                  m_status->setText(result.message);
+                                  m_status->setStyleSheet(QStringLiteral("font-weight: bold; color: #c0392b;"));
+                                  return;
+                              }
+                              m_address->setModified(false);
+                              m_savedInterval = m_interval->value();
+                              apply(result.object());
+                          },
+                          60'000);
+}
+
+QPair<bool, QString> WizardAgentPage::validate(WizardContext &)
+{
+    if (!m_running)
+        return {false, QStringLiteral("Сервер агентов не запущен: нажмите «Включить сервер агентов» или снимите сервис «Агент».")};
+    // Частота, изменённая без «Применить», сохраняется при уходе с шага (сервер не перезапускается).
+    if (scheduleModified() && m_connection->canManageMachine()) {
+        const QJsonObject body{{QStringLiteral("interval_sec"), m_interval->value()}};
+        m_savedInterval = m_interval->value();
+        m_connection->request("PATCH", QStringLiteral("/agents/settings"), body, {}, this,
+                              [this](const ApiResult &result) {
+                                  if (result.ok)
+                                      apply(result.object());
+                                  else
+                                      m_status->setText(result.message);
+                              });
+    }
+    return {true, QString()};
+}
+
+bool WizardAgentPage::scheduleModified() const
+{
+    return m_interval->value() != m_savedInterval;
+}
+
+QString WizardAgentPage::summaryHtml(const WizardContext &) const
+{
+    const QString server = m_running ? QStringLiteral("сервер агентов на порту %1").arg(m_port->value())
+                                     : QStringLiteral("сервер агентов не запущен");
+    return QStringLiteral("%1, отчёт раз в %2 с").arg(server).arg(m_interval->value());
+}
+
 // --- Окно мастера -----------------------------------------------------------------------------
 
 SetupWizardDialog::SetupWizardDialog(CoreConnection *connection, CoreData *data, QWidget *parent)
@@ -901,8 +1052,9 @@ SetupWizardDialog::SetupWizardDialog(CoreConnection *connection, CoreData *data,
     setWindowTitle(QStringLiteral("Мастер настройки DNO Tool"));
     resize(960, 760);
     setMinimumSize(760, 520);
+    // Агент хоста - по выбору человека, остальные сервисы отмечены сразу.
     for (const WizardService &service : wizardServices())
-        m_ctx.services.insert(service.key, true);
+        m_ctx.services.insert(service.key, service.key != QLatin1String("agent"));
     // Черновик учётных данных и настроек: окно учётных данных и выбор работают с ним.
     m_draft = new CoreData(connection, this);
     m_draft->setDraft(true);
@@ -1037,6 +1189,8 @@ void SetupWizardDialog::buildUi()
     m_pages.insert(QStringLiteral("local_vnc"), m_vnc);
     m_prepare = new WizardPreparePage(m_connection, m_draft);
     m_packages = new WizardPackagesPage;
+    m_agent = new WizardAgentPage(m_connection);
+    connect(m_agent, &WizardAgentPage::stateChanged, this, &SetupWizardDialog::updateButtons);
     m_install = new WizardInstallPage(m_connection, m_draft);
     m_install->setCollectCallback([this] { return collectAll(true); });
     connect(m_install, &WizardInstallPage::installStateChanged, this, [this](bool active) {
@@ -1050,6 +1204,7 @@ void SetupWizardDialog::buildUi()
     connect(m_connection, &CoreConnection::streamOpened, m_install, &WizardInstallPage::connectionRestored);
     m_pages.insert(QStringLiteral("remote_prepare"), m_prepare);
     m_pages.insert(QStringLiteral("remote_packages"), m_packages);
+    m_pages.insert(QStringLiteral("remote_agent"), m_agent);
     m_pages.insert(QStringLiteral("remote"), m_install);
     m_pages.insert(QStringLiteral("summary"), buildSummaryPage());
 
@@ -1467,6 +1622,8 @@ void SetupWizardDialog::updateSummary()
                                                         : QStringLiteral("<p><b>VNC:</b> не выбран</p>");
     if (m_ctx.services.value(QStringLiteral("prepare")))
         html += QStringLiteral("<p><b>Подготовка:</b> %1</p>").arg(m_prepare->summaryHtml(m_ctx));
+    if (m_ctx.services.value(QStringLiteral("agent")))
+        html += QStringLiteral("<p><b>Агент хоста:</b> %1</p>").arg(m_agent->summaryHtml(m_ctx));
     html += QStringLiteral("<p>%1</p>").arg(m_install->summaryHtml(m_ctx));
     html += QStringLiteral("<br><p>Нажмите «Готово», чтобы сохранить настройки.</p>");
     html += QStringLiteral("<p>Отмена отбрасывает черновик. Выполненные действия с ключами, службами и пакетами сохраняются.</p>");

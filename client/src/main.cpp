@@ -33,6 +33,7 @@
 #include "ui/tools/topologymap.h"
 #include "ui/tools/resourcemonitor.h"
 #include "ui/settings/webserverdialog.h"
+#include "ui/settings/agentsdialog.h"
 #include "ui/common/viewstate.h"
 #include <QTabWidget>
 #include <QLineEdit>
@@ -337,6 +338,11 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
     } else if (name == QLatin1String("nodes")) {
         // «Ноды (федерация)» с разделом nodes из настроек снимка.
         window.openNodeSettings(false);
+    } else if (name == QLatin1String("agents")) {
+        // «Агенты хостов» на вкладке arg.
+        dno::AgentsDialog *agents = window.openAgents(false);
+        const int tab = arg.toInt();
+        QObject::connect(agents, &dno::AgentsDialog::loaded, agents, [agents, tab] { agents->tabs()->setCurrentIndex(tab); });
     } else if (name == QLatin1String("monitor")) {
         window.openResourceMonitor();
     } else if (name == QLatin1String("webserver")) {

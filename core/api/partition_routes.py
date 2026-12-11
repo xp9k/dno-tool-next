@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request
 
 from core.errors import Conflict, Invalid
 from protocol import API_PREFIX
+from protocol.recovery import RecoveryRequest
 from protocol.models import CLIENT_ID_HEADER
 
 
@@ -18,6 +19,10 @@ def register_partition_routes(app: FastAPI, runtime, auth: list, owner=lambda re
         if not runtime.has_stream(client_id):
             raise Conflict("Сначала откройте поток событий", runtime.store.revision)
         return client_id
+
+    @app.post(f"{API_PREFIX}/recovery", status_code=202, dependencies=auth)
+    def recovery_start(request: Request, body: RecoveryRequest) -> dict:
+        return runtime.partitions.start(client(request), body.model_dump(), owner(request))
 
     @app.post(f"{API_PREFIX}/partitions/runs", status_code=202, dependencies=auth)
     def partitions_start(request: Request, body: dict) -> dict:

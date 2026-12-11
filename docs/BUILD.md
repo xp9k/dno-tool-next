@@ -62,6 +62,10 @@ API (`packaging/smoke_core.py`, отключается `-SkipSmoke`). На ст�
 Linux собирается из Windows на WSL-стенде (дистрибутив `dno-build`: Ubuntu 24.04 и podman).
 Стенд общий с прежним dno-tool, но использует только свой каталог `/srv/dno-build/next`.
 
+## DNO Recovery
+
+Перед упаковкой программы скрипты сверяют `dist\recovery` с исходниками и профилем сборщика. Для сборки изменившейся среды нужен стенд WSL `dno-build`. Отдельная проверка готового комплекта — `.\scripts\build_recovery.ps1 -Verify`, обновление пакетов Ubuntu — `-Update`. Ключ сборщика хранится вне дерева проекта и используется для Windows и обеих версий МОС. Перед переносом стенда прочитайте [о ключах и совместимости](RECOVERY.md#два-ключа-и-совместимость-версий).
+
 ## Windows
 
 ```
@@ -70,6 +74,7 @@ dist\dno-tool\
   dno-core.exe        ядро: один файл со всеми библиотеками внутри (57 МБ)
   qt.conf             Plugins = bin, QmlImports = bin/qml
   assets\             темы, значки, музыка
+  assets\setup\       пакеты kmsvnc и dno-agent, образ recovery.efi
   LICENSE, THIRD_PARTY.md  лицензии
   bin\                dno-tool-app.dll (клиент), DLL Qt и рантайм MinGW, плагины Qt, модули QML (bin\qml) для вывода видео камер
 ```
@@ -176,18 +181,28 @@ ninja из pip. Сборка в образе - `scripts/build_rpm.sh`: клие�
 Не проверено: настоящий графический сеанс (xcb) и службу `dno-core.service` из пакета, просмотр камер
 (плагин FFmpeg из пакета Qt Multimedia системы) на Linux.
 
-## kmsvnc
+## Файлы установки на хосты
 
-VNC-сервер экрана через DRM/KMS, который мастер настройки ставит на хосты. Он пакетом RPM (один для МОС 12
-и 13) лежит внутри ядра: `core/setup/assets` входит в `datas` `packaging/dno-core.spec`.
+В Windows и Linux каталог `assets/setup` лежит рядом с `dno-core`. При переносе программы
+копируйте его вместе с ядром. Оба сборщика вызывают `packaging/core_assets.py`. Он копирует
+RPM kmsvnc из `core/setup/assets` и `recovery.efi` из выбранного комплекта, собирает RPM dno-agent из исходников и
+передаёт в ядро контрольную сумму пакета. Для ручной установки та же копия dno-agent
+публикуется рядом с RPM программы при сборке МОС.
+
+`packaging/check_core_bundle.py` сверяет SHA-256 всех трёх файлов в готовой поставке
+и отклоняет сборку, если внутри ядра есть RPM или EFI. Для Nuitka укажите
+`--app-dir <папка программы>`, если программа и отчёт компиляции лежат в разных каталогах.
+
+### kmsvnc
+
+Мастер настройки ставит на хосты VNC-сервер экрана через DRM/KMS из одного RPM для МОС 12 и 13.
 
 - Исходники и рецепт - отдельный проект `..\kmsvnc` рядом с этим (`src/`, `kmsvnc.spec`, `build.sh`, свой git). Путь - параметр `-Source`.
 - `.\scripts\build_kmsvnc.ps1 -Update`: сборка в контейнере ROSA 2021.1 (WSL-стенд, образ и пакеты МОС
   скачиваются из сети), затем `scripts/update_kmsvnc_asset.py` кладёт RPM в `core/setup/assets` и
   переписывает имя, SHA-256 и версию в установщике и в настройках. Выпуск пакета (`Release` в spec)
   поднимайте при каждой правке исходников.
-- Состав готового ядра проверяет `packaging/check_core_bundle.py` (`build_win.ps1`, `build_rpm.sh`): внутри
-  должны быть RPM kmsvnc с тем же именем и SHA-256, что в установщике, модули всех установщиков мастера
+- Внутри ядра `packaging/check_core_bundle.py` проверяет модули всех установщиков мастера
   (kmsvnc, x11vnc, KRFB, Veyon, SSH...), скрипты записи GStreamer/FFmpeg и блокировки сеанса, файлы веба.
   x11vnc и GStreamer на хосты ставятся из репозиториев хоста (`dnf`): в программе лежат их установщики
   и скрипты, но не пакеты.

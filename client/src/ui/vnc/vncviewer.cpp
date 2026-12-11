@@ -1,4 +1,5 @@
 #include "ui/vnc/vncviewer.h"
+#include "protocol/recovery.h"
 
 #include "core/coreconnection.h"
 #include "ui/main/hostinfo.h"
@@ -225,6 +226,7 @@ void VncView::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
     applyCursor();
+    emit viewResized();
 }
 
 void VncView::paintEvent(QPaintEvent *)
@@ -430,6 +432,7 @@ VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid,
     m_registryKey = viewerKey(iid, host, veyon);
     if (direct) {
         m_direct = true;
+        m_tunnel = direct->recovery;
         m_port = direct->port;
         m_password = direct->password;
         m_paramsLoaded = true;
@@ -448,6 +451,13 @@ VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid,
     m_view->cycleScreensWithTab = veyon;
     connect(m_view, &VncView::screenCycleRequested, this, &VncViewerWindow::cycleScreen);
     m_view->fit = stored(QStringLiteral("fit"), true).toBool();
+    if (isRecoveryScreen()) {
+        m_recoveryResize = new QTimer(this);
+        m_recoveryResize->setSingleShot(true);
+        m_recoveryResize->setInterval(250);
+        connect(m_view, &VncView::viewResized, this, [this] { m_recoveryResize->start(); });
+        connect(m_recoveryResize, &QTimer::timeout, this, &VncViewerWindow::fitRecoveryDesktop);
+    }
     m_view->keyboardMode = vnc::keyboardModeFromKey(stored(QStringLiteral("keyboard"), QStringLiteral("physical")).toString());
     m_lowColor = stored(QStringLiteral("low_color"), false).toBool();
     // Качество JPEG: целое 0-9, -1 в настройках - без потерь.
@@ -617,7 +627,29 @@ void VncViewerWindow::onFitChanged(bool fit)
     store(QStringLiteral("fit"), fit);
     m_panel->setFit(fit);
     applyScaleMode();
+    fitRecoveryDesktop();
     focusView();
+}
+
+QSize VncViewerWindow::recoveryDesktopSize(QSize viewport)
+{
+    // Размер Qt уже учитывает масштаб монитора оператора. В маленьком окне
+    // сохраняем место для кнопок Anaconda, вписывая весь кадр с теми же пропорциями.
+    const QSize minimum(1024, 768);
+    const QSize maximum(3840, 2160);
+    if (viewport.isEmpty())
+        return {};
+    if (viewport.width() < minimum.width() || viewport.height() < minimum.height())
+        viewport.scale(minimum, Qt::KeepAspectRatioByExpanding);
+    if (viewport.width() > maximum.width() || viewport.height() > maximum.height())
+        viewport.scale(maximum, Qt::KeepAspectRatio);
+    return viewport.expandedTo(minimum);
+}
+
+void VncViewerWindow::fitRecoveryDesktop()
+{
+    if (isRecoveryScreen() && m_connected && m_worker && m_view->fit && !isMinimized())
+        m_worker->setRecoverySize(recoveryDesktopSize(m_scroll->viewport()->size()));
 }
 
 void VncViewerWindow::applyScaleMode()
@@ -809,9 +841,9 @@ void VncViewerWindow::connectWorker()
         // Адрес и токен берутся при каждом подключении: ядро могло перезапуститься.
         if (m_connection)
             options.tunnel = m_connection->webSocketRequest(QStringLiteral("/hosts/%1/vnc/tunnel").arg(m_iid));
-        if (m_veyon && !options.tunnel.url().isEmpty()) {
+        if ((m_veyon || m_direct) && !options.tunnel.url().isEmpty()) {
             QUrl url = options.tunnel.url();
-            url.setQuery(QStringLiteral("source=veyon"));
+            url.setQuery(m_direct ? recovery::screenQuery : QStringLiteral("source=veyon"));
             options.tunnel.setUrl(url);
         }
         if (options.tunnel.url().isEmpty()) {
@@ -917,11 +949,15 @@ void VncViewerWindow::onConnected(const QString &name, int width, int height)
     requestUserInfo();
     // Подтверждение kmsvnc приходит сразу после SetEncodings; без него через секунду
     // меню показывает размер экрана как единственный.
-    QPointer<vnc::VncViewerWorker> current = m_worker;
-    QTimer::singleShot(1000, this, [this, current, width, height] {
-        if (current && current == m_worker)
-            showFixedResolution(width, height);
-    });
+    if (isRecoveryScreen()) {
+        fitRecoveryDesktop();
+    } else {
+        QPointer<vnc::VncViewerWorker> current = m_worker;
+        QTimer::singleShot(1000, this, [this, current, width, height] {
+            if (current && current == m_worker)
+                showFixedResolution(width, height);
+        });
+    }
     m_worker->setCursorShape(m_control);
     sendLocalClipboard(true);
     focusView();
@@ -931,6 +967,8 @@ void VncViewerWindow::onConnected(const QString &name, int width, int height)
 
 void VncViewerWindow::onResized(int width, int height)
 {
+    if (isRecoveryScreen())
+        m_panel->setResolutionChoices({}, std::nullopt, QStringLiteral("%1×%2").arg(width).arg(height));
     if (m_screenDetectSize.isValid() && m_screenDetectSize != QSize(width, height)) {
         m_detectedScreens.clear();
         m_screenDetectSize = QSize();
@@ -953,7 +991,7 @@ void VncViewerWindow::onFailed(const QString &message, bool needPassword)
     const bool wasConnected = m_connected;
     stopWorker();
     m_panel->setStatus(message, VncControlPanel::State::Error);
-    if (needPassword) {
+    if (needPassword && !isRecoveryScreen()) {
         setMessage(message);
         QTimer::singleShot(0, this, [this, message] { askPassword(message); });
         return;
@@ -1270,11 +1308,13 @@ VncViewerWindow *openVncViewer(CoreConnection *connection, const QString &iid, c
 }
 
 VncViewerWindow *openInstallerViewer(CoreConnection *connection, const QString &iid, const QString &name,
-                                     const QString &host, quint16 port, const QString &password)
+                                     const QString &host, quint16 port, const QString &password, bool recoveryScreen)
 {
     const QString key = installerKey(iid, host);
     if (VncViewerWindow *window = windows().value(key).data()) {
-        if (window->host() == host && window->port() == port) {
+        if (window->host() == host && window->port() == port && window->isRecoveryScreen() == recoveryScreen) {
+            if (recoveryScreen && !window->isConnected())
+                window->manualReconnect();
             if (window->isMinimized())
                 window->showNormal();
             window->raise();
@@ -1284,7 +1324,8 @@ VncViewerWindow *openInstallerViewer(CoreConnection *connection, const QString &
         // Новый запуск установщика (другой адрес или порт): прежнее окно закрывается.
         window->close();
     }
-    auto *window = new VncViewerWindow(connection, iid, name, host, true, false, VncViewerWindow::Direct{port, password});
+    auto *window = new VncViewerWindow(connection, iid, name, host, true, false,
+                                       VncViewerWindow::Direct{port, password, recoveryScreen});
     windows().insert(key, window);
     window->show();
     return window;

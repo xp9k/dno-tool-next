@@ -32,6 +32,7 @@ EXT = ("ext2", "ext3", "ext4")
 # Действия, при которых раздел переносится.
 ACTIVE = ("replace", "free", "shrink", "merge")
 ESP_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+BIOS_GRUB_GUID = "21686148-6449-6e6f-744e-656564454649"
 # Типы разделов для копии образом, если таблицы источника и цели разные.
 DATA_FS = ("ntfs", "exfat", "vfat", "msdos")
 REBOOT_OFF = "Нужна перезагрузка цели: включите «Разрешить перезагрузку целей»"
@@ -112,6 +113,8 @@ def source_rows(inspect: dict[str, Any], selection: list[dict[str, Any]]) -> lis
                 "method": part.get("method") or "", "majmin": part.get("majmin") or "",
                 "mountpoints": list(part.get("mountpoints") or []), "system": bool(part.get("system")),
                 "btrfs": part.get("btrfs") or {}, "stream": part.get("stream") or {},
+                "start": int(part.get("start") or 0), "number": int(part.get("number") or 0),
+                "disk_id": (disk.get("table_id") or "").lower(), "from_image": bool(inspect.get("image")),
             })
     return rows
 
@@ -280,12 +283,16 @@ def _stale_text(line: dict, device: str) -> str:
             f"после переноса она будет указывать на {device}")
 
 
-def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mounts,
-              allow_reboot=False, stale=None) -> dict[str, Any]:
+def _new_row(source: dict[str, Any]) -> dict[str, Any]:
+    """Строка плана без действия.
+
+    fs_uuid - UUID новой ФС раздела из файла образа (UUID раздела образа: на него ссылаются fstab и
+    загрузчик восстановленной системы), partuuid - PARTUUID нового раздела GPT оттуда же.
+    """
     need = min_size(source)
     desired = max(need, mib_up(source["size"]))
     image = bool(source.get("image"))
-    row: dict[str, Any] = {
+    return {
         "key": source["key"], "kind": source["kind"], "fstype": source["fstype"], "label": source["label"],
         "name": source["partlabel"], "min_size": need, "desired": desired, "action": "none", "choice": "",
         "device": "", "disk": "", "start": 0, "size": 0, "number": 0, "mount": "", "target_mount": "",
@@ -293,8 +300,67 @@ def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mou
         "swap": source["kind"] == "swap", "role": source.get("role") or "data",
         "unmount": [], "hide": [], "reboot": False, "offline": False, "image": image, "part_type": "",
         "keep_uuid": False, "shrink": "", "shrink_fstype": "", "shrink_unmount": [], "target_fstype": "",
-        "fstab_mount": "",
+        "fstab_mount": "", "fs_uuid": "", "partuuid": "",
     }
+
+
+def _plan_row(source, target, pin, state: _State, parts, disks, tools, fstab_mounts,
+              allow_reboot=False, stale=None) -> dict[str, Any]:
+    row = _plan_choice(source, target, pin, state, parts, disks, tools, fstab_mounts, allow_reboot, stale)
+    _image_identity(row, source, target, disks)
+    return row
+
+
+def _target_ids(target: dict[str, Any], skip_disk: str = "") -> tuple[set[str], set[str]]:
+    """UUID ФС и PARTUUID разделов цели (кроме диска skip_disk) в нижнем регистре."""
+    uuids, partuuids = set(), set()
+    for disk, part in _target_parts(target):
+        if skip_disk and disk.get("path") == skip_disk:
+            continue
+        if part.get("uuid"):
+            uuids.add(str(part["uuid"]).lower())
+        if part.get("partuuid"):
+            partuuids.add(str(part["partuuid"]).lower())
+    return uuids, partuuids
+
+
+def _image_identity(row: dict[str, Any], source: dict[str, Any], target: dict[str, Any], disks) -> None:
+    """Раздел из файла образа получает UUID ФС (и PARTUUID нового раздела GPT) раздела образа.
+
+    На них ссылаются /etc/fstab, настройки загрузчика и параметры ядра восстановленной системы: с новым
+    UUID она не загружалась (не находила разделы). UUID не берётся, если на цели уже есть раздел с таким
+    (две ФС с одним UUID на одной машине путают загрузку). Заменяемый раздел меняет свой UUID на UUID
+    образа, только если образ снят с этого же диска (тот же идентификатор таблицы): иначе раздел
+    сохраняет прежний UUID цели, на который ссылается её fstab.
+    """
+    if not source.get("from_image") or row["action"] not in ("replace", "free", "shrink"):
+        return
+    uuid = str(source.get("uuid") or "").lower()
+    partuuid = str(source.get("partuuid") or "").lower()
+    uuids, partuuids = _target_ids(target)
+    disk = disks.get(row["disk"]) or {}
+    if row["action"] == "replace":
+        old = str(row.get("old_uuid") or "").lower()
+        same_disk = bool(source.get("disk_id")) and source["disk_id"] == str(disk.get("table_id") or "").lower()
+        if uuid and uuid != old and same_disk and uuid not in uuids - {old}:
+            row["fs_uuid"] = source["uuid"]
+        return
+    if uuid and uuid not in uuids:
+        row["fs_uuid"] = source["uuid"]
+    elif uuid:
+        row["warnings"].append(f"UUID {source['uuid']} раздела образа уже есть на цели: новый раздел получит новый "
+                               "UUID, ссылки на прежний в fstab и загрузчике нужно будет поправить")
+    table = disk.get("table") or ("gpt" if row.get("new_table") else "")
+    if partuuid and table == "gpt" and partuuid not in partuuids:
+        row["partuuid"] = source["partuuid"]
+
+
+def _plan_choice(source, target, pin, state: _State, parts, disks, tools, fstab_mounts,
+                 allow_reboot=False, stale=None) -> dict[str, Any]:
+    need = min_size(source)
+    desired = max(need, mib_up(source["size"]))
+    image = bool(source.get("image"))
+    row = _new_row(source)
     blocked = _stream_reason(source, tools)
     if blocked:
         row["reason"] = blocked
@@ -705,10 +771,11 @@ def steps_for(rows: list[dict[str, Any]], kinds: dict[str, str] | None = None) -
         if row["action"] == "replace":
             steps.append({"do": "replace", "device": row["device"], "old_uuid": row.get("old_uuid") or "",
                           "unmount": list(row.get("unmount") or []), "after_reboot": bool(row.get("reboot")),
-                          "keep_uuid": bool(row.get("keep_uuid")), **common})
+                          "keep_uuid": bool(row.get("keep_uuid")), "fs_uuid": row.get("fs_uuid") or "", **common})
         else:
             steps.append({"do": "create", "disk": row["disk"], "start": row["start"], "name": row["name"],
-                          "kind": kinds.get(row["key"]) or part_kind(row), **common})
+                          "kind": kinds.get(row["key"]) or part_kind(row), "fs_uuid": row.get("fs_uuid") or "",
+                          "partuuid": row.get("partuuid") or "", **common})
     return steps
 
 
@@ -734,3 +801,160 @@ def part_kind(row: dict[str, Any]) -> str:
     if row["fstype"] == "vfat":
         return "efi" if row.get("role") == "efi" else "fat"
     return "linux"
+
+
+# --- Диск целиком из образа -------------------------------------------------------------------
+
+def disk_selection(inspect: dict[str, Any], image_disk: str) -> list[dict[str, Any]]:
+    """Разделы диска образа, которые переносятся при восстановлении диска целиком: с данными и подкачка."""
+    disk = next((d for d in inspect.get("disks") or [] if d.get("path") == image_disk), None)
+    if disk is None:
+        raise ValueError(f"В образе нет диска {image_disk}")
+    selection = [{"key": p["key"]} for p in disk.get("partitions") or [] if p.get("available") or p.get("swap")]
+    if not selection:
+        raise ValueError(f"В образе нет разделов диска {image_disk}")
+    return selection
+
+
+def _disk_busy(disk: dict[str, Any]) -> str:
+    """Почему диск цели нельзя разметить заново на работающей системе, или пустая строка."""
+    if disk.get("ro"):
+        return "Диск только для чтения"
+    if disk.get("holders"):
+        return "Диск используется целиком (LVM, RAID или device-mapper)"
+    mounts, swaps, held = [], [], []
+    for part in disk.get("partitions") or []:
+        mounts += list(part.get("mountpoints") or [])
+        if part.get("swap_active"):
+            swaps.append(part["path"])
+        if part.get("holders"):
+            held.append(part["path"])
+    bits = []
+    if mounts:
+        bits.append("подключены " + ", ".join(sorted(set(mounts))))
+    if swaps:
+        bits.append("подкачка " + ", ".join(swaps))
+    if held:
+        bits.append("используются " + ", ".join(held))
+    if not bits:
+        return ""
+    return (f"На диске {disk['path']} {'; '.join(bits)}: диск целиком восстанавливается только с неподключёнными "
+            "разделами (например, загрузив хост в DNO Recovery)")
+
+
+def plan_disk(sources: list[dict[str, Any]], image: dict[str, Any], target: dict[str, Any], image_disk: str,
+              target_disk: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Диск образа целиком на диск цели: новая таблица того же вида, разделы на прежних местах с прежними
+    номерами, типами, именами, PARTUUID и UUID ФС (их проверяет загрузка восстановленной системы).
+
+    Ответ - строки плана (действие free, выбор "disk:<диск цели>") и сведения о диске для разметки и окна:
+    {image, target, table, label_id, size, end, layout: [раздел образа: номер, место, тип, ключ или пусто у
+    раздела без данных], remove: [разделы цели], reason, warnings}. Причина - восстановить нельзя.
+    """
+    src = next((d for d in image.get("disks") or [] if d.get("path") == image_disk), None) or {}
+    disk = next((d for d in target.get("disks") or [] if d.get("path") == target_disk), None)
+    info: dict[str, Any] = {"image": image_disk, "target": target_disk, "table": src.get("table") or "",
+                            "label_id": "", "size": int((disk or {}).get("size") or 0), "end": 0, "layout": [],
+                            "remove": [p["path"] for p in (disk or {}).get("partitions") or []],
+                            "reason": "", "warnings": []}
+    rows = [_new_row(source) for source in sources]
+    by_key = {row["key"]: row for row in rows}
+    parts = sorted(src.get("partitions") or [], key=lambda p: (int(p.get("start") or 0), int(p.get("number") or 0)))
+    table = info["table"]
+    tools = target.get("tools") or {}
+
+    def refuse(reason: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        info["reason"] = reason
+        for row in rows:
+            row["reason"] = reason
+        return rows, info
+
+    if disk is None:
+        return refuse(f"На цели нет диска {target_disk}")
+    if not parts:
+        return refuse(f"В образе нет разделов диска {image_disk}")
+    if table not in ("gpt", "dos"):
+        return refuse("Таблица разделов диска образа неизвестного вида")
+    if table == "dos" and any(p.get("extended") or int(p.get("number") or 0) > 4 for p in parts):
+        return refuse("Диск MBR с расширенным разделом целиком не восстанавливается: восстановите разделы по одному")
+    busy = _disk_busy(disk)
+    if busy:
+        return refuse(busy)
+    sector = int(disk.get("sector") or 512)
+    end = max(int(p.get("start") or 0) + int(p.get("size") or 0) for p in parts)
+    info["end"] = end
+    # Запасная копия GPT в конце диска занимает 33 сектора.
+    need = end + (34 * sector if table == "gpt" else 0)
+    if need > int(disk.get("size") or 0):
+        return refuse(f"Диск {target_disk} ({size_text(disk.get('size'))}) меньше диска образа: разделам нужно "
+                      f"не меньше {size_text(need)}")
+    if any(int(p.get("start") or 0) % sector or int(p.get("size") or 0) % sector for p in parts):
+        return refuse(f"Разделы образа не ложатся на секторы диска {target_disk} ({sector} байт)")
+    uuids, partuuids = _target_ids(target, skip_disk=target_disk)
+    disk_ids = {str(d.get("table_id") or "").lower() for d in target.get("disks") or [] if d.get("path") != target_disk}
+    label_id = str(src.get("table_id") or "")
+    if label_id and label_id.lower() not in disk_ids:
+        info["label_id"] = label_id
+    clashes = []
+    empty = []
+    for part in parts:
+        key = part.get("key") or ""
+        row = by_key.get(key)
+        entry = {"number": int(part.get("number") or 0), "start": int(part.get("start") or 0),
+                 "size": int(part.get("size") or 0), "type": part.get("type") or part.get("parttype") or "",
+                 "name": part.get("partlabel") or "", "bootable": bool(part.get("bootable")), "partuuid": "",
+                 "key": "", "fstype": part.get("fstype") or "", "label": part.get("label") or "",
+                 "swap": bool(part.get("swap")), "image": False, "fs_uuid": "", "path": part.get("path") or ""}
+        partuuid = str(part.get("partuuid") or "").lower()
+        if table == "gpt" and partuuid:
+            if partuuid in partuuids:
+                clashes.append(f"PARTUUID {partuuid}")
+            else:
+                entry["partuuid"] = partuuid
+        if row is None:
+            empty.append(entry)
+            info["layout"].append(entry)
+            continue
+        source = next(s for s in sources if s["key"] == key)
+        blocked = _stream_reason(source, tools)
+        tool = MKFS_TOOL.get("swap" if row["swap"] else source["fstype"] or "")
+        if not blocked and not source.get("image") and tools and tool and not tools.get(tool):
+            blocked = f"На цели нет {tool.replace('_', '.')}"
+        if blocked:
+            return refuse(f"{part.get('path') or key}: {blocked}")
+        uuid = str(source.get("uuid") or "")
+        if uuid and uuid.lower() in uuids:
+            clashes.append(f"UUID {uuid}")
+            uuid = ""
+        row.update(action="free", choice=f"disk:{target_disk}", disk=target_disk, start=entry["start"],
+                   size=entry["size"], number=entry["number"], new_table=True, fs_uuid=uuid,
+                   partuuid=entry["partuuid"], part_type="raw:" + str(entry["type"]) if entry["type"] else "",
+                   choices=[{"value": f"disk:{target_disk}", "enabled": True, "reason": "",
+                             "text": f"Раздел {entry['number']} диска {target_disk}"}])
+        entry.update(key=key, image=bool(source.get("image")), fs_uuid=uuid,
+                     fstype="" if row["swap"] else source["fstype"] or "", label=source["label"] or "")
+        info["layout"].append(entry)
+    if info["remove"]:
+        info["warnings"].append(f"Все разделы диска {target_disk} будут удалены вместе с данными: "
+                                + ", ".join(info["remove"]))
+    for entry in empty:
+        info["warnings"].append(f"Раздел {entry['number']} ({entry['path'] or entry['type']}) не сохранён в образе: "
+                                "он будет создан пустым")
+    if clashes:
+        info["warnings"].append("На других дисках цели уже есть " + ", ".join(clashes)
+                                + ": эти разделы получат новые, ссылки на прежние нужно будет поправить")
+    if not info["label_id"] and label_id:
+        info["warnings"].append("Идентификатор таблицы разделов образа уже есть у другого диска цели: диск получит новый")
+    if not any(p.get("role") == "efi" or str(p.get("parttype") or "").lower() == ESP_GUID for p in parts):
+        info["warnings"].append("В образе нет раздела EFI: при загрузке в режиме BIOS загрузчик в начале диска "
+                                "не восстанавливается, его нужно установить заново")
+    free_tail = int(disk.get("size") or 0) - need
+    if free_tail >= 64 * MIB:
+        info["warnings"].append(f"После последнего раздела останется свободным {size_text(free_tail)}")
+    return rows, info
+
+
+def disk_steps(info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Шаг prepare скрипта хоста для восстановления диска целиком: вся таблица одной командой."""
+    return [{"do": "layout", "disk": info["target"], "table": info["table"], "label_id": info.get("label_id") or "",
+             "partitions": [dict(entry) for entry in info.get("layout") or []]}]

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-Выпуск на GitHub: релиз vX.Y.Z с двумя zip Windows и двумя RPM (МОС 12, МОС 13).
+Выпуск на GitHub: релиз vX.Y.Z с двумя zip Windows, двумя RPM (МОС 12, МОС 13) и RPM агента хоста.
 
 .DESCRIPTION
 Порядок: проверки (описание, git, вход в GitHub, нет ли уже такого релиза) -> сборка (с -Build) ->
@@ -8,7 +8,7 @@
 долгой сборки.
 
 Файлы: dno-tool-<версия>-windows.zip, -windows-portable.zip, dno-tool-<версия>-1.mos12|mos13.x86_64.rpm
-(их имена ищет обновление программы, core/services/updater.py). Какая сборка есть, скрипт находит сам:
+(их имена ищет обновление программы, core/services/updater.py) и dno-agent-<версия>-1.noarch.rpm. Какая сборка есть, скрипт находит сам:
 полный набор текущей версии в dist (PyInstaller) или в dist\nuitka и dist\rpm-nuitka (Nuitka); если полных
 наборов два, берётся более свежий. Сборка старше последнего коммита - предупреждение в сводке.
 
@@ -41,6 +41,9 @@
 коммитов после прошлого тега; подтверждение не спрашивается. Проверки (коммит отправлен, вход в GitHub,
 релиз ещё не опубликован, полный набор файлов) остаются.
 
+.PARAMETER WithRecovery
+Добавить проверенный архив DNO Recovery из dist (scripts/package_recovery.ps1).
+
 .PARAMETER NotesFile
 Файл описания релиза (Markdown).
 
@@ -70,6 +73,7 @@
 [CmdletBinding()]
 param(
     [switch]$Build,
+    [switch]$WithRecovery,
     [ValidateSet('auto', 'pyinstaller', 'nuitka')][string]$Core = 'auto',
     [switch]$DryRun,
     [switch]$Replace,
@@ -145,7 +149,8 @@ function Write-NotesDraft([string]$version, [string]$tag) {
 # Таблица файлов и строка установки в конце описания.
 function Add-FilesTable([string]$notes, [System.Collections.Specialized.OrderedDictionary]$files) {
     if ($notes -match '(?m)^###\s+Файлы') { return $notes }
-    $labels = [ordered]@{ windows = 'Windows 10/11 x64'; portable = 'Windows, переносная'; mos12 = 'МОС 12'; mos13 = 'МОС 13' }
+    $labels = [ordered]@{ windows = 'Windows 10/11 x64'; portable = 'Windows, переносная'; mos12 = 'МОС 12'; mos13 = 'МОС 13'; agent = 'Агент хоста (МОС 12 и 13)' }
+    if ($files.Contains('recovery')) { $labels['recovery'] = 'DNO Recovery (UEFI x86-64)' }
     $rows = @('### Файлы', '', '| Система | Файл |', '|---|---|')
     foreach ($key in $labels.Keys) { $rows += '| {0} | `{1}` |' -f $labels[$key], (Split-Path $files[$key] -Leaf) }
     $rows += ''
@@ -237,6 +242,13 @@ Invoke-DnoMain 'release' {
         throw "Нет полного набора файлов версии $version. Соберите: $hint (или добавьте -Build -Core ...)"
     }
     $chosen = $complete[0]
+    if ($WithRecovery) {
+        $archive = Join-Path $root "dist\dno-recovery-$version-x86_64.zip"
+        if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
+            throw "Соберите архив Recovery: scripts\package_recovery.ps1"
+        }
+        $chosen.Files['recovery'] = $archive
+    }
     if ($complete.Count -gt 1) { Write-Warn "собраны обе сборки, выбрана более свежая: $($chosen.Kind); другую можно выбрать через -Core" }
     $commitTime = [DateTimeOffset]::FromUnixTimeSeconds([long](Invoke-Quiet { git log -1 --format=%ct })).LocalDateTime
 

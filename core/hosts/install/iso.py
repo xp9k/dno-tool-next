@@ -26,13 +26,12 @@ CONFIG_MAX = 1024 * 1024
 DIR_MAX = 4 * 1024 * 1024
 # Параметры, которые окно задаёт само: прежние значения из пункта образа отбрасываются.
 DROP_KEYS = ("inst.lang", "locale.LANG", "locale.LANGUAGE", "inst.vnc", "inst.vncpassword", "inst.vncconnect",
-             "ip", "ifname", "rd.neednet", "inst.text", "inst.cmdline", "rd.live.check", "inst.graphical",
-             "inst.sshd", "rd.live.ram", "inst.ks")
+             "ip", "ifname", "BOOTIF", "rd.neednet", "inst.text", "inst.cmdline", "rd.live.check", "inst.graphical",
+             "inst.sshd", "rd.live.ram", "inst.ks", "systemd.unit")
 # quiet убирается: экран хоста показывает ход загрузки (поиск раздела образа, копирование в память, сеть),
 # иначе зависание до запуска установщика выглядит чёрным экраном.
 DROP_WORDS = ("quiet", "rhgb", "splash", "splash=silent", "logo.nologo", "nomodeset", "noapic", "acpi=off")
 LANGS = ("ru_RU", "en_US")
-PASSWORD_RE = re.compile(r"^[A-Za-z0-9]{6,8}$")
 # Метка в параметрах: скрипт хоста заменяет её UUID записанного раздела (blkid).
 UUID_MARK = "@ISO_UUID@"
 # Корень живого образа, который dracut копирует в память при rd.live.ram=1.
@@ -445,23 +444,18 @@ def _netmask(prefix: int) -> str:
     return ".".join(str((value >> shift) & 0xFF) for shift in (24, 16, 8, 0))
 
 
-def _hostname(text: str) -> str:
-    name = re.sub(r"[^A-Za-z0-9-]", "", str(text or "").split(".")[0])[:63].strip("-")
-    return name
-
-
-def installer_args(args: str, lang: str, password: str, network: dict[str, Any], hostname: str = "",
-                   ram: bool = False) -> str:
+def installer_args(args: str, lang: str, network: dict[str, Any], ram: bool = False) -> str:
     """Параметры ядра установщика: корень и источник - раздел с образом по UUID (метка UUID_MARK),
-    язык, VNC с паролем и сеть тем же адресом и картой, что у хоста сейчас. ram - корень живого образа
+    язык, графический установщик (anaconda.target; экран - Xvnc на локальном сокете и TLS для ядра из
+    initrd install-boot, без inst.vnc и пароля) и сеть тем же адресом и картой, что у хоста сейчас. Карта выбирается по MAC
+    (BOOTIF), без переименования: ifname= установщик переносит в новую систему, и карта там получала бы
+    чужое имя. Имя компьютера не задаётся: его выбирает установщик (или сценарий установки образа). ram - корень живого образа
     копируется в память при загрузке (rd.live.ram=1): раздел образа после этого не нужен, установщик
     может стереть весь диск."""
     if ram and not any(word.startswith("root=live:") for word in args.split()):
         raise IsoError("Загрузка в память - только у живого образа (root=live:)")
     if lang not in LANGS:
         raise IsoError(f"Неизвестный язык: {lang}")
-    if not PASSWORD_RE.match(password or ""):
-        raise IsoError("Пароль VNC - от 6 до 8 латинских букв и цифр")
     for key in ("mac", "address", "prefix"):
         if not network.get(key):
             raise IsoError("Нет сведений о сети хоста")
@@ -481,12 +475,14 @@ def installer_args(args: str, lang: str, password: str, network: dict[str, Any],
         words.append(word)
     if not any(w.startswith(("root=", "inst.stage2=", "inst.repo=")) for w in words):
         words.append("inst.stage2=hd:UUID=" + UUID_MARK)
+    mac = str(network["mac"]).lower()
+    if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+        raise IsoError(f"Неверный MAC сетевой карты: {mac}")
     gateway = str(network.get("gateway") or "")
-    name = _hostname(hostname)
     words += [f"inst.lang={lang}.UTF-8", f"locale.LANG={lang}.UTF-8", f"locale.LANGUAGE={lang}.UTF-8",
-              "inst.vnc", f"inst.vncpassword={password}", "rd.neednet=1",
-              f"ifname=dno0:{str(network['mac']).lower()}",
-              f"ip={network['address']}::{gateway}:{_netmask(int(network['prefix']))}:{name}:dno0:none"]
+              "inst.graphical", "systemd.unit=anaconda.target", "rd.neednet=1",
+              "BOOTIF=01-" + mac.replace(":", "-"),
+              f"ip={network['address']}::{gateway}:{_netmask(int(network['prefix']))}:::none"]
     if ram:
         words.append("rd.live.ram=1")
     return " ".join(words)

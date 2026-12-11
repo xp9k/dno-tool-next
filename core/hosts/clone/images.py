@@ -1,6 +1,7 @@
 """Образы разделов «Клонирования разделов» на компьютере ядра.
 
-Образ - один файл (`.dnoimg`), который выбирает оператор. Внутри - архив tar (GNU): по члену на
+Образ - один файл (`.dnoimg`), который выбирает оператор: разделы или диск целиком (описание диска
+с `whole` хранит все его разделы, у разделов без данных `stream` пустой). Внутри - архив tar (GNU): по члену на
 сохранённый раздел (тот же поток, что источник отдаёт целям при переносе: tar, кадры btrfs или
 образ раздела, сжатые zstd или gzip) и последним - описание `dno-image.json` (источник, диски,
 разделы, их потоки с размером и sha256). Обычный tar-архиватор (tar, bsdtar, 7-Zip) читает файл и
@@ -46,7 +47,7 @@ MANIFEST_MAX = 16 * 1024 * 1024
 _UNSAFE = re.compile(r'[^A-Za-z0-9._+-]+')
 # Поля раздела, которые описание образа хранит (остальное в анализе источника - его состояние).
 PART_FIELDS = ("key", "path", "number", "start", "size", "type", "parttype", "partlabel", "partuuid", "fstype",
-               "label", "uuid", "fstab_mount", "role", "system", "used", "btrfs", "swap")
+               "label", "uuid", "fstab_mount", "role", "system", "used", "btrfs", "swap", "bootable", "attrs")
 
 
 def image_path(path: Any) -> Path:
@@ -323,8 +324,10 @@ def image_inspect(data: dict[str, Any]) -> dict[str, Any]:
             else:
                 item.update(available=False, method="", reason="Раздел не сохранён в образе")
             parts.append(item)
+        # whole - образ диска целиком: описание хранит все его разделы, и те, что без данных.
         disks.append({"path": disk.get("path") or "", "model": disk.get("model") or "", "size": disk.get("size") or 0,
                       "table": disk.get("table") or "none", "table_id": disk.get("table_id") or "",
+                      "sector": disk.get("sector") or 512, "whole": bool(disk.get("whole")),
                       "usable": False, "reason": "Диск образа", "free": [], "partitions": parts})
     source = data.get("source") or {}
     return {"image": True, "hostname": source.get("hostname") or source.get("name") or "", "tools": {},

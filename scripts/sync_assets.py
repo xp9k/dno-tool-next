@@ -31,6 +31,7 @@ OWN_ICONS = {
     "efi_boot": "efi_boot.svg",
     "player_ffplay": "player_ffplay.svg",
     "player_vlc": "player_vlc.svg",
+    "recovery": "recovery.svg",
     "snapshot": "snapshot.svg",
     "snapshot_create": "snapshot_create.svg",
     "snapshot_find": "snapshot_find.svg",

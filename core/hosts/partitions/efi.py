@@ -110,7 +110,7 @@ def _desired(desired: Any) -> list[dict[str, Any]]:
         num = str(raw.get("num") or "").upper()
         if num and not NUM_RE.match(num):
             raise ModelError(f"Неверный номер записи: {num}")
-        result.append({"key": key, "num": num, "label": _text(raw.get("label", ""), "label", 1000).strip(),
+        result.append({"key": key, "num": num, "label": _text(raw.get("label", ""), "label", 1000),
                        "device": _text(raw.get("device") or "", "device", 200),
                        "file": normalize_file(_text(raw.get("file") or "", "file", 1000)),
                        "args": _text(raw.get("args") or "", "args", 2000),
@@ -145,12 +145,11 @@ def plan(efi: dict[str, Any], desired: Any) -> dict[str, Any]:
         if num and current is None:
             fail(key, f"Записи Boot{num} больше нет: обновите список")
             continue
-        label = item["label"]
-        if not label or len(label) > LABEL_MAX or re.search(r"[\x00-\x1f]", label):
-            fail(key, f"Название - от 1 до {LABEL_MAX} символов без управляющих")
-            continue
+        label = item["label"].strip()
         if current is not None:
-            changed = label != current.get("label") or item["args"] != (current.get("args") or "")
+            # Прошивка может дополнять название пробелами, а окно правки их обрезает.
+            current_label = (current.get("label") or "").strip()
+            changed = label != current_label or item["args"] != (current.get("args") or "")
             if current.get("kind") == "file":
                 changed = changed or item["file"].lower() != normalize_file(current.get("file")).lower() \
                     or item["device"] != (current.get("device") or "")
@@ -168,6 +167,9 @@ def plan(efi: dict[str, Any], desired: Any) -> dict[str, Any]:
                 fail(key, "Двоичные данные записи не правятся")
                 continue
         # Новая или изменённая запись: создаётся по разделу и файлу.
+        if not label or len(label) > LABEL_MAX or re.search(r"[\x00-\x1f]", label):
+            fail(key, f"Название - от 1 до {LABEL_MAX} символов без управляющих")
+            continue
         device, path, args = item["device"], item["file"], item["args"]
         esp = esps.get(device)
         if esp is None:
@@ -271,7 +273,7 @@ def loaders(esp: dict[str, Any], arch: str) -> list[dict[str, str]]:
     for folder in sorted(folders, key=str.lower):
         names = folders[folder]
         for pattern in LOADERS:
-            path = names.get(pattern.format(a=suffix))
+            path = names.get(pattern.format(a=suffix), "")
             if path:
                 found.append({"dir": folder, "file": path, "label": folder})
                 break
@@ -315,8 +317,8 @@ def rebuild(efi: dict[str, Any], desired: Any) -> dict[str, Any]:
         # Файла нет: загрузчик той же папки на том же разделе.
         if file_state(efi, item["device"], item["file"]) is False:
             folder = _folder(item["file"])
-            loader = next((l for l in found.get(item["device"], []) if _folder(l["file"]) == folder), None) \
-                if folder else None
+            candidates = found.get(item["device"], []) if folder else []
+            loader = next((entry for entry in candidates if _folder(entry["file"]) == folder), None)
             if loader is not None:
                 notes.append(f"Запись «{item['label']}»: файла {item['file']} нет, теперь {loader['file']}")
                 item["file"] = loader["file"]

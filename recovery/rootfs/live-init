@@ -1,0 +1,71 @@
+#!/bin/sh
+# Выполняется в initramfs МОС. Служебные сообщения не содержат URL загрузки и пароля VNC.
+log_stage() {
+    read -r elapsed rest </proc/uptime || elapsed=0
+    line="DNO LiveOS [${elapsed%.*} s]: $*"
+    printf '%s\n' "$line" >/dev/console || :
+    printf '%s\n' "$line" >>/run/initramfs/dno-live.log || :
+}
+
+report() {
+    [ -s /dno-url ] || return 0
+    curl -fs --cacert /dno.crt --connect-timeout 2 --max-time 4 --output /dev/null \
+        "$(cat /dno-url)stage/$1" || log_stage "Cannot report stage $1 to dno-tool"
+}
+
+stage() {
+    current=$1
+    shift
+    log_stage "$*"
+    report "$current"
+}
+
+failed() {
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_stage "ERROR at $current (exit $rc). See /run/initramfs/dno-live.log"
+        report "fail-$current-$rc"
+    fi
+    rmdir /tmp/dno-fetch 2>/dev/null || :
+}
+
+# Службы экрана (Xvnc на локальном сокете и TLS на 8811) - общий скрипт с установкой с раздела хоста.
+setup_screen() {
+    /dno-screen-setup
+}
+
+case "$1" in
+    --log) shift; log_stage "$*"; exit 0 ;;
+    --pivot)
+        if [ -s /dno-url ]; then
+            setup_screen
+            rc=$?
+            if [ "$rc" != 0 ]; then report "fail-screen-$rc"; exit "$rc"; fi
+        fi
+        stage pivot "Root mounted. Switching to LiveOS"
+        exit 0 ;;
+    --emergency) stage emergency "ERROR: dracut emergency. See /run/initramfs/rdsosreport.txt"; exit 0 ;;
+    --init) log_stage "dracut started. Waiting for network"; exit 0 ;;
+esac
+[ ! -f /tmp/livenet.downloaded ] || exit 0
+mkdir /tmp/dno-fetch || exit 1
+set -eu
+current=ram
+trap failed EXIT
+image=/run/initramfs/dno/root.img
+size=$(cat /dno-size)
+stage ram "Network ready. Allocating RAM for $((size / 1048576)) MiB"
+mkdir -p /run/initramfs/dno
+mount -t tmpfs -o size=$((size + 1048576)) tmpfs /run/initramfs/dno
+stage download "Downloading squashfs.img over HTTPS"
+curl --cacert /dno.crt --retry 3 --fail --connect-timeout 15 --speed-limit 1024 --speed-time 45 \
+    --output "$image" "$(cat /dno-url)squashfs.img"
+stage size "Download complete. Checking image size"
+[ "$(stat -c %s "$image")" = "$size" ]
+stage verify "Checking SHA-256 of squashfs.img"
+echo "$(cat /dno-digest)  $image" | /busybox sha256sum -c -
+stage marker "SHA-256 OK. Marking download complete"
+: > /tmp/livenet.downloaded
+stage mount "Preparing LiveOS root with dmsquash-live-root"
+/sbin/dmsquash-live-root "$image"
+stage root "LiveOS root prepared. Waiting for dracut mount"

@@ -5,8 +5,8 @@
 
 Копирует пакет в core/setup/assets (прежние kmsvnc-*.rpm удаляются) и переписывает всё, что зависит
 от него: имя, SHA-256 и версию в core/setup/installers/kmsvnc.py и KMSVNC_VERSION в
-core/storage/settings.py. Дальше пакет попадает в ядро сам (datas в packaging/dno-core.spec), а
-packaging/check_core_bundle.py при сборке сверяет имя и SHA-256 внутри готового файла.
+core/storage/settings.py. Сборка копирует пакет в assets/setup рядом с ядром,
+packaging/check_core_bundle.py сверяет имя и SHA-256 файла.
 """
 
 import hashlib

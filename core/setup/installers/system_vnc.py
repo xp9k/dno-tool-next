@@ -37,7 +37,7 @@ def short_evr(evr: str) -> str:
 
 @dataclass(frozen=True)
 class BundledRpm:
-    """RPM в составе программы (``core/setup/assets``)."""
+    """RPM в составе программы (``assets/setup``)."""
 
     file_name: str
     sha256: str

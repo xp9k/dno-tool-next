@@ -1,8 +1,8 @@
 """Какие маршруты API требуют прав на параметры машины.
 
 Принципал без этих прав (пользовательский runtime в службе) читает почти всё, но не меняет веб,
-ноды, службу и параметры машины. Правило по префиксу: новый маршрут записи в /web, /nodes или
-/daemon защищён сразу, без правки списка. Смешанные маршруты настроек (/settings, /scanner/settings,
+ноды, агентов хостов, службу и параметры машины. Правило по префиксу: новый маршрут записи в /web,
+/nodes, /agents или /daemon защищён сразу, без правки списка. Смешанные маршруты настроек (/settings, /scanner/settings,
 /cameras/settings, /thumbnails/settings, /veyon/settings и др.) пропускаются: машинные поля отклоняет хранилище настроек.
 """
 
@@ -12,7 +12,7 @@ from protocol import API_PREFIX
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # Первый сегмент пути: запись в этих разделах - дело машины.
-MACHINE_PREFIXES = frozenset({"web", "nodes", "daemon"})
+MACHINE_PREFIXES = frozenset({"web", "nodes", "agents", "daemon"})
 # Остальные точные маршруты записи (метод, путь после префикса API).
 MACHINE_EXACT = frozenset({
     ("PUT", "/storage/mode"),
@@ -22,7 +22,7 @@ MACHINE_EXACT = frozenset({
     ("POST", "/monitor/veyon-restart"),
 })
 # Чтение, которое отдаёт секрет машины.
-MACHINE_SECRET_READS = frozenset({"/nodes/access-key"})
+MACHINE_SECRET_READS = frozenset({"/nodes/access-key", "/agents/enroll-key", "/agents/script", "/agents/package"})
 # Запись, которая принадлежит пользователю, хотя лежит в разделе нод: видимость секций в дереве.
 USER_EXACT = frozenset({("PUT", "/nodes/visibility")})
 

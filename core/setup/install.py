@@ -276,6 +276,23 @@ class SetupInstallService:
         section = self._runtime.settings_store.ui_settings().get("network") or {}
         return int(section.get("thread_count") or 8)
 
+    def _agent_plan(self) -> Any:
+        """План установки агента: сервер агентов должен слушать (агент регистрируется сразу)."""
+        from core.agents.rpm import bundled_package
+        from core.setup.installers.agent import AgentPlan
+        from protocol import __version__
+
+        if self._runtime.tenant:
+            raise Invalid("Агентов хостов ставит администратор: их сервер принадлежит службе")
+        if not self._runtime.agent_server.is_running:
+            raise Invalid("Сервер агентов не запущен: включите его на шаге «Агент» или в окне «Агенты хостов»")
+        agents = self._runtime.agents
+        name, package = bundled_package()
+        return AgentPlan(issue_ticket=agents.issue_ticket, core_addresses=agents.core_addresses,
+                         wait_report=agents.wait_report, port=agents.config().listen_port,
+                         fingerprint=agents.fingerprint(), package_name=name, package=package,
+                         version=__version__)
+
     def build(self, body: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         """Аргументы установщика и список локальных пакетов; Invalid с причиной."""
         services_raw = body.get("services")
@@ -332,6 +349,7 @@ class SetupInstallService:
             service_options=tuple((str(key), tuple(dict(value).items()))
                                   for key, value in options.items() if isinstance(value, dict)),
             prepare=prepare,
+            agent=self._agent_plan() if services.get("agent") else None,
             thread_count=self._thread_count(),
         )
         return kwargs, [str(item) for item in local]

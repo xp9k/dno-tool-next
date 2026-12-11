@@ -7,6 +7,7 @@
 #include "ui/tools/clonewizard.h"
 #include "ui/tools/efiboot.h"
 #include "ui/tools/partitioneditor.h"
+#include "ui/tools/recoveryinstall.h"
 #include "ui/tools/remoteinstall.h"
 #include "ui/tools/snapshots.h"
 
@@ -67,6 +68,14 @@ ToolInfo toolInfo(int tool)
         return {"topo_linux", QStringLiteral("Установка с ISO"),
                 QStringLiteral("Установить систему на хост с образа ISO этого компьютера: образ записывается в раздел "
                                "хоста, хост загружается в установщик, установку вы ведёте через его экран по VNC")};
+    case DiskToolsDialog::RecoveryInstallTool:
+        return {"recovery", QStringLiteral("Массовая установка"),
+                QStringLiteral("Проверить файловую систему и место на разделе EFI каждого хоста. Установить "
+                               "или обновить DNO Recovery на подходящих хостах без перезагрузки")};
+    case DiskToolsDialog::RecoveryRestoreTool:
+        return {"snapshot_restore", QStringLiteral("Восстановление"),
+                QStringLiteral("Подключиться к работающему DNO Recovery или перезагрузить в него хост "
+                               "для работы с разделами и загрузкой EFI")};
     default:
         return {"", QString(), QString()};
     }
@@ -156,6 +165,7 @@ QWidget *DiskToolsDialog::buildChooser()
     m_choice = new QButtonGroup(this);
     // Плитки - сетка 2 x 3 с одинаковыми ячейками: пустые ячейки держат размер плиток.
     auto *groups = new QGridLayout;
+    groups->setSpacing(6);
     for (int row = 0; row < GridRows; ++row)
         groups->setRowStretch(row, 1);
     for (int column = 0; column < GridColumns; ++column)
@@ -163,7 +173,8 @@ QWidget *DiskToolsDialog::buildChooser()
     const auto group = [this](const QString &title, const QList<int> &tools) {
         auto *box = new QGroupBox(title);
         auto *boxLayout = new QVBoxLayout(box);
-        boxLayout->setSpacing(4);
+        boxLayout->setContentsMargins(8, 4, 8, 6);
+        boxLayout->setSpacing(2);
         for (int tool : tools) {
             const ToolInfo info = toolInfo(tool);
             auto *button = new QRadioButton(info.title);
@@ -179,11 +190,10 @@ QWidget *DiskToolsDialog::buildChooser()
             m_buttons.append(button);
             auto *description = new HintLabel(info.description);
             description->setWordWrap(true);
-            // Пояснение - под подписью, с её левого края (индикатор, отступ, значок, отступ).
+            // Пояснение - под значком, с его левого края (индикатор и отступ): так тексту остаётся больше места.
             const int indent = button->style()->pixelMetric(QStyle::PM_ExclusiveIndicatorWidth, nullptr, button)
-                               + button->style()->pixelMetric(QStyle::PM_RadioButtonLabelSpacing, nullptr, button)
-                               + button->iconSize().width() + 4;
-            description->setContentsMargins(indent, 0, 0, 10);
+                               + button->style()->pixelMetric(QStyle::PM_RadioButtonLabelSpacing, nullptr, button);
+            description->setContentsMargins(indent, 0, 0, 4);
             boxLayout->addWidget(button);
             boxLayout->addWidget(description);
         }
@@ -199,6 +209,7 @@ QWidget *DiskToolsDialog::buildChooser()
     place(group(QStringLiteral("Клонирование разделов"), {CloneHostsTool, CloneSaveTool, CloneImageTool}));
     place(group(QStringLiteral("Разметка дисков"), {PartitionEditorTool, EfiBootTool}));
     place(group(QStringLiteral("Установка системы"), {InstallTool}));
+    place(group(QStringLiteral("Рекавери"), {RecoveryInstallTool, RecoveryRestoreTool}));
     layout->addLayout(groups, 1);
     connect(m_choice, &QButtonGroup::idToggled, this, [this](int, bool on) {
         if (on)
@@ -255,6 +266,11 @@ PartitionEditorDialog *DiskToolsDialog::partitionEditor() const
     return qobject_cast<PartitionEditorDialog *>(m_tool.data());
 }
 
+RecoveryInstallDialog *DiskToolsDialog::recoveryInstall() const
+{
+    return qobject_cast<RecoveryInstallDialog *>(m_tool.data());
+}
+
 EfiBootDialog *DiskToolsDialog::efiBoot() const
 {
     return qobject_cast<EfiBootDialog *>(m_tool.data());
@@ -287,8 +303,13 @@ QDialog *DiskToolsDialog::openTool(int tool)
         connect(clone, &CloneWizardDialog::navigationChanged, this, &DiskToolsDialog::syncNavigation);
         status = clone->status();
         dialog = clone;
-    } else if (tool == PartitionEditorTool) {
-        auto *editor = new PartitionEditorDialog(m_connection, tree, this);
+    } else if (tool == RecoveryInstallTool) {
+        auto *install = new RecoveryInstallDialog(m_connection, tree, this);
+        connect(install, &RecoveryInstallDialog::runningChanged, this, &DiskToolsDialog::syncNavigation);
+        status = install->status();
+        dialog = install;
+    } else if (tool == PartitionEditorTool || tool == RecoveryRestoreTool) {
+        auto *editor = new PartitionEditorDialog(m_connection, tree, this, tool == RecoveryRestoreTool);
         editor->setEmbedded();
         connect(editor, &PartitionEditorDialog::runningChanged, this, &DiskToolsDialog::syncNavigation);
         status = editor->status();
@@ -410,6 +431,10 @@ void DiskToolsDialog::syncNavigation()
         m_next->setEnabled(wizard->nextButton()->isEnabled());
         m_close->setVisible(wizard->closeAllowed());
         m_home->setEnabled(!wizard->isRunning());
+    } else if (RecoveryInstallDialog *tool = recoveryInstall()) {
+        m_back->setEnabled(!tool->isRunning());
+        m_next->hide();
+        m_close->show();
     } else if (PartitionEditorDialog *editor = partitionEditor()) {
         // Во время операции с разметкой к выбору не вернуться: окно редактора держит её ход.
         m_back->setEnabled(!editor->isRunning());
@@ -496,7 +521,9 @@ void DiskToolsDialog::handleEvent(const QString &type, const QJsonObject &data)
         else if (PartitionEditorDialog *tool = partitionEditor())
             tool->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("partitions."))) {
-        if (PartitionEditorDialog *tool = partitionEditor())
+        if (RecoveryInstallDialog *tool = recoveryInstall())
+            tool->handleEvent(type, data);
+        else if (PartitionEditorDialog *tool = partitionEditor())
             tool->handleEvent(type, data);
         else if (EfiBootDialog *tool = efiBoot())
             tool->handleEvent(type, data);

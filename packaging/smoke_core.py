@@ -15,6 +15,7 @@ onefile (PyInstaller, Nuitka) - загрузчик и сам процесс яд
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -88,6 +89,11 @@ def main() -> int:
         system = request(f"{url}/system/info", token)
         if Path(system["data_dir"]).resolve() != (base / "home").resolve():
             raise RuntimeError(f"каталог данных {system['data_dir']}, ожидался {base / 'home'}")
+        # Ядро запущено из чужого рабочего каталога. Пакет должно найти рядом с exe.
+        package = request(f"{url}/agents/package", token)
+        path = binary.parent / "assets" / "setup" / package["file_name"]
+        if base64.b64decode(package["data"], validate=True) != path.read_bytes():
+            raise RuntimeError("ядро вернуло другой пакет агента")
         lines = request(f"{url}/text/highlight", token, "POST", {"language": "Python", "text": "def f():\n    return 1\n"})
         if not any(lines.get("lines") or []):
             raise RuntimeError("подсветка Python вернула пустой результат")

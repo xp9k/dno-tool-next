@@ -142,24 +142,34 @@ def store_box() -> SecretBox:
         return _box
 
 
+def read_key(path: Path) -> bytes:
+    """Прочитать существующий ключ без создания замены при потере файла."""
+    kind, _, data = path.read_text(encoding="ascii").strip().partition(":")
+    raw = base64.b64decode(data)
+    if kind == "dpapi":
+        raw = _dpapi_unprotect(raw)
+    elif kind != "raw":
+        raise SecretError(f"Файл ключа {path} повреждён")
+    if len(raw) != _KEY_SIZE:
+        raise SecretError(f"Файл ключа {path} повреждён")
+    return raw
+
+
+def encode_key(raw: bytes, *, dpapi_scope: str | None = None) -> str:
+    """Формат файла ключа ядра, в Windows с защитой DPAPI."""
+    if len(raw) != _KEY_SIZE:
+        raise SecretError("Неверная длина ключа")
+    if dpapi_scope and os.name == "nt":
+        return "dpapi:" + base64.b64encode(_dpapi_protect(raw, machine=dpapi_scope == "machine")).decode("ascii")
+    return "raw:" + base64.b64encode(raw).decode("ascii")
+
+
 def load_or_create_key(path: Path, *, dpapi_scope: str | None = None) -> bytes:
     path = Path(path)
     if path.exists():
-        text = path.read_text(encoding="ascii").strip()
-        kind, _, data = text.partition(":")
-        raw = base64.b64decode(data)
-        if kind == "dpapi":
-            raw = _dpapi_unprotect(raw)
-        elif kind != "raw":
-            raise SecretError(f"Файл ключа {path} повреждён")
-        if len(raw) != _KEY_SIZE:
-            raise SecretError(f"Файл ключа {path} повреждён")
-        return raw
+        return read_key(path)
     raw = os.urandom(_KEY_SIZE)
-    if dpapi_scope and os.name == "nt":
-        content = "dpapi:" + base64.b64encode(_dpapi_protect(raw, machine=dpapi_scope == "machine")).decode("ascii")
-    else:
-        content = "raw:" + base64.b64encode(raw).decode("ascii")
+    content = encode_key(raw, dpapi_scope=dpapi_scope)
     from core.security import write_private_file
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -262,6 +272,23 @@ def verify_password(plain: str, stored: str) -> bool:
 
 def random_token(nbytes: int = 32) -> str:
     return _random.token_urlsafe(nbytes)
+
+
+# --- Токены машин -----------------------------------------------------------------
+
+TOKEN_HASH_PREFIX = "sha256$"
+
+
+def hash_token(token: str) -> str:
+    """Хэш случайного токена (агенты хостов): токен длинный и случайный, соль и scrypt не нужны,
+    а проверка идёт на каждый отчёт агента."""
+    return TOKEN_HASH_PREFIX + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_token(token: str, stored: str) -> bool:
+    if not token or not isinstance(stored, str) or not stored.startswith(TOKEN_HASH_PREFIX):
+        return False
+    return hmac.compare_digest(hash_token(token), stored)
 
 
 # --- DPAPI (Windows) ----------------------------------------------------------------

@@ -24,6 +24,8 @@ class InstallerParameters:
     extra_packages: tuple[str, ...] = ()
     # PreparePlan шага «Подготовка» (None - сервис не выбран).
     prepare: object = field(default=None, repr=False)
+    # AgentPlan агента хоста (core/setup/installers/agent.py; None - сервис не выбран).
+    agent: object = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

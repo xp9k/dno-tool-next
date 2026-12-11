@@ -16,15 +16,27 @@ shift 4
 REBUILD=""
 CORE_BUILDER=nuitka
 SMOKE=1
+BUILDER=""
 for option in "$@"; do
     case "${option}" in
         --rebuild-image) REBUILD=--rebuild-image ;;
         --nuitka) CORE_BUILDER=nuitka ;;
         --pyinstaller) CORE_BUILDER=pyinstaller ;;
+        --builder=*) BUILDER=${option#*=} ;;
         --skip-smoke) SMOKE=0 ;;
         *) echo "Неизвестный параметр: ${option}" >&2; exit 1 ;;
     esac
 done
+
+# До запуска контейнера stdin не должны читать tar или podman build.
+input=()
+if [[ -n $BUILDER ]]; then
+    [[ $BUILDER =~ ^[0-9a-f]{64}$ ]] || exit 2
+    exec 3<&0 </dev/null
+    input=(-i -e "DNO_RECOVERY_EXPECTED=$BUILDER")
+else
+    exec 3</dev/null
+fi
 
 STATE=/srv/dno-build/next
 mkdir -p "${STATE}/cache" "${STATE}/runs"
@@ -58,9 +70,9 @@ fi
 
 echo "== Сборка пакета (${VARIANT}, Qt ${QT_VERSION}, ядро ${CORE_BUILDER})"
 # Кэш стенда подключается и к сборке: колёса Nuitka/zstandard и кэш компилятора C между запусками.
-podman run --rm -v "${RUN}:/work:Z" -v "${STATE}/cache:/cache:Z" -e "DNO_TARGET=${VARIANT}" \
+podman run --rm "${input[@]}" -v "${RUN}:/work:Z" -v "${STATE}/cache:/cache:Z" -e "DNO_TARGET=${VARIANT}" \
     -e "DNO_CORE_BUILDER=${CORE_BUILDER}" -e "DNO_CORE_SMOKE=${SMOKE}" -e "NUITKA_CACHE_DIR=/cache/nuitka" \
-    -w /work "${IMAGE}" bash scripts/build_rpm.sh
+    -w /work "${IMAGE}" bash scripts/build_rpm.sh <&3 3<&-
 
 mkdir -p "${DESTINATION}"
 for rpm in "${RUN}/dist/rpm/"*.rpm; do

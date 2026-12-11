@@ -367,6 +367,14 @@ INSTALLERS = [
         ("x11vnc", "krfb", "kmsvnc", "rfb_probe"),
         True,
     ),
+    InstallerDescriptor(
+        "agent",
+        "Агент",
+        "core.setup.installers.agent:AgentInstaller",
+        ("report", "enroll"),
+        enabled_by_default=False,
+        intro_text="Агент - агент хоста: сам присылает ядру сведения и обновляет запись хоста",
+    ),
 ]
 
 

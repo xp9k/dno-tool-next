@@ -233,7 +233,8 @@ class Layout:
             "extended": bool(raw.get("extended")), "logical": bool(raw.get("logical")),
             "used": int(used) if isinstance(used, (int, float)) else None,
             "fstab_mount": raw.get("fstab_mount") or "", "role": raw.get("role") or "",
-            "users": list(raw.get("users") or []), "new": False, "pending": [],
+            "users": list(raw.get("users") or []), "sessions": list(raw.get("sessions") or []),
+            "new": False, "pending": [],
         }
 
     @staticmethod
@@ -318,9 +319,23 @@ class Layout:
         return bool(part["mountpoints"])
 
     @staticmethod
-    def busy_reason(part: dict[str, Any]) -> str:
+    def releasable(part: dict[str, Any]) -> bool:
+        """Смонтированный раздел, который хост сам отключит на время операции и подключит обратно.
+
+        Системные точки (LIVE_BLOCKED) на работающей системе не отключаются: для них - режим обслуживания.
+        """
+        return (bool(part["mountpoints"]) and not part["swap_active"] and not part["holders"] and not part["new"]
+                and not any(blocked(point) for point in part["mountpoints"]))
+
+    def busy_reason(self, part: dict[str, Any], strict: bool = False) -> str:
+        """Почему с разделом нельзя работать; strict - смонтированный раздел тоже занят (новая таблица)."""
         if part["mountpoints"]:
-            return "Раздел смонтирован (%s): сначала отключите его" % ", ".join(part["mountpoints"])
+            system = [point for point in part["mountpoints"] if blocked(point)]
+            if system and not self.agent:
+                return ("Раздел смонтирован в %s: на работающей системе эту точку не отключить, "
+                        "изменения - в режиме обслуживания" % ", ".join(system))
+            if strict or not self.releasable(part):
+                return "Раздел смонтирован (%s): сначала отключите его" % ", ".join(part["mountpoints"])
         if part["swap_active"]:
             return "Подкачка на разделе включена: сначала отключите её"
         if part["holders"]:
@@ -363,14 +378,16 @@ class Layout:
             return "Подкачка на разделе включена: сначала отключите её", {}
         mounted = self.mounted(part)
         free = not self.busy_reason(part)
+        # Раздел, который хост отключит на время операции, меняется так же, как отключённый.
+        offline = not mounted or free
         move = free and bool(self.tools.get("sfdisk_move"))
         if fstype and info is None:
             grow = shrink = False
         elif not fstype:
             grow = shrink = True
         else:
-            grow = has_tool(self.tools, info["grow"]) and (not mounted or info["grow_online"])
-            shrink = has_tool(self.tools, info["shrink"]) and (not mounted or info["shrink_online"])
+            grow = has_tool(self.tools, info["grow"]) and (offline or info["grow_online"])
+            shrink = has_tool(self.tools, info["shrink"]) and (offline or info["shrink_online"])
         minimum = self.min_size(part) if shrink else None
         if minimum is None:
             shrink = False
@@ -381,7 +398,8 @@ class Layout:
                    "move": move, "grow": grow, "shrink": shrink}
         if not (move or grow or shrink):
             if mounted:
-                return "Раздел смонтирован (%s): сначала отключите его" % ", ".join(part["mountpoints"]), details
+                return (self.busy_reason(part)
+                        or "Раздел смонтирован (%s): сначала отключите его" % ", ".join(part["mountpoints"])), details
             if fstype and info is None:
                 return "ФС %s не изменяется, а перемещать данные sfdisk хоста не умеет" % fstype, details
             return "Нет программ для изменения ФС %s на хосте" % fstype, details
@@ -411,8 +429,8 @@ class Layout:
                  else "Нет программы для метки %s на хосте" % fstype)
         elif part["swap_active"]:
             set_("label", "Подкачка на разделе включена: сначала отключите её")
-        elif self.mounted(part) and not info["label_mounted"]:
-            set_("label", "Метка %s меняется только на отключённом разделе" % fstype)
+        elif self.mounted(part) and not info["label_mounted"] and busy:
+            set_("label", busy)
         else:
             set_("label", "")
         if info is None or not has_tool(tools, info["uuid"]):
@@ -474,7 +492,7 @@ class Layout:
             whole = ""
             if disk["fstype"] or disk["holders"]:
                 whole = "Диск используется целиком (%s)" % (disk["fstype"] or ", ".join(disk["holders"]))
-            busy = [p["path"] for p in disk["partitions"] if self.busy_reason(p)]
+            busy = [p["path"] for p in disk["partitions"] if self.busy_reason(p, strict=True)]
             table_reason = reason or whole or (("Используются разделы: " + ", ".join(busy)) if busy else "")
             parts = []
             for part in disk["partitions"]:
@@ -566,6 +584,22 @@ def _ref(part: dict[str, Any]) -> dict[str, Any]:
             "size": part["size"], "fstype": part["fstype"], "device": part["path"]}
 
 
+def _release(part: dict[str, Any], step: dict[str, Any], warnings: list[str], needed: bool = True,
+             back: bool = True) -> None:
+    """Смонтированный раздел шага хост отключает на время операции (step["release"] - его точки)."""
+    if not needed or not part["mountpoints"]:
+        return
+    step["release"] = list(part["mountpoints"])
+    points = ", ".join(part["mountpoints"])
+    text = ("%s (%s) будет отключён на время операции и подключён обратно" if back
+            else "%s (%s) будет отключён") % (part["path"], points)
+    if part["sessions"]:
+        text += "; сеансы пользователей на нём будут завершены: " + ", ".join(part["sessions"])
+    elif part["users"]:
+        text += "; программы на нём будут завершены: " + ", ".join(part["users"][:6])
+    warnings.append(text)
+
+
 def op_table(layout: Layout, op: dict[str, Any]):
     disk = layout.disk(op.get("disk"))
     label = op.get("label")
@@ -576,7 +610,7 @@ def op_table(layout: Layout, op: dict[str, Any]):
         raise ModelError(reason)
     if disk["fstype"] or disk["holders"]:
         raise ModelError("Диск используется целиком (%s)" % (disk["fstype"] or ", ".join(disk["holders"])))
-    busy = [p["path"] for p in disk["partitions"] if layout.busy_reason(p)]
+    busy = [p["path"] for p in disk["partitions"] if layout.busy_reason(p, strict=True)]
     if busy:
         raise ModelError("Используются разделы %s: сначала отключите их" % ", ".join(busy))
     if label == "dos" and disk["size"] > DOS_LIMIT:
@@ -664,6 +698,7 @@ def op_delete(layout: Layout, op: dict[str, Any]):
     disk["partitions"].remove(part)
     text = "Удалить раздел %s (%s, %s)" % (part["path"], part["fstype"] or "без ФС", size_text(part["size"]))
     step = {"do": "delete", "disk": disk["path"], "fstab": bool(part["fstab_mount"]), **_ref(part)}
+    _release(part, step, warnings, back=False)
     return text, step, warnings
 
 
@@ -701,6 +736,9 @@ def op_resize(layout: Layout, op: dict[str, Any]):
             raise ModelError("Меньше занятого места: не меньше %s" % size_text(details["min_size"]))
     step = {"do": "resize", "disk": disk["path"], "new_start": start, "new_size": size, **_ref(part)}
     moved = start != part["start"]
+    info = FS.get(part["fstype"]) or {}
+    offline = (moved or (size > part["size"] and not info.get("grow_online"))
+               or (size < part["size"] and not info.get("shrink_online")))
     parts = []
     if size != part["size"]:
         parts.append("%s -> %s" % (size_text(part["size"]), size_text(size)))
@@ -711,6 +749,7 @@ def op_resize(layout: Layout, op: dict[str, Any]):
     warnings = []
     if moved:
         warnings.append("Перемещение переписывает все данные раздела: сбой питания во время него их испортит")
+    _release(part, step, warnings, offline)
     part["start"], part["size"] = start, size
     Layout._sort(disk)
     return text, step, warnings
@@ -738,6 +777,8 @@ def op_format(layout: Layout, op: dict[str, Any]):
         warnings.append("Строка /etc/fstab для %s ссылается на прежнюю ФС" % part["fstab_mount"])
     step = {"do": "format", "disk": disk["path"], "new_fstype": fstype, "label": label, "keep_uuid": keep,
             "fstab": bool(part["fstab_mount"]), **_ref(part)}
+    # Подключается обратно только ФС, которую подключит прежняя строка /etc/fstab (тот же UUID).
+    _release(part, step, warnings, back=bool(keep))
     text = ("Форматировать %s в %s%s" % (part["path"], fstype, ", метка «%s»" % label if label else "")
             if fstype else "Очистить %s (без ФС)" % part["path"])
     part.update(fstype=fstype, label=label, uuid=keep, used=0 if fstype else None)
@@ -752,8 +793,10 @@ def op_label(layout: Layout, op: dict[str, Any]):
         label = label.upper()
     step = {"do": "label", "disk": disk["path"], "label": label, **_ref(part)}
     text = "Метка ФС %s: «%s»" % (part["path"], label) if label else "Убрать метку ФС %s" % part["path"]
+    warnings: list[str] = []
+    _release(part, step, warnings, not (FS.get(part["fstype"]) or {}).get("label_mounted"))
     part["label"] = label
-    return text, step, []
+    return text, step, warnings
 
 
 def op_uuid(layout: Layout, op: dict[str, Any]):
@@ -761,6 +804,7 @@ def op_uuid(layout: Layout, op: dict[str, Any]):
     _need(layout.actions(disk, part), "uuid")
     warnings = ["Строки /etc/fstab с прежним UUID получат новый"] if part["fstab_mount"] else []
     step = {"do": "uuid", "disk": disk["path"], **_ref(part)}
+    _release(part, step, warnings)
     part["uuid"] = ""
     return "Новый UUID ФС %s" % part["path"], step, warnings
 
@@ -770,7 +814,9 @@ def op_check(layout: Layout, op: dict[str, Any]):
     _need(layout.actions(disk, part), "check")
     step = {"do": "check", "disk": disk["path"], **_ref(part)}
     text = "Проверить и исправить ФС %s (%s)" % (part["path"], part["fstype"])
-    return text, step, []
+    warnings: list[str] = []
+    _release(part, step, warnings)
+    return text, step, warnings
 
 
 def op_name(layout: Layout, op: dict[str, Any]):

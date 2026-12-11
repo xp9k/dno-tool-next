@@ -27,6 +27,13 @@ def register_clone_routes(app: FastAPI, runtime, auth: list, owner=lambda reques
     def clone_image_open(request: Request, body: dict) -> dict:
         return runtime.clone.open_image(body.get("path"), owner(request))
 
+    @app.get(f"{API_PREFIX}/clone/images/store", dependencies=auth)
+    def clone_image_store(items: bool = True) -> dict:
+        info = runtime.image_store.info()
+        if items:
+            info["items"] = runtime.image_store.items()
+        return info
+
     @app.post(f"{API_PREFIX}/clone/images/check", dependencies=auth)
     def clone_image_check(request: Request, body: dict) -> dict:
         return runtime.clone.check_image_file(body.get("path"), owner(request))

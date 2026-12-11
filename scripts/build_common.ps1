@@ -242,6 +242,30 @@ function Get-LinuxBuildChecks([string]$Distribution) {
     $checks
 }
 
+# Один и тот же сборщик для отдельной команды, Windows и обеих целей RPM.
+function Invoke-RecoveryBuild([string]$Distribution = $DnoDistribution, [string]$Mode = 'normal') {
+    $env:WSL_UTF8 = '1'
+    $python = Join-Path $DnoRoot '.venv\Scripts\python.exe'
+    Invoke-Step 'DNO Recovery: проверка комплекта, сборка при изменениях' {
+        & $python -X utf8 (Join-Path $DnoRoot 'scripts\build_recovery.py') --distribution $Distribution --mode $Mode
+    }
+}
+
+# Стенд сборки DNO Recovery: дистрибутив WSL и python3-cryptography в нём (build_keys.py).
+function Get-RecoveryBuildChecks([string]$Distribution = $DnoDistribution) {
+    $env:WSL_UTF8 = '1'
+    $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    $checks = @((New-Check 'WSL для DNO Recovery (wsl.exe)' ([bool]$wsl) 'Включите WSL или соберите без Recovery: -SkipRecovery'))
+    if (-not $wsl) { return $checks }
+    $names = @(& wsl.exe -l -q 2>$null | ForEach-Object { "$_".Replace([string][char]0, '').Trim() } | Where-Object { $_ })
+    $has = $names -contains $Distribution
+    $checks += New-Check "Дистрибутив WSL $Distribution (DNO Recovery)" $has 'Стенд описан в docs\BUILD.md; без Recovery: -SkipRecovery'
+    if (-not $has) { return $checks }
+    $crypto = Test-Command { & wsl.exe -d $Distribution -u root --exec python3 -c 'import cryptography' }
+    $checks += New-Check "python3-cryptography в $Distribution" $crypto "wsl -d $Distribution -u root -- apt install -y python3-cryptography"
+    $checks
+}
+
 # Каталоги результатов: у сборок PyInstaller и Nuitka имена файлов одинаковые, каталоги разные.
 function Get-DnoDistDirs([string]$Core) {
     if ($Core -eq 'nuitka') {
@@ -258,6 +282,7 @@ function Get-DnoReleaseFiles([string]$Core, [string]$Version) {
         portable = Join-Path $dirs.Windows "dno-tool-$Version-windows-portable.zip"
         mos12    = Join-Path $dirs.Rpm "dno-tool-$Version-1.mos12.x86_64.rpm"
         mos13    = Join-Path $dirs.Rpm "dno-tool-$Version-1.mos13.x86_64.rpm"
+        agent    = Join-Path $dirs.Rpm "dno-agent-$Version-1.noarch.rpm"
     }
 }
 

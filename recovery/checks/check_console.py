@@ -1,0 +1,339 @@
+"""Проверка меню в собранном initramfs без записи на блочные устройства."""
+
+import curses
+from unittest.mock import patch
+
+import menu
+import boot_menu
+import disk_menu
+import image_menu
+from console import Back, TOOLS
+
+
+class Screen:
+    def __init__(self, width, height, keys=()):
+        self.width = width
+        self.height = height
+        self.keys = iter(keys)
+
+    def getmaxyx(self):
+        return self.height, self.width
+
+    def erase(self):
+        self.rows = [" " * self.width for _ in range(self.height)]
+
+    def addstr(self, y, x, text, style):
+        assert 0 <= y < self.height and 0 <= x <= self.width - len(text)
+        row = self.rows[y]
+        self.rows[y] = row[:x] + text + row[x + len(text):]
+
+    def getch(self):
+        return next(self.keys)
+
+    get_wch = getch
+
+    def keypad(self, flag):
+        pass
+
+    def timeout(self, delay):
+        pass
+
+    def refresh(self):
+        pass
+
+
+def console(width, height, keys=()):
+    with patch.object(curses, "has_colors", return_value=False):
+        ui = menu.Menu(Screen(width, height, keys))
+    ui.profile = dict(peer="10.1.2.3", port=443, public_key_cert="test")
+    ui.next_refresh = float("inf")
+    ui.net = ("192.168.1.103/24", "eth0  Статический IPv4", "192.168.1.1", "")
+    return ui
+
+
+for w, h in ((60, 20), (72, 22), (80, 25), (106, 33), (160, 50)):
+    for i, (name, _) in enumerate(TOOLS):
+        ui = console(w, h, [ord(str((i + 1) % 10)), 10])
+        assert ui.choose("Меню", list(TOOLS), True) == i
+        page = "\n".join(ui.screen.rows)
+        assert name in page and "192.168.1.103" in page
+        if w >= 72:
+            assert "192.168.1.1" in page and "Статический IPv4" in page
+
+for key, index in ((curses.KEY_F2, 2), (curses.KEY_F3, 3), (curses.KEY_F4, 5)):
+    assert console(80, 25, [key]).choose("Меню", list(TOOLS), True) == index
+
+ui = console(80, 25, ["\x1b"])
+try:
+    ui.ask("Отмена")
+    raise AssertionError("Esc не отменил ввод")
+except Back:
+    pass
+
+keys = list("\x15127.0.0.1\n\x1510.1.2.3\n\x1565536\n\x15443\n")
+with patch.object(menu.agent, "start") as start, patch.object(menu.Menu, "refresh_info"):
+    ui = console(80, 25, keys + [curses.KEY_DOWN, 10])
+    ui.pair()
+    start.assert_called_once()
+    config = start.call_args.args[0]
+    assert config == ui.profile
+    start.reset_mock()
+    console(80, 25, keys + [10]).pair()
+    start.assert_not_called()
+    # После потери автоматического соединения F3 позволяет подключиться заново.
+    ui = console(80, 25, [curses.KEY_DOWN, 10, "\n", "\n", curses.KEY_DOWN, 10])
+    old = ui.cancel
+    ui.worker = menu.threading.Thread(target=old.wait, args=(5,), daemon=True)
+    ui.worker.start()
+    ui.pair()
+    assert old.is_set() and not ui.cancel.is_set()
+    start.assert_called_once()
+    assert start.call_args.kwargs["cancel"] is ui.cancel
+    assert start.call_args.args[0] == config
+
+# Обзор папок раздела: Enter - в папку, «..» - выше, Esc в корне - отмена.
+import tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as top, patch.object(menu.host, "run"):
+    root = Path(top)
+    (root / "iso" / "sub").mkdir(parents=True)
+    (root / "iso" / "mos.iso").write_bytes(b"0" * 4096)
+    (root / "readme.txt").write_text("x")
+    with patch.object(disk_menu, "BROWSE_ROOT", root):
+        ui = console(80, 25, [10, 10, 10, curses.KEY_DOWN, curses.KEY_DOWN, 10])
+        assert ui.browse("/dev/sdb1", ".iso") == "iso/mos.iso"
+        try:
+            console(80, 25, [27]).browse("/dev/sdb1", ".iso")
+            raise AssertionError("Esc в корне не отменил выбор")
+        except Back:
+            pass
+
+nodes = [dict(path="/dev/sr0", type="rom", fstype="iso9660", label="MOS", size=4 << 30),
+         dict(path="/dev/sdb1", type="part", fstype="vfat", label="USB", size=32 << 30),
+         dict(path="/dev/sdb2", type="part", fstype="ntfs", label="WIN", size=32 << 30)]
+with patch.object(menu.host, "lsblk_nodes", return_value=nodes), \
+        patch.object(menu.host, "device_busy", return_value=""):
+    assert console(80, 25, [10]).iso_source() == ("/dev/sr0", "")
+    with patch.object(menu.Menu, "browse", return_value="iso/mos.iso") as browse:
+        assert console(80, 25, [curses.KEY_DOWN, 10]).iso_source() == ("/dev/sdb1", "iso/mos.iso")
+        browse.assert_called_once_with("/dev/sdb1", ".iso")
+    assert console(80, 25, [curses.KEY_DOWN, curses.KEY_DOWN, 10]).iso_source() == ("/dev/sr0", "")
+
+# Восстановление из хранилища dno-tool: образ, раздел, вариант, подтверждение, итог ядра.
+part = dict(key="sda2", path="/dev/sda2", fstype="ext4", label="home", mount="/home", size=4 << 30)
+answers = {
+    "catalog": dict(id="c", directory="/data/images", items=[dict(image="pc1.dnoimg", name="pc1", created="",
+                                                                  host="pc1", own=True, bytes=1 << 20,
+                                                                  partitions=[part])]),
+    "plan": dict(id="p", choices=[dict(value="free:/dev/vda:1", text="Свободное место", enabled=False,
+                                       reason="Мало места"),
+                                  dict(value="replace:/dev/vda2", text="Заменить /dev/vda2", enabled=True,
+                                       reason="")],
+                 choice="replace:/dev/vda2", active=True, plan_hash="h", warnings=["Раздел заменяется"], mount="/home"),
+    "restore": dict(id="r", accepted=True, total=1 << 20),
+}
+calls = []
+
+
+def ask(kind, data, **_kwargs):
+    calls.append((kind, data))
+    return answers[kind]
+
+
+with patch.object(menu.agent, "ask_core", side_effect=ask):
+    # Без связи с ядром - пояснение вместо запроса, Esc - назад.
+    menu.agent.connected.clear()
+    ui = console(80, 25, [27])
+    ui.restore()
+    assert not calls and "Нет связи с dno-tool" in "\n".join(ui.screen.rows)
+    menu.agent.connected.set()
+    menu.agent.replies["r:done"] = dict(id="r:done", done=True, ok=True, warnings=[])
+    # Один раздел в образе выбирается сам; курсор стоит на рекомендуемом варианте.
+    # Недоступный вариант: окно причины, затем выбор доступного; подтверждение - кнопка «Восстановить».
+    ui = console(80, 25, [10, curses.KEY_UP, 10, 10, curses.KEY_DOWN, 10, curses.KEY_DOWN, 10, 10])
+    ui.restore()
+    assert [kind for kind, _ in calls] == ["catalog", "plan", "restore"]
+    assert calls[2][1] == dict(image="pc1.dnoimg", key="sda2", choice="replace:/dev/vda2", plan_hash="h")
+    assert "r:done" not in menu.agent.replies and ui.restoring is None
+    assert "Восстановление завершено" in "\n".join(ui.screen.rows)
+    # Esc на экране хода: восстановление продолжается, пункт меню возвращает к нему, итог - когда придёт.
+    calls.clear()
+    ui = console(80, 25, [10, 10, curses.KEY_RIGHT, 10, 27])
+    ui.restore()
+    assert ui.restoring and ui.restoring["done"] == "r:done"
+    page = "\n".join(ui.screen.rows)
+    assert "Подготовка" in page and "home" in page
+    menu.agent.replies["r:done"] = dict(id="r:done", done=True, ok=False, error="Сеть оборвалась", warnings=[])
+    ui.screen.keys = iter([10])
+    ui.restore_progress()
+    assert ui.restoring is None and "Сеть оборвалась" in "\n".join(ui.screen.rows)
+    # Пустое хранилище - пояснение, как создать образ.
+    answers["catalog"] = dict(id="c", directory="/data/images", items=[])
+    ui = console(80, 25, [10])
+    ui.restore()
+    assert "Образов пока нет" in "\n".join(ui.screen.rows)
+    menu.agent.connected.clear()
+
+assert image_menu.created_text("2026-12-09T15:03:00+0300") == "09.12.2026 15:03"
+assert [image_menu.plural(n, "раздел", "раздела", "разделов") for n in (1, 2, 5, 11, 21, 22)] == [
+    "1 раздел", "2 раздела", "5 разделов", "11 разделов", "21 раздел", "22 раздела"]
+assert image_menu.image_part_text(part) == "/home, ext4, «home», 4,0 ГиБ (был /dev/sda2)"
+assert image_menu.duration_text(3725) == "1 ч 02 мин" and image_menu.duration_text(65) == "1 мин 05 с"
+
+# Окно с кнопками: длинный текст на узком экране, кнопки стрелками, Esc - -1.
+for w, h in ((60, 20), (80, 25), (160, 50)):
+    ui = console(w, h, [curses.KEY_RIGHT, curses.KEY_NPAGE, 10])
+    assert ui.dialog("Заголовок", ["Строка " + "слово " * 30] * 20, ("Нет", "Да")) == 1
+    assert "[ Да ]" in "\n".join(ui.screen.rows)
+assert console(80, 25, [27]).dialog("Заголовок", ["x"], ("Нет", "Да")) == -1
+
+# Размер в МиБ: неверный ввод - повтор с пояснением, границы.
+ui = console(80, 25, list("\x15abc\n\x1550\n\x15300\n"))
+assert ui.ask_mib("Размер", 200 * disk_menu.model.MIB, 512 * disk_menu.model.MIB, 100 * disk_menu.model.MIB) == 300 * disk_menu.model.MIB
+
+# Сеанс оператора: только общие сведения и журнал, F4 - журнал, F9 - обычный режим, F10 - перезагрузка.
+menu.agent.journal[:] = ["10:00:00 Чтение разметки", "10:00:05 Изменение разделов"]
+for w, h in ((60, 20), (80, 25), (160, 50)):
+    for key, result in ((curses.KEY_F4, 0), (curses.KEY_F9, 1), (curses.KEY_F10, 2)):
+        ui = console(w, h, [key])
+        assert ui.operator_view() == result
+        page = "\n".join(ui.screen.rows)
+        assert "ЖУРНАЛ ОПЕРАЦИЙ" in page and "Изменение разделов" in page and "192.168.1.103" in page
+        assert page.index("Изменение разделов") < page.index("Чтение разметки")
+        assert all(name not in page for name, _ in TOOLS[:5])
+ui = console(80, 25, [curses.KEY_F9, curses.KEY_DOWN, 10])
+ui.operator = True
+ui.operator_screen()
+assert not ui.operator
+with patch.object(menu.subprocess, "run") as run, patch.object(menu.os, "sync"), \
+        patch.object(menu.host, "lease_holder", return_value=""):
+    ui = console(80, 25, [curses.KEY_F10, 10])
+    ui.operator = True
+    ui.operator_screen()
+    run.assert_not_called()
+    console(80, 25, [curses.KEY_F10, curses.KEY_DOWN, 10]).operator_screen()
+    run.assert_called_once_with(["reboot", "-f"], check=True)
+
+# Редактор UEFI: запись выше в порядке, новая запись через обзор папок ESP, применение.
+import copy
+
+boot_info = dict(
+    supported=True, writable=True, write_reason="", arch="x86_64", order=["0001", "0002"], current="0001", next="",
+    timeout=5,
+    entries=[dict(num="0001", label="ROSA", active=True, in_order=True, device="/dev/vda1", disk="/dev/vda",
+                  file="\\EFI\\rosa\\shimx64.efi", args="", kind="file", attributes=1, path_text="HD/\\EFI\\rosa",
+                  args_binary=False),
+             dict(num="0002", label="Network", active=True, in_order=True, device="", disk="", file="", args="",
+                  kind="other", attributes=1, path_text="PciRoot(0x0)/Pci(0x3,0x0)", args_binary=False)],
+    esps=[dict(device="/dev/vda1", disk="/dev/vda", number=1, partuuid="p1", uuid="", label="", fstype="vfat",
+               size=512 << 20, esp=True, mountpoints=[], truncated=False, error="",
+               files=[dict(path=p, size=4096) for p in ("\\EFI\\BOOT\\BOOTX64.EFI", "\\EFI\\rosa\\shimx64.efi",
+                                                         "\\EFI\\rosa\\grubx64.efi", "\\EFI\\tools\\memtest.efi")])])
+D = curses.KEY_DOWN
+keys = [D, 10, 10, 27,                     # Boot0002: «Выше в порядке загрузки», назад
+        D, D, 10,                          # «Добавить запись...»
+        D, D, 10,                          # загрузчик: «Обзор папок раздела...»
+        10, D, D, D, 10, D, 10,            # EFI/ -> tools/ -> memtest.efi
+        "\x15", "M", "T", "\n",            # название
+        D, D, D, D, 10,                    # «Применить изменения»
+        D, 10, 10,                         # подтверждение, итог
+        27]
+with patch.object(menu.host, "efi_inspect", side_effect=lambda: copy.deepcopy(boot_info)), \
+        patch.object(menu.host, "efi_apply") as apply:
+    ui = console(80, 25, keys)
+    ui.firmware()
+    steps = apply.call_args.args[0]["steps"]
+    create = next(s for s in steps if s["do"] == "create")
+    assert create["file"] == "\\EFI\\tools\\memtest.efi" and create["label"] == "MT" and create["device"] == "/dev/vda1"
+    assert next(s for s in steps if s["do"] == "order")["order"] == ["0002", "0001", create["ref"]]
+    assert not [s for s in steps if s["do"] == "delete"]
+
+# Удаление записи и следующая загрузка один раз; выход без применения спрашивает подтверждение.
+keys = [10, D, D, D, D, D, D, D, D, D, 10, D, 10,  # Boot0001 -> «Удалить запись» -> «Удалить»
+        10, D, D, 10,                                # Boot0002 -> «Загрузить один раз»
+        27, 27, D, 10]                             # назад, выход, «Выйти без применения»
+with patch.object(menu.host, "efi_inspect", side_effect=lambda: copy.deepcopy(boot_info)), \
+        patch.object(menu.host, "efi_apply") as apply:
+    ui = console(80, 25, keys)
+    ui.firmware()
+    apply.assert_not_called()
+info = boot_menu.efi.annotate(copy.deepcopy(boot_info))
+state = boot_menu.boot_state(info)
+state["entries"].pop(0)
+state["next"] = "0002"
+plan = boot_menu.efi.plan(info, state)
+assert [s["do"] for s in plan["steps"]] == ["delete", "order", "next"]
+assert "текущая" in boot_menu.entry_text(info, boot_menu.boot_state(info), boot_menu.boot_state(info)["entries"][0])
+
+# Диски и разделы: увеличение раздела, границы размера берутся из модели, шаги - в окне подтверждения.
+GIB, MIB = 1 << 30, 1 << 20
+
+
+def disk_part(path, start, size, fstype="ext4", **extra):
+    value = dict(key=path, path=path, number=int(path[-1]), start=start, size=size, fstype=fstype, label="",
+                 partlabel="", uuid="u" + path[-1], partuuid="pu" + path[-1], type="0fc63daf-8483-4772-8e79-3d69d8477de4",
+                 parttype="", mountpoints=[], fstab_mount="", holders=[], extended=False, logical=False,
+                 swap_active=False, used=GIB, attrs="", bootable=False)
+    value.update(extra)
+    return value
+
+
+layout = dict(tools=dict(resize2fs=True, e2fsck=True, sfdisk_move=True, mkfs_ext4=True), busy={}, disks=[
+    dict(path="/dev/sda", size=100 * GIB, sector=512, table="gpt", table_id="A", model="QEMU", ro=False,
+         removable=False, fstype="", holders=[], first_usable=2048 * 512, last_usable=100 * GIB - 34 * 512,
+         partitions=[disk_part("/dev/sda1", MIB, 512 * MIB, "vfat", mountpoints=["/boot/efi"]),
+                     disk_part("/dev/sda3", 61 * GIB, 20 * GIB, label="data")])])
+with patch.object(menu.host, "inspect", side_effect=lambda: copy.deepcopy(layout)), \
+        patch.object(menu.host, "part_apply", return_value=dict(notes=["Готово"])) as part_apply:
+    ui = console(80, 25, [10, D, 10, D, D, 10, *"\x1530000\n", D, 10, 10])
+    ui.disks()
+    steps = part_apply.call_args.args[0]["steps"]
+    assert steps and "Изменения применены" in "\n".join(ui.screen.rows)
+    # Смонтированный раздел без программ изменения ФС: понятная причина, а не ошибка ввода.
+    ui = console(80, 25, [10, 10, D, D, 10])
+    try:
+        ui.disks()
+        raise AssertionError("размер смонтированного vfat изменился")
+    except ValueError as error:
+        assert "смонтирован" in str(error) or "нельзя" in str(error) or "Нет программ" in str(error), error
+
+# Шаги операций в журнале - строками, а не кортежами.
+menu.agent.journal.clear()
+menu.agent.step_record(0, "running", "Проверить ФС ext4 на /dev/sda3")
+menu.agent.step_record(0, "done")
+menu.agent.step_record(1, "running", "Метка «data»")
+menu.agent.step_record(1, "failed", "e2label: код 1")
+lines = [line[9:] for line in menu.agent.journal]
+assert lines == ["Шаг 1: Проверить ФС ext4 на /dev/sda3", "Шаг 1 выполнен: Проверить ФС ext4 на /dev/sda3",
+                 "Шаг 2: Метка «data»", "Шаг 2 не выполнен (Метка «data»): e2label: код 1"], lines
+
+def checked(params):
+    for step in params["steps"]:
+        menu.host.step_mark(step["index"], "running", step["text"])
+        menu.host.step_mark(step["index"], "done")
+    return dict(notes=[])
+
+menu.agent.journal.clear()
+with patch.object(menu.host, "inspect", side_effect=lambda: copy.deepcopy(layout)), \
+        patch.object(menu.host, "part_apply", side_effect=checked), \
+        patch.object(menu.host, "step_mark", menu.agent.step_record):
+    ui = console(80, 25, [10, D, 10, 10, D, 10, 10])
+    ui.disks()
+    page = "\n".join(ui.screen.rows)
+    assert "Проверка завершена" in page and "ошибок не найдено" in page, page
+assert menu.agent.journal and all("(" not in line[9:10] and "'" not in line for line in menu.agent.journal), \
+    menu.agent.journal
+
+# Esc при выборе загрузчика возвращает в меню той же записи, а не в список записей.
+titles = []
+with patch.object(menu.host, "efi_inspect", side_effect=lambda: copy.deepcopy(boot_info)), \
+        patch.object(menu.host, "efi_apply") as apply:
+    ui = console(80, 25, [10, D, D, D, D, D, D, 10, 27, 27, 27])
+    original = ui.choose
+    ui.choose = lambda title, *a, **k: titles.append(title) or original(title, *a, **k)
+    ui.firmware()
+    apply.assert_not_called()
+assert [t.split(" ")[0] for t in titles] == ["Записи", "Boot0001", "Загрузчик", "Boot0001", "Записи"], titles
+
+print("DNO Recovery console OK")

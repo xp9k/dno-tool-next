@@ -11,7 +11,8 @@
   камеры (`cameras`, core/cameras/tables.py), записи нод (`nodes`, core/nodes/tables.py),
   пользователи веба (`web_users`, core/web/tables.py), списки окон (`pinger_hosts`,
   `scanner_ports`, `topology_names`, core/storage/lists.py), ключи SSH ядра системных данных
-  (`ssh_keys`, core/storage/key_store.py);
+  (`ssh_keys`, core/storage/key_store.py), агенты хостов (`agents`, `agent_interfaces`,
+  core/agents/tables.py);
 - пары ключ-значение инструментов (`kv`), данные инструментов по хостам (`host_data`,
   удаляются вместе с хостом) и таблицы, которые инструменты создают сами через версии схем
   (core/storage/tooldata.py).
@@ -78,6 +79,7 @@ _BASE_SQL = """
 
 def _create_core_tables(conn: sqlite3.Connection) -> None:
     """Шаг 1 схемы ядра: все таблицы."""
+    from core.agents import tables as agent_tables
     from core.cameras import tables as camera_tables
     from core.commands import task_tables
     from core.nodes import tables as node_tables
@@ -96,6 +98,7 @@ def _create_core_tables(conn: sqlite3.Connection) -> None:
     lists.create_tables(conn)
     key_store.create_tables(conn)
     create_host_data_table(conn)
+    agent_tables.create_tables(conn)
 
 
 # Схема самой базы. До первого релиза правится шаг 1, после него - только новые шаги в конце.
@@ -150,6 +153,7 @@ class Database:
             if app_id not in (0, APPLICATION_ID):
                 raise sqlite3.DatabaseError(f"файл принадлежит другой программе (application_id {app_id:#x})")
             self.ensure_schema("core", _CORE_SCHEMA)
+            self._complete_core_tables()
             if app_id != APPLICATION_ID:
                 conn.execute(f"PRAGMA application_id={APPLICATION_ID}")
             if version:
@@ -166,6 +170,16 @@ class Database:
             self.error = f"База данных {self.path} недоступна: {exc}. Изменения не сохраняются"
             log.error(self.error)
             self._switch_to_memory()
+
+    def _complete_core_tables(self) -> None:
+        """До первого релиза шаг 1 правится на месте: база, где он уже применён, получает новые таблицы.
+
+        Все операторы шага - CREATE ... IF NOT EXISTS, повтор ничего не меняет в существующих таблицах.
+        """
+        if self.read_only:
+            return
+        with self._schema_lock("core"), self._transaction() as conn:
+            _create_core_tables(conn)
 
     def _mark_version(self, version: str) -> None:
         with self.transaction() as conn:

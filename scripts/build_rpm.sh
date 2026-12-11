@@ -13,10 +13,19 @@
 #                     (packaging/dno-core.spec, тот же состав)
 #   DNO_CORE_SMOKE    1 (по умолчанию) - запустить собранное ядро и проверить ответы API (packaging/smoke_core.py)
 # Нужны: rpmbuild, cmake, ninja, g++, Qt 6 с приватными заголовками, python с requirements.txt и
-# pyinstaller, patchelf. Результат - dist/rpm/*.rpm.
+# pyinstaller, patchelf. Результат - dist/rpm/*.rpm (dno-tool цели и dno-agent noarch, core/agents/rpm.py).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Временный ключ доступен только во время сборки внутри контейнера, вне /work и кэша.
+if [[ -n ${DNO_RECOVERY_EXPECTED:-} ]]; then
+    DNO_RECOVERY_KEY_FILE=$(mktemp /dev/shm/recovery.XXXXXXXX)
+    export DNO_RECOVERY_KEY_FILE
+    trap 'rm -f -- "$DNO_RECOVERY_KEY_FILE"' EXIT
+    printf 'raw:' > "$DNO_RECOVERY_KEY_FILE"
+    head -c 32 | base64 -w0 >> "$DNO_RECOVERY_KEY_FILE"
+    [[ $(stat -c %s "$DNO_RECOVERY_KEY_FILE") == 48 ]] || exit 1
+fi
 QT_DIR="${QT_DIR:?Не задан QT_DIR: префикс Qt 6}"
 PYTHON="${PYTHON:-python}"
 TARGET="${DNO_TARGET:?Не задана цель: DNO_TARGET=mos12 или mos13}"
@@ -38,6 +47,7 @@ WORK="${ROOT}/build/linux-${TARGET}-${CORE_BUILDER}"
 STAGE="${WORK}/stage/dno-tool-${VERSION}"
 APP="${STAGE}/opt/dno-tool"
 rm -rf "${WORK}/stage" "${WORK}/core"
+
 mkdir -p "${APP}" "${STAGE}/linux" "${STAGE}/icon"
 
 echo "=== Клиент (Release, Qt ${QT_DIR}, компилятор: $(${CXX:-c++} --version | head -1)) ==="
@@ -79,15 +89,16 @@ fi
 echo "Ядро собрано за $(( ($(date +%s) - CORE_START) / 60 )) мин"
 # Ядро - один файл dno-core со всеми библиотеками внутри.
 install -m755 "${WORK}/core/dno-core" "${APP}/dno-core"
+cp -a "${WORK}/core/assets/setup" "${APP}/assets/"
 [ -f "${ROOT}/master-key.pub" ] && cp "${ROOT}/master-key.pub" "${APP}/" || true
 
 "${APP}/dno-core" --help >/dev/null || { echo "dno-core --help завершился с ошибкой" >&2; exit 1; }
-# Состав ядра: RPM kmsvnc, модули установщиков (x11vnc, kmsvnc, KRFB...), скрипты записи GStreamer/FFmpeg,
+# Состав сборки: внешние RPM и EFI, модули установщиков (x11vnc, kmsvnc, KRFB...), скрипты записи GStreamer/FFmpeg,
 # файлы веб-интерфейса. У PyInstaller - по самому файлу, у Nuitka - по dno-core.dist и отчёту компиляции
 # (скомпилированные модули файлами не лежат).
 if [ "${CORE_BUILDER}" = nuitka ]; then
     "${PYTHON}" "${ROOT}/packaging/check_core_bundle.py" "${WORK}/core/dno-core.dist" \
-        --nuitka-report "${WORK}/core/compilation-report.xml"
+        --nuitka-report "${WORK}/core/compilation-report.xml" --app-dir "${APP}"
 else
     "${PYTHON}" "${ROOT}/packaging/check_core_bundle.py" "${APP}/dno-core"
 fi
@@ -111,5 +122,7 @@ tar -C "${WORK}/stage" -czf "${TOP}/SOURCES/dno-tool-${VERSION}.tar.gz" "dno-too
 cp "${ROOT}/packaging/rpm/dno-tool.spec" "${TOP}/SPECS/"
 rpmbuild --define "_topdir ${TOP}" --define "dno_version ${VERSION}" --define "dno_dist ${TARGET}" -bb "${TOP}/SPECS/dno-tool.spec"
 mkdir -p "${ROOT}/dist/rpm"
+# Тот же пакет агента для ручной установки отдельно от программы.
+cp "${APP}/assets/setup/"dno-agent-*.noarch.rpm "${ROOT}/dist/rpm/"
 find "${TOP}/RPMS" -name '*.rpm' -exec cp {} "${ROOT}/dist/rpm/" \;
 ls -l "${ROOT}/dist/rpm"

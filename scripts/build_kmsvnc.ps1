@@ -2,7 +2,7 @@
 #   .\scripts\build_kmsvnc.ps1            # собрать dist\kmsvnc\kmsvnc-*.rpm
 #   .\scripts\build_kmsvnc.ps1 -Update    # и включить пакет в программу (scripts\update_kmsvnc_asset.py)
 # Исходники и рецепт - отдельный проект ..\kmsvnc рядом с этим (src\, kmsvnc.spec, build.sh; -Source меняет путь). Пакет
-# попадает в ядро как core\setup\assets\kmsvnc-*.rpm (datas в packaging\dno-core.spec), мастер
+# при сборке копируется из core\setup\assets в assets\setup рядом с ядром, мастер
 # настройки ставит его на хосты. После -Update проверьте: pytest (tests\test_setup_install.py) и сборку.
 [CmdletBinding()]
 param(

@@ -21,6 +21,9 @@
 .PARAMETER CoreOnedir
 Ядро Windows папкой, а не одним файлом (только с -Core pyinstaller).
 
+.PARAMETER SkipRecovery
+Использовать существующий комплект dist/recovery или штатный EFI из исходников без пересборки.
+
 .PARAMETER SkipSmoke
 Не запускать собранное ядро (packaging\smoke_core.py).
 
@@ -50,7 +53,8 @@ param(
     [ValidateSet('pyinstaller', 'nuitka')][string]$Core = 'nuitka',
     [switch]$Check,
     [switch]$CoreOnedir,
-    [switch]$SkipSmoke
+    [switch]$SkipSmoke,
+    [switch]$SkipRecovery
 )
 
 $ErrorActionPreference = 'Stop'
@@ -90,7 +94,11 @@ Invoke-DnoMain 'build_all' {
     # Сначала проверки обеих сторон, затем сборка (вложенные скрипты их не повторяют).
     if ($windows) { Assert-Checks 'окружение Windows' { Get-WindowsBuildChecks $DnoQtDir $DnoMinGWDir $Core } -Detailed:$Check }
     if ($linux) { Assert-Checks 'стенд Linux' { Get-LinuxBuildChecks $DnoDistribution } -Detailed:$Check }
+    if (-not $SkipRecovery) { Assert-Checks 'стенд DNO Recovery' { Get-RecoveryBuildChecks } -Detailed:$Check }
     if ($Check) { return }
+
+    # DNO Recovery - один раз на весь дистрибутив, до Windows и Linux (вложенные скрипты его не повторяют).
+    if (-not $SkipRecovery) { Invoke-RecoveryBuild }
 
     if ($windows) { Invoke-Script 'build_win.ps1' $winArgs }
     if ($linux) { Invoke-Script 'build_linux.ps1' $linuxArgs }

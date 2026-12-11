@@ -2,6 +2,8 @@
 
 #include "core/coreconnection.h"
 #include "protocol/configfile.h"
+#include "protocol/recovery.h"
+#include "ui/vnc/vncviewer.h"
 #include "ui/common/hintlabel.h"
 #include "ui/common/icons.h"
 #include "ui/common/viewstate.h"
@@ -71,6 +73,8 @@ QString sizeText(qint64 value)
     constexpr double gib = 1024.0 * 1024.0 * 1024.0;
     if (value < 0)
         return QStringLiteral("?");
+    if (value == 0)
+        return QStringLiteral("0 Б");
     if (value >= qint64(gib))
         return QStringLiteral("%1 ГиБ").arg(QString::number(value / gib, 'f', 1).replace(QLatin1Char('.'), QLatin1Char(',')));
     if (value >= PartitionEditorDialog::Mib)
@@ -112,6 +116,9 @@ public:
         qint64 minSize = Mib;
         qint64 maxSize = 0;
         bool move = true;
+        QString fstype;
+        qint64 usedBytes = -1;
+        bool created = false;
     };
     static constexpr qint64 Mib = PartitionEditorDialog::Mib;
 
@@ -121,6 +128,14 @@ public:
         auto *layout = new QVBoxLayout(this);
         // Полоса места: края раздела тянутся мышью, середина передвигает раздел.
         m_bar = new PartitionRangeWidget;
+        m_bar->setPartition(range.fstype, range.usedBytes, range.created);
+        if (!range.created) {
+            m_usage = new QLabel;
+            m_usage->setObjectName(QStringLiteral("partitionUsage"));
+            m_usage->setTextFormat(Qt::PlainText);
+            m_usage->setAlignment(Qt::AlignCenter);
+            layout->addWidget(m_usage);
+        }
         layout->addWidget(m_bar);
         m_form = new QFormLayout;
         layout->addLayout(m_form);
@@ -202,7 +217,6 @@ public:
     }
 
     QFormLayout *extra() const { return m_extra; }
-    PartitionRangeWidget *rangeBar() const { return m_bar; }
     QSpinBox *sizeBox() const { return m_size; }
     QSpinBox *beforeBox() const { return m_before; }
 
@@ -228,12 +242,14 @@ private:
         const bool was = m_after->blockSignals(true);
         m_after->setValue(int(std::max<qint64>(0, (m_range.high - m_range.low) / Mib - m_before->value() - m_size->value())));
         m_after->blockSignals(was);
-        if (m_bar)
-            m_bar->setRange(m_before->value(), m_size->value());
+        m_bar->setRange(m_before->value(), m_size->value(), size());
+        if (m_usage)
+            m_usage->setText(m_bar->usageText());
     }
 
     Range m_range;
     PartitionRangeWidget *m_bar = nullptr;
+    QLabel *m_usage = nullptr;
     QFormLayout *m_form = nullptr;
     QFormLayout *m_extra = nullptr;
     QSpinBox *m_before = nullptr;
@@ -272,17 +288,28 @@ QComboBox *typeCombo(const QJsonArray &types, const QString &currentKey)
 
 } // namespace
 
-PartitionEditorDialog::PartitionEditorDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent)
-    : QDialog(parent), m_connection(connection)
+PartitionEditorDialog::PartitionEditorDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent,
+                                             bool recoveryOnly)
+    : QDialog(parent), m_connection(connection), m_recoveryOnly(recoveryOnly)
 {
     setSizeGripEnabled(true);
-    setWindowTitle(windowTitleText);
+    setWindowTitle(m_recoveryOnly ? QStringLiteral("Рекавери. Восстановление") : windowTitleText);
+    // Папка хранилища образов ядра: туда по умолчанию открываются и сохраняются образы.
+    m_connection->request("GET", QStringLiteral("/clone/images/store"), QJsonValue(),
+                          {{QStringLiteral("items"), QStringLiteral("false")}}, this, [this](const ApiResult &result) {
+                              if (result.ok)
+                                  m_storeDir = QDir::toNativeSeparators(
+                                      result.object().value(QStringLiteral("directory")).toString());
+                          });
     setMinimumSize(820, 540);
     resize(1220, 780);
     collectNames(tree, m_names);
 
     auto *layout = new QVBoxLayout(this);
-    auto *intro = new HintLabel(QStringLiteral(
+    auto *intro = new HintLabel(m_recoveryOnly ? QStringLiteral(
+        "Отметьте хост. Если работает обычная система, выберите «Перезагрузить в Recovery…». "
+        "Если Recovery уже загружен, нажмите «Подключиться по IP».")
+        : QStringLiteral(
         "Отметьте хост в дереве: его разметка читается по SSH. Операции копятся в очереди и сразу видны на полосах; "
         "на хосте они выполняются только по «Применить». Край раздела на полосе можно перетащить мышью. Подключение, "
         "отключение и восстановление из образа выполняются сразу."));
@@ -312,6 +339,8 @@ PartitionEditorDialog::PartitionEditorDialog(CoreConnection *connection, const Q
 
     auto *bottom = new QHBoxLayout;
     m_status = new QLabel(QStringLiteral("Отметьте хост"));
+    m_status->setWordWrap(true);
+    m_status->setTextFormat(Qt::PlainText);
     m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
     bottom->addWidget(m_status, 1);
     m_closeRow = new QPushButton(QStringLiteral("Закрыть"));
@@ -383,6 +412,12 @@ QWidget *PartitionEditorDialog::buildRight()
     m_refreshButton->setIconSize(QSize(16, 16));
     head->addWidget(m_refreshButton);
     head->addStretch(1);
+    m_installerScreen = new QPushButton(QStringLiteral("Подключиться по VNC"));
+    m_installerScreen->setObjectName(QStringLiteral("recoveryVnc"));
+    m_installerScreen->setAutoDefault(false);
+    m_installerScreen->setToolTip(QStringLiteral("Открыть экран установщика МОС через защищённый канал Recovery"));
+    head->addWidget(m_installerScreen);
+    connect(m_installerScreen, &QPushButton::clicked, this, &PartitionEditorDialog::openRecoveryScreen);
     m_progress = new QProgressBar;
     m_progress->setRange(0, 0);
     m_progress->setMaximumWidth(160);
@@ -416,6 +451,7 @@ QWidget *PartitionEditorDialog::buildRight()
                 members.append(item);
         }
         m_groups.append({button, members});
+        return menu;
     };
     m_toolbar->addAction(makeAction(CreateAction, QStringLiteral("Создать"), "menu_new_file",
                                     QStringLiteral("Новый раздел в выбранном свободном месте")));
@@ -428,10 +464,11 @@ QWidget *PartitionEditorDialog::buildRight()
                       QStringLiteral("Создать на разделе новую файловую систему")),
            makeAction(RestoreAction, QStringLiteral("Восстановить из образа…"), "snapshot_restore",
                       QStringLiteral("Развернуть раздел из образа .dnoimg (сохранённого клонированием) на выбранный "
-                                     "раздел или в свободное место, сразу")),
+                                     "раздел или в свободное место, а на выбранный диск - диск образа целиком, сразу")),
            makeAction(SaveImageAction, QStringLiteral("Сохранить в образ…"), "snapshot_create",
-                      QStringLiteral("Сохранить раздел в файл образа .dnoimg на этом компьютере (имя по хосту, разделу "
-                                     "и времени); из образа раздел разворачивается «Восстановить из образа…» или мастером")),
+                      QStringLiteral("Сохранить выбранный раздел или диск целиком (все разделы и таблицу) в файл образа "
+                                     ".dnoimg на этом компьютере (имя по хосту, разделу и времени); из образа он "
+                                     "разворачивается «Восстановить из образа…» или мастером")),
            makeAction(CheckAction, QStringLiteral("Проверить ФС"), "scan_analyze",
                       QStringLiteral("Проверить и исправить файловую систему"))});
     group(QStringLiteral("Свойства"), "menu_info",
@@ -455,9 +492,48 @@ QWidget *PartitionEditorDialog::buildRight()
                                      "(в режиме обслуживания)"))});
     m_toolbar->addAction(makeAction(EfiAction, QStringLiteral("Загрузка EFI…"), "info_cpu",
                                     QStringLiteral("Записи загрузки UEFI хоста: порядок, создание, изменение и восстановление")));
+    const auto recoveryItem = [this](recovery::Command command, const QString &text, const char *icon) {
+        auto *item = new QAction(icons::icon(QLatin1String(icon)), text, this);
+        item->setProperty("dnoIconKey", QLatin1String(icon));
+        item->setData(int(command));
+        return item;
+    };
+    auto *fromFile = recoveryItem(recovery::Install, QStringLiteral("Установить другой образ EFI из файла…"), "menu_folder");
+    fromFile->setProperty("chooseEfi", true);
+    auto *direct = recoveryItem(recovery::Connect, QStringLiteral("Подключиться по IP"), "info_connected");
+    direct->setToolTip(QStringLiteral("Подключиться к уже загруженному Recovery без перезагрузки хоста"));
+    m_recoveryMenu = group(QStringLiteral("DNO Recovery"), "recovery",
+          {direct, recoveryItem(recovery::Pair, QStringLiteral("Обратное подключение (F3)…"), "info_connected"),
+           recoveryItem(recovery::Boot, QStringLiteral("Перезагрузить в DNO Recovery…"), "veyon_reboot"),
+           recoveryItem(recovery::Iso, QStringLiteral("Запустить установку МОС из ISO по сети…"), "info_disk"),
+           nullptr,
+           recoveryItem(recovery::Status, QStringLiteral("Проверить установку и свободное место"), "scan_analyze"),
+           recoveryItem(recovery::Install, QStringLiteral("Установить или обновить штатный образ…"), "recovery"),
+           fromFile,
+           recoveryItem(recovery::Rollback, QStringLiteral("Восстановить предыдущую версию…"), "snapshot_restore"),
+           nullptr,
+           recoveryItem(recovery::Remove, QStringLiteral("Удалить DNO Recovery…"), "menu_delete")});
+    connect(m_recoveryMenu, &QMenu::triggered, this, &PartitionEditorDialog::runRecovery);
+    if (m_recoveryOnly) {
+        m_recoveryEntry = new QWidget;
+        auto *buttons = new QHBoxLayout(m_recoveryEntry);
+        buttons->setContentsMargins(0, 0, 0, 0);
+        for (auto *item : m_recoveryMenu->actions()) {
+            if (item != direct && item->data().toInt() != recovery::Pair && item->data().toInt() != recovery::Boot)
+                continue;
+            auto *button = new QToolButton;
+            button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            item->setIconText(item->data().toInt() != recovery::Boot ? item->text()
+                                                                     : QStringLiteral("Перезагрузить в Recovery…"));
+            button->setDefaultAction(item);
+            buttons->addWidget(button);
+        }
+        buttons->addStretch();
+        layout->addWidget(m_recoveryEntry);
+    }
     m_toolbar->addAction(makeAction(AgentAction, QStringLiteral("Режим обслуживания…"), "info_memory",
-                                    QStringLiteral("Перезапустить хост в среду из памяти, где диски не подключены: "
-                                                   "так доступны изменения корня, /usr, /var и других занятых разделов")));
+                                    QStringLiteral("Собрать временную среду на хосте и загрузить её через GRUB или kexec. "
+                                                   "Установка DNO Recovery не требуется.")));
     // Плашка режима обслуживания: хост работает из памяти, кнопка возвращает его в систему.
     m_agentBar = new QFrame;
     static_cast<QFrame *>(m_agentBar)->setFrameShape(QFrame::StyledPanel);
@@ -633,6 +709,7 @@ void PartitionEditorDialog::hostChanged()
         }
     }
     m_iid = iid;
+    ++m_previewSeq;
     m_inspect = {};
     m_fingerprint.clear();
     m_preview = {};
@@ -640,13 +717,27 @@ void PartitionEditorDialog::hostChanged()
     m_selected.clear();
     m_log->clear();
     rebuild();
-    if (!iid.isEmpty())
+    if ((m_recoveryOnly && !recoveryReady()) || str(m_agents.value(iid), "state") == recovery::waiting) {
+        m_tabs->setCurrentWidget(m_log);
+        const auto agent = m_agents.value(iid);
+        m_status->setText(iid.isEmpty() ? QStringLiteral("Отметьте хост")
+                          : agent.isEmpty() ? QStringLiteral("Выберите способ входа в Recovery")
+                          : str(agent, "method") == QLatin1String("recovery") ? str(agent, "phase")
+                          : QStringLiteral("Хост уже в режиме обслуживания. Откройте редактор разделов."));
+    } else if (!iid.isEmpty())
         startInspect();
+}
+
+bool PartitionEditorDialog::recoveryReady() const
+{
+    const auto agent = m_agents.value(m_iid);
+    return str(agent, "method") == QLatin1String("recovery") && str(agent, "state") == QLatin1String("ready");
 }
 
 bool PartitionEditorDialog::startInspect()
 {
-    if (m_iid.isEmpty() || isRunning())
+    if (m_iid.isEmpty() || isRunning() || (m_recoveryOnly && !recoveryReady())
+        || str(m_agents.value(m_iid), "state") == recovery::waiting)
         return false;
     const QString runId = QUuid::createUuid().toString(QUuid::Id128);
     setRunning(runId, QStringLiteral("inspect"));
@@ -1017,7 +1108,9 @@ void PartitionEditorDialog::rebuild()
 void PartitionEditorDialog::updateActions()
 {
     const bool running = isRunning();
-    const bool loaded = !m_preview.isEmpty();
+    m_installerScreen->setEnabled(!m_iid.isEmpty() && (!running || m_runAction == recovery::commands.at(recovery::Iso)));
+    const bool waiting = str(m_agents.value(m_iid), "state") == recovery::waiting;
+    const bool loaded = !waiting && !m_preview.isEmpty() && (!m_recoveryOnly || recoveryReady());
     const QJsonObject part = selectedPartition();
     const QJsonObject free = selectedFree();
     const QJsonObject disk = diskOf(m_selected);
@@ -1029,6 +1122,7 @@ void PartitionEditorDialog::updateActions()
         item->setToolTip(applicable && !reason.isEmpty() ? base + QLatin1Char('\n') + reason : base);
     };
     const bool isPart = !part.isEmpty();
+    const bool isDisk = m_selected.startsWith(QLatin1String("disk:")) && !disk.isEmpty();
     const auto reason = [&](const char *name) { return str(actions, name); };
     QString createReason = str(free, "create");
     set(CreateAction, !free.isEmpty(), createReason);
@@ -1045,9 +1139,9 @@ void PartitionEditorDialog::updateActions()
     set(MountAction, isPart, reason("mount").isEmpty() ? queued : reason("mount"));
     set(UnmountAction, isPart, reason("unmount").isEmpty() ? queued : reason("unmount"));
     set(MoveAction, isPart, reason("move"));
-    // Восстановление из образа идёт клонированием: сразу, по разметке без очереди, с хостом в системе.
+    const bool imageBlocked = !m_agents.value(m_iid).isEmpty() && !recoveryReady();
     QString restoreReason;
-    if (!m_agents.value(m_iid).isEmpty())
+    if (imageBlocked)
         restoreReason = QStringLiteral("В режиме обслуживания недоступно: верните хост в систему");
     else if (!m_ops.isEmpty())
         restoreReason = queued;
@@ -1055,10 +1149,10 @@ void PartitionEditorDialog::updateActions()
         restoreReason = QStringLiteral("Расширенный раздел");
     else if (!free.isEmpty() && !createReason.isEmpty())
         restoreReason = createReason;
-    set(RestoreAction, isPart || !free.isEmpty(), restoreReason);
-    // Сохранение читает раздел источником клонирования: хост в системе, разметка без очереди.
+    set(RestoreAction, isPart || !free.isEmpty() || isDisk, restoreReason);
+    // Для сохранения нужна уже применённая разметка.
     QString saveReason;
-    if (!m_agents.value(m_iid).isEmpty())
+    if (imageBlocked)
         saveReason = QStringLiteral("В режиме обслуживания недоступно: верните хост в систему");
     else if (!m_ops.isEmpty())
         saveReason = queued;
@@ -1068,7 +1162,16 @@ void PartitionEditorDialog::updateActions()
         saveReason = QStringLiteral("Раздел ещё не создан");
     else if (isPart && (str(part, "fstype").isEmpty() || str(part, "fstype") == QLatin1String("swap")))
         saveReason = QStringLiteral("На разделе нет файловой системы с данными");
-    set(SaveImageAction, isPart, saveReason);
+    else if (isDisk) {
+        const QJsonArray parts = disk.value(QStringLiteral("partitions")).toArray();
+        const bool data = std::any_of(parts.begin(), parts.end(), [](const QJsonValue &value) {
+            const QString fstype = value.toObject().value(QStringLiteral("fstype")).toString();
+            return !fstype.isEmpty() && fstype != QLatin1String("swap");
+        });
+        if (!data)
+            saveReason = QStringLiteral("На диске нет разделов с данными");
+    }
+    set(SaveImageAction, isPart || isDisk, saveReason);
     m_bar->setInteractive(!running && loaded);
     set(TableAction, !disk.isEmpty(), str(disk, "table_reason"));
     set(EfiAction, true, QString());
@@ -1083,13 +1186,39 @@ void PartitionEditorDialog::updateActions()
     else if (!m_ops.isEmpty())
         agentReason = QStringLiteral("Сначала примените или очистите очередь");
     set(AgentAction, !m_iid.isEmpty(), agentReason);
+    // При ручной загрузке Recovery разметка по SSH ещё недоступна.
+    const auto agent = m_agents.value(m_iid);
+    const bool ready = recoveryReady();
+    const bool idle = !running && !m_iid.isEmpty() && (m_ops.isEmpty() || waiting) && m_hosts->singleCheckedIid() == m_iid;
+    // Возврат из Recovery в систему: если хост остался в Recovery (или его загрузили снова), к нему
+    // можно подключиться заново, ядро прерывает ожидание системы.
+    const bool leavingRecovery = str(agent, "state") == QLatin1String("leaving")
+                                 && str(agent, "method") == QLatin1String("recovery");
+    const bool rejoin = leavingRecovery && !m_iid.isEmpty() && m_hosts->singleCheckedIid() == m_iid
+                        && (!running || m_runAction == QLatin1String("agent_leave"));
+    if (m_recoveryOnly) {
+        m_recoveryEntry->setVisible(agent.isEmpty() || waiting || leavingRecovery);
+        m_refreshButton->setVisible(ready);
+        m_toolbar->setVisible(ready);
+        m_barScroll->setVisible(ready);
+        m_table->setVisible(ready);
+        m_tabs->setTabVisible(0, ready || !m_ops.isEmpty());
+    }
+    for (QAction *item : m_recoveryMenu->actions()) {
+        if (!item->isSeparator()) {
+            const auto command = item->data().toInt();
+            item->setEnabled((idle && (command == recovery::Iso ? ready
+                                      : agent.isEmpty() || (waiting && command == recovery::Pair)))
+                             || (rejoin && (command == recovery::Connect || command == recovery::Pair)));
+        }
+    }
     set(UndoAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
     set(ClearAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
     const bool ok = m_preview.value(QStringLiteral("ok")).toBool(true);
     set(ApplyAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста")
                            : !ok           ? QStringLiteral("В очереди ошибка")
                                            : QString());
-    action(RefreshAction)->setEnabled(!running && !m_iid.isEmpty());
+    action(RefreshAction)->setEnabled(!running && !waiting && !m_iid.isEmpty());
     m_hosts->setEnabled(!running);
     for (const auto &[button, members] : std::as_const(m_groups))
         button->setEnabled(std::any_of(members.begin(), members.end(), [](QAction *item) { return item->isEnabled(); }));
@@ -1162,9 +1291,9 @@ void PartitionEditorDialog::createPartition()
     range.size = range.high - range.low;
     range.maxSize = range.size;
     range.minSize = Mib;
+    range.created = true;
     PartitionSizeDialog dialog(QStringLiteral("Новый раздел на %1").arg(str(disk, "path")), range, this);
     dialog.setObjectName(QStringLiteral("partitionSizeDialog"));
-    dialog.rangeBar()->setPartition(QString(), -1, true);
     const QJsonArray formats = m_preview.value(QStringLiteral("formats")).toArray();
     QComboBox *fs = fsCombo(formats, QStringLiteral("ext4"));
     auto *label = new QLineEdit;
@@ -1215,12 +1344,13 @@ void PartitionEditorDialog::resizePartition()
     range.minSize = num(info, "min_size");
     range.maxSize = num(info, "max_size");
     range.move = info.value(QStringLiteral("move")).toBool();
+    range.fstype = str(part, "fstype");
+    range.usedBytes = part.value(QStringLiteral("used")).toInteger(-1);
+    range.created = part.value(QStringLiteral("new")).toBool();
     if (!range.move)
         range.high = std::min(range.high, range.start + std::max(range.maxSize, range.size));
     PartitionSizeDialog dialog(QStringLiteral("Размер и место %1").arg(str(part, "path")), range, this);
     dialog.setObjectName(QStringLiteral("partitionSizeDialog"));
-    dialog.rangeBar()->setPartition(str(part, "fstype"), part.value(QStringLiteral("used")).isDouble() ? num(part, "used") : -1,
-                                    part.value(QStringLiteral("new")).toBool());
     if (dialog.exec() != QDialog::Accepted)
         return;
     if (dialog.start() == range.start && dialog.size() == range.size)
@@ -1546,7 +1676,7 @@ bool PartitionEditorDialog::startApply()
 void PartitionEditorDialog::setRunning(const QString &runId, const QString &action)
 {
     const bool was = isRunning();
-    // Ход в процентах - только у восстановления из образа (startRestore задаёт диапазон сам).
+    m_progress->setTextVisible(false);
     m_progress->setRange(0, 0);
     m_runId = runId;
     m_runAction = action;
@@ -1592,8 +1722,30 @@ void PartitionEditorDialog::handleEvent(const QString &type, const QJsonObject &
     if (type == QLatin1String("partitions.state")) {
         const QString phase = str(data, "phase");
         if (!phase.isEmpty() && str(data, "state") != QLatin1String("failed")) {
+            if (m_runAction == recovery::commands.at(recovery::Iso)) {
+                const int percent = data.value(recovery::isoPercent).toInt(-1);
+                const bool measured = percent >= 0 && percent <= 100;
+                m_progress->setTextVisible(measured);
+                m_progress->setRange(0, measured ? 100 : 0);
+                if (measured) {
+                    m_progress->setValue(percent);
+                    const double total = data.value(QStringLiteral("total")).toDouble();
+                    m_status->setText(total > 0 ? QStringLiteral("%1 (%2 из %3 МиБ)")
+                                                      .arg(phase)
+                                                      .arg(data.value(QStringLiteral("done")).toDouble() / 1048576, 0, 'f', 1)
+                                                      .arg(total / 1048576, 0, 'f', 1)
+                                                : phase);
+                    return;
+                }
+            }
             m_status->setText(phase + QStringLiteral("…"));
-            if (m_runAction == QLatin1String("apply"))
+            // Подключение и ожидание F3 уже попадают в журнал через partitions.agent.
+            const bool joining = m_runAction == recovery::commands.at(recovery::Connect)
+                              || m_runAction == recovery::commands.at(recovery::Pair);
+            const auto state = str(data, "state");
+            if (joining && (state == QLatin1String("connecting") || state == QLatin1String("rebooting")))
+                return;
+            if (m_runAction == QLatin1String("apply") || m_runAction.startsWith(QLatin1String("recovery_")))
                 appendLog(phase);
         }
     } else if (type == QLatin1String("partitions.step")) {
@@ -1610,7 +1762,7 @@ void PartitionEditorDialog::handleEvent(const QString &type, const QJsonObject &
         else if (state == QLatin1String("failed"))
             appendLog(QStringLiteral("Ошибка операции %1: %2").arg(index + 1).arg(str(data, "text")));
     } else if (type == QLatin1String("partitions.inspect")) {
-        if (str(data, "iid") == m_iid)
+        if (str(data, "iid") == m_iid && (!m_recoveryOnly || recoveryReady()))
             applyInspect(m_iid, data.value(QStringLiteral("inspect")).toObject(), str(data, "fingerprint"));
     } else if (type == QLatin1String("partitions.finished")) {
         onFinished(data);
@@ -1652,13 +1804,20 @@ void PartitionEditorDialog::restoreImage()
         return;
     const QJsonObject part = selectedPartition();
     const QJsonObject free = selectedFree();
-    if (part.isEmpty() && free.isEmpty())
+    const QJsonObject disk = diskOf(m_selected);
+    const bool wholeDisk = m_selected.startsWith(QLatin1String("disk:")) && !disk.isEmpty();
+    if (part.isEmpty() && free.isEmpty() && !wholeDisk)
         return;
     RestoreImageDialog::Target target;
     target.iid = m_iid;
     target.host = m_names.value(m_iid, m_iid);
-    target.disk = str(diskOf(m_selected), "path");
-    if (!part.isEmpty()) {
+    target.disk = str(disk, "path");
+    target.inspect = m_inspect;
+    if (wholeDisk) {
+        target.wholeDisk = true;
+        target.size = num(disk, "size");
+        target.text = QStringLiteral("диск %1 (%2)").arg(target.disk, sizeText(target.size));
+    } else if (!part.isEmpty()) {
         target.device = str(part, "path");
         target.start = num(part, "start");
         target.size = num(part, "size");
@@ -1675,7 +1834,7 @@ void PartitionEditorDialog::restoreImage()
     if (dir.isEmpty()) {
         // Папка, где образы открывал или сохранял мастер клонирования.
         QSettings clone(ViewState::fileName(), configfile::settingsFormat());
-        dir = clone.value(QStringLiteral("clone/image_dir")).toString();
+        dir = clone.value(QStringLiteral("clone/image_dir"), m_storeDir).toString();
     }
     RestoreImageDialog dialog(m_connection, target, dir, this);
     // Выбор файла образа - сразу при открытии окна.
@@ -1694,6 +1853,8 @@ bool PartitionEditorDialog::startRestore(const QJsonObject &body)
     const QString runId = QUuid::createUuid().toString(QUuid::Id128);
     QJsonObject request = body;
     request.insert(QStringLiteral("run_id"), runId);
+    if (recoveryReady())
+        request.insert(recovery::imageMode, true);
     m_runBody = request;
     m_restoreError.clear();
     m_restorePhase.clear();
@@ -1726,20 +1887,34 @@ QString PartitionEditorDialog::suggestedImageName(const QJsonObject &part) const
                               QDateTime::currentDateTime());
 }
 
+QString PartitionEditorDialog::suggestedDiskImageName(const QJsonObject &disk) const
+{
+    return cloneImageFileName(m_names.value(m_iid, m_iid), {{str(disk, "path"), QString(), QStringLiteral("disk"), QString()}},
+                              QDateTime::currentDateTime());
+}
+
 void PartitionEditorDialog::saveImage()
 {
     if (m_iid.isEmpty() || isRunning())
         return;
     const QJsonObject part = selectedPartition();
-    if (part.isEmpty())
+    const QJsonObject disk = diskOf(m_selected);
+    const bool wholeDisk = m_selected.startsWith(QLatin1String("disk:")) && !disk.isEmpty();
+    if (part.isEmpty() && !wholeDisk)
         return;
     QString dir = m_settings->value(QStringLiteral("image_dir")).toString();
     if (dir.isEmpty()) {
         QSettings clone(ViewState::fileName(), configfile::settingsFormat());
-        dir = clone.value(QStringLiteral("clone/save_parent"), clone.value(QStringLiteral("clone/image_dir"), QDir::homePath())).toString();
+        dir = clone.value(QStringLiteral("clone/save_parent"), clone.value(QStringLiteral("clone/image_dir"))).toString();
     }
-    QString file = QFileDialog::getSaveFileName(this, QStringLiteral("Сохранить %1 в образ").arg(str(part, "path")),
-                                                QDir(dir).filePath(suggestedImageName(part)),
+    if (dir.isEmpty())
+        dir = m_storeDir.isEmpty() ? QDir::homePath() : m_storeDir;
+    // Хранилище создаётся при первом сохранении: окно выбора файла открывается в нём.
+    if (dir == m_storeDir)
+        QDir().mkpath(dir);
+    const QString what = wholeDisk ? QStringLiteral("диск %1 целиком").arg(str(disk, "path")) : str(part, "path");
+    QString file = QFileDialog::getSaveFileName(this, QStringLiteral("Сохранить %1 в образ").arg(what),
+                                                QDir(dir).filePath((wholeDisk ? suggestedDiskImageName(disk) : suggestedImageName(part))),
                                                 CloneWizardDialog::imageFileFilter());
     if (file.isEmpty())
         return;
@@ -1747,7 +1922,7 @@ void PartitionEditorDialog::saveImage()
         file += QStringLiteral(".dnoimg");
     file = QDir::toNativeSeparators(file);
     m_settings->setValue(QStringLiteral("image_dir"), QFileInfo(file).absolutePath());
-    startSaveImage(str(part, "key"), file);
+    startSaveImage(wholeDisk ? m_selected : str(part, "key"), file);
 }
 
 bool PartitionEditorDialog::startSaveImage(const QString &key, const QString &path)
@@ -1755,19 +1930,26 @@ bool PartitionEditorDialog::startSaveImage(const QString &key, const QString &pa
     if (m_iid.isEmpty() || isRunning() || key.isEmpty() || path.isEmpty())
         return false;
     const QString runId = QUuid::createUuid().toString(QUuid::Id128);
-    const QJsonObject request{{QStringLiteral("run_id"), runId},
+    QJsonObject request{{QStringLiteral("run_id"), runId},
                               {QStringLiteral("action"), QStringLiteral("save_image")},
                               {QStringLiteral("source"), m_iid},
-                              {QStringLiteral("partitions"), QJsonArray{QJsonObject{{QStringLiteral("key"), key}}}},
                               {QStringLiteral("image"), QJsonObject{{QStringLiteral("path"), path}}},
                               {QStringLiteral("options"), QJsonObject{{QStringLiteral("compression"), QStringLiteral("auto")}}}};
+    // Ключ "disk:<путь>" - диск целиком: все его разделы, описание образа хранит и разделы без данных.
+    const bool wholeDisk = key.startsWith(QLatin1String("disk:"));
+    if (wholeDisk)
+        request.insert(QStringLiteral("disk"), key.mid(5));
+    else
+        request.insert(QStringLiteral("partitions"), QJsonArray{QJsonObject{{QStringLiteral("key"), key}}});
+    if (recoveryReady())
+        request.insert(recovery::imageMode, true);
     m_runBody = request;
     m_restoreError.clear();
     m_restorePhase.clear();
     setRunning(runId, QStringLiteral("save"));
     m_progress->setRange(0, 100);
     m_progress->setValue(0);
-    m_status->setText(QStringLiteral("Сохранение %1 в образ…").arg(key));
+    m_status->setText(QStringLiteral("Сохранение %1 в образ…").arg(wholeDisk ? QStringLiteral("диска ") + key.mid(5) : key));
     m_tabs->setCurrentWidget(m_log);
     appendLog(QStringLiteral("Сохранение %1 в образ %2").arg(key, path));
     m_connection->request("POST", QStringLiteral("/clone/runs"), request, {}, this, [this, runId](const ApiResult &result) {
@@ -1806,7 +1988,9 @@ void PartitionEditorDialog::restoreFinished(const QJsonObject &data)
     const QString error = !m_restoreError.isEmpty() ? m_restoreError
                           : aborted                 ? QStringLiteral("прервано")
                                                     : QStringLiteral("раздел не восстановлен");
-    m_status->setText(ok ? QStringLiteral("Раздел восстановлен из образа") : QStringLiteral("Восстановление не удалось: %1").arg(error));
+    const bool whole = m_runBody.contains(QStringLiteral("disk"));
+    m_status->setText(ok ? (whole ? QStringLiteral("Диск восстановлен из образа") : QStringLiteral("Раздел восстановлен из образа"))
+                         : QStringLiteral("Восстановление не удалось: %1").arg(error));
     appendLog(m_status->text());
     // Разметка после восстановления (и после сбоя: прежний раздел мог вернуться из резервной копии).
     startInspect();
@@ -1828,6 +2012,19 @@ void PartitionEditorDialog::onFinished(const QJsonObject &data)
         m_status->setText(ok ? QStringLiteral("Разметка прочитана") : QStringLiteral("Анализ не удался: %1").arg(error));
         if (!ok)
             appendLog(m_status->text());
+        rebuild();
+        return;
+    }
+    if (action.startsWith(QStringLiteral("recovery_"))) {
+        m_status->setText(ok ? QStringLiteral("DNO Recovery: готово") : error);
+        const auto vnc = data.value(QStringLiteral("vnc")).toObject();
+        if (ok && str(vnc, "source") == QLatin1String("recovery"))
+            openRecoveryScreen();
+        if (!ok) {
+            appendLog(error);
+            if (action != recovery::commands.at(recovery::Connect))
+                QMessageBox::warning(this, windowTitleText, error);
+        }
         rebuild();
         return;
     }
@@ -1896,16 +2093,45 @@ void PartitionEditorDialog::applyAgent(const QJsonObject &data)
     if (state == QLatin1String("off") || state == QLatin1String("failed")) {
         m_agents.remove(iid);
         if (iid == m_iid) {
+            if (m_recoveryOnly) {
+                ++m_previewSeq;
+                m_inspect = {};
+                m_preview = {};
+                m_fingerprint.clear();
+                m_ops = {};
+                m_tabs->setCurrentWidget(m_log);
+                m_status->setText(QStringLiteral("Сеанс завершён. Выберите способ входа в Recovery"));
+                rebuild();
+            }
             const QString text = !str(data, "error").isEmpty() ? QStringLiteral("Режим обслуживания: %1").arg(str(data, "error"))
                                                                 : str(data, "note");
-            if (!text.isEmpty())
+            // Для своего запуска причину отказа покажет partitions.finished.
+            const bool ownEntry = m_runAction == recovery::commands.at(recovery::Connect)
+                               || m_runAction == recovery::commands.at(recovery::Pair)
+                               || m_runAction == QLatin1String("agent_enter");
+            if (!text.isEmpty() && !(ownEntry && state == QLatin1String("failed")))
                 appendLog(text);
         }
     } else {
-        const QString before = str(m_agents.value(iid), "phase");
+        const auto previous = m_agents.value(iid);
+        const QString before = str(previous, "phase");
         m_agents.insert(iid, data);
+        if (iid == m_iid && str(previous, "state") == recovery::waiting && state == QLatin1String("preparing")) {
+            ++m_previewSeq;
+            m_ops = {};
+            m_preview = {};
+            m_inspect = {};
+            m_fingerprint.clear();
+            rebuild();
+        }
         if (iid == m_iid && !str(data, "phase").isEmpty() && str(data, "phase") != before)
             appendLog(str(data, "phase"));
+        // Если окно открыли во время восстановления связи, первый анализ мог ещё не запуститься.
+        if (iid == m_iid && !isRunning() && m_ops.isEmpty() && (m_preview.isEmpty() || str(previous, "state") == recovery::waiting)
+            && str(data, "method") == QLatin1String("recovery") && state == QLatin1String("ready")
+            && (str(previous, "state") == QLatin1String("rebooting") || str(previous, "state") == recovery::waiting
+                || (m_recoveryOnly && previous.isEmpty())))
+            startInspect();
     }
     updateAgentBar();
     updateActions();
@@ -1921,11 +2147,19 @@ void PartitionEditorDialog::updateAgentBar()
         return;
     const QString state = str(agent, "state");
     QString text;
-    if (state == QLatin1String("ready")) {
+    if (state == QLatin1String("ready") && str(agent, "method") == QLatin1String("recovery")) {
+        text = QStringLiteral("DNO Recovery работает из памяти. Адрес %1. %2").arg(str(agent, "address"), str(agent, "phase"));
+    } else if (state == QLatin1String("ready")) {
         const QDateTime since = QDateTime::fromSecsSinceEpoch(qint64(agent.value(QStringLiteral("since")).toDouble()));
         text = QStringLiteral("Хост в режиме обслуживания с %1: работает из памяти, диски не подключены. "
                               "Без связи с ядром он сам вернётся в систему через 30 минут.")
                    .arg(since.toString(QStringLiteral("HH:mm")));
+    } else if (state == recovery::waiting) {
+        text = QStringLiteral("Связь с Recovery потеряна. Дождитесь восстановления связи или нажмите F3 на хосте "
+                              "и подключитесь повторно.");
+    } else if (state == QLatin1String("leaving") && str(agent, "method") == QLatin1String("recovery")) {
+        text = QStringLiteral("Хост возвращается в систему… Если он остался в DNO Recovery или загружен в него снова, "
+                              "подключитесь заново: «Подключиться по IP» или «Обратное подключение (F3)…».");
     } else if (state == QLatin1String("leaving")) {
         text = QStringLiteral("Хост возвращается в систему…");
     } else {
@@ -1933,6 +2167,72 @@ void PartitionEditorDialog::updateAgentBar()
     }
     m_agentText->setText(text);
     m_agentLeave->setEnabled(state == QLatin1String("ready") && !isRunning());
+}
+
+void PartitionEditorDialog::openRecoveryScreen()
+{
+    const auto name = m_names.value(m_iid, m_iid);
+    openInstallerViewer(m_connection, m_iid, name, name, recovery::screenPort, {}, true);
+}
+
+void PartitionEditorDialog::runRecovery(QAction *item)
+{
+    if (!item->isEnabled() || item->isSeparator())
+        return;
+    const auto index = static_cast<recovery::Command>(item->data().toInt());
+    const QString title = QStringLiteral("DNO Recovery");
+    const auto host = m_iid;
+    const auto name = m_names.value(host, host);
+    QString label = item->text();
+    if (label.endsWith(QChar(0x2026)))
+        label.chop(1);
+    const auto command = recovery::commands.at(index);
+    const auto runId = QUuid::createUuid().toString(QUuid::Id128);
+    QJsonObject body{{QStringLiteral("iid"), host}, {QStringLiteral("action"), command},
+                     {QStringLiteral("run_id"), runId}};
+    QString detail;
+    if (index == recovery::Iso || item->property("chooseEfi").toBool()) {
+        const auto filter = index == recovery::Iso ? QStringLiteral("ISO (*.iso)") : QStringLiteral("UKI (*.efi)");
+        detail = QFileDialog::getOpenFileName(this, title, {}, filter);
+        if (detail.isEmpty())
+            return;
+        body.insert(QStringLiteral("path"), detail);
+    } else if (index == recovery::Boot) {
+        detail = QStringLiteral("Программы закроются, пользователи будут отключены. Сохраните работу на хосте.");
+    } else if (index == recovery::Install) {
+        detail = QStringLiteral("Образ DNO Recovery из сборки ядра будет записан на раздел EFI хоста.");
+    } else if (index == recovery::Pair) {
+        if (str(m_agents.value(host), "state") == QLatin1String("leaving"))
+            detail = QStringLiteral("Ожидание возврата хоста в систему прервётся.");
+        if (str(m_agents.value(host), "state") == recovery::waiting) {
+            detail = QStringLiteral("Ожидание прежнего сеанса завершится.");
+            if (!m_ops.isEmpty())
+                detail += QStringLiteral("\nОчередь невыполненных операций будет очищена.");
+        }
+        detail += QStringLiteral("\nНа хосте нажмите F3 и укажите адрес и порт ядра из журнала.");
+    }
+    const bool confirm = index != recovery::Status && index != recovery::Connect;
+    if (confirm && QMessageBox::question(this, title, QStringLiteral("%1\n%2?\n%3").arg(name, label, detail),
+                                       QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    if (host != m_iid || host != m_hosts->singleCheckedIid() || !item->isEnabled())
+        return;
+    if (index == recovery::Boot) {
+        startAgent(false, QStringLiteral("recovery"));
+        return;
+    }
+    body.insert(QStringLiteral("confirm"), confirm);
+    m_runBody = {};
+    m_tabs->setCurrentWidget(m_log);
+    setRunning(runId, command);
+    appendLog(label);
+    m_connection->request("POST", recovery::route, body, {}, this, [this, runId](const ApiResult &result) {
+        if (!result.ok && runId == m_runId) {
+            setRunning({}, {});
+            m_status->setText(result.message);
+            appendLog(result.message);
+        }
+    });
 }
 
 void PartitionEditorDialog::enterAgent()
@@ -2007,7 +2307,9 @@ bool PartitionEditorDialog::startAgent(bool leave, const QString &method, bool i
     }
     m_runBody = body;
     setRunning(runId, action);
-    m_status->setText(leave ? QStringLiteral("Возврат в систему…") : QStringLiteral("Вход в режим обслуживания…"));
+    m_status->setText(leave ? QStringLiteral("Возврат в систему…")
+                      : method == QLatin1String("recovery") ? QStringLiteral("Подключение по SSH для перезагрузки в Recovery…")
+                                                            : QStringLiteral("Вход в режим обслуживания…"));
     m_tabs->setCurrentWidget(m_log);
     appendLog(m_status->text());
     m_connection->request("POST", QStringLiteral("/partitions/runs"), body, {}, this, [this, runId](const ApiResult &result) {

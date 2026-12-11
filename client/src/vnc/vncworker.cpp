@@ -209,6 +209,11 @@ void VncViewerWorker::setScale(int scale)
         enqueue({Kind::Scale, {}, {}, scale});
 }
 
+void VncViewerWorker::setRecoverySize(QSize size)
+{
+    enqueue({Kind::DesktopSize, {}, {}, 0, size});
+}
+
 void VncViewerWorker::setMaxFps(int fps)
 {
     enqueue({Kind::Fps, {}, {}, qMax(0, fps)});
@@ -484,6 +489,10 @@ void VncViewerWorker::flushQueue()
         case Kind::Full:
             m_fullUpdate = true;
             break;
+        case Kind::DesktopSize:
+            m_pendingSize = item.size;
+            sendRecoverySize();
+            break;
         case Kind::Scale:
             if (item.value != m_scale) {
                 m_scale = item.value;
@@ -539,6 +548,18 @@ void VncViewerWorker::sendScale()
     // верная мышь) не приходил.
     m_fullUpdate = true;
     requestUpdate();
+}
+
+void VncViewerWorker::sendRecoverySize()
+{
+    if (!m_screenId || m_pendingSize.isEmpty())
+        return;
+    const QSize size = m_pendingSize;
+    m_pendingSize = {};
+    // Размер кадра меняем только после подтверждения сервера. При отказе
+    // остаётся локальное масштабирование, повторно тот же запрос не шлём.
+    if (size != frameSize())
+        write(msgSetDesktopSize(size, *m_screenId, m_screenFlags));
 }
 
 void VncViewerWorker::requestUpdate()
@@ -638,6 +659,12 @@ void VncViewerWorker::handle(QList<Event> &events)
             dirty = QRect();
             break;
         case Event::Screens:
+            m_screenId.reset();
+            if (event.screens.size() == 1) {
+                m_screenId = event.screenId;
+                m_screenFlags = event.flags;
+                sendRecoverySize();
+            }
             emit screensChanged(event.screens);
             break;
         case Event::CursorShape:

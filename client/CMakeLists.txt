@@ -131,6 +131,8 @@ add_library(dnoclient STATIC
     src/ui/main/localrunner.h src/ui/main/localrunner.cpp
     src/ui/settings/configwidgets.h src/ui/settings/configwidgets.cpp
     src/ui/settings/nodesettings.h src/ui/settings/nodesettings.cpp
+    src/ui/settings/agentsdialog.h src/ui/settings/agentsdialog.cpp
+    src/ui/hosts/hostagenttab.h src/ui/hosts/hostagenttab.cpp
     src/ui/settings/thumbnailsettings.h src/ui/settings/thumbnailsettings.cpp
     src/ui/settings/veyonsettings.h src/ui/settings/veyonsettings.cpp
     src/ui/settings/vncsettings.h src/ui/settings/vncsettings.cpp
@@ -163,6 +165,7 @@ add_library(dnoclient STATIC
     src/ui/tools/clonemodel.h src/ui/tools/clonemodel.cpp
     src/ui/tools/clonewizard.h src/ui/tools/clonewizard.cpp
     src/ui/tools/partitioneditor.h src/ui/tools/partitioneditor.cpp
+    src/ui/tools/recoveryinstall.h src/ui/tools/recoveryinstall.cpp
     src/ui/tools/restoreimage.h src/ui/tools/restoreimage.cpp
     src/ui/tools/efiboot.h src/ui/tools/efiboot.cpp
     src/ui/tools/disktools.h src/ui/tools/disktools.cpp
@@ -194,13 +197,6 @@ target_compile_definitions(dnoclient PUBLIC DNO_CLIENT_VERSION="${PROJECT_VERSIO
 if(DNO_DEV_CORE)
     target_compile_definitions(dnoclient PRIVATE DNO_DEV_PROJECT_ROOT="${DNO_PROJECT_ROOT}")
 endif()
-# Пароль VNC установщика (окно «Установка с ISO»): один на программу, в окне его можно изменить.
-set(DNO_INSTALL_VNC_PASSWORD "dnotool1" CACHE STRING "Пароль VNC установщика по умолчанию: от 6 до 8 латинских букв и цифр")
-set(_dno_alnum "[A-Za-z0-9]")
-if(NOT DNO_INSTALL_VNC_PASSWORD MATCHES "^${_dno_alnum}${_dno_alnum}${_dno_alnum}${_dno_alnum}${_dno_alnum}${_dno_alnum}${_dno_alnum}?${_dno_alnum}?$")
-    message(FATAL_ERROR "DNO_INSTALL_VNC_PASSWORD: нужно от 6 до 8 латинских букв и цифр")
-endif()
-target_compile_definitions(dnoclient PRIVATE DNO_INSTALL_VNC_PASSWORD="${DNO_INSTALL_VNC_PASSWORD}")
 if(DNO_PORTABLE AND WIN32)
     target_compile_definitions(dnoclient PRIVATE DNO_PORTABLE_BUILD=1)
 else()

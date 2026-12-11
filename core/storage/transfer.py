@@ -60,6 +60,7 @@ from core.storage.secret_fields import (
     tool_purpose,
 )
 from core.web import tables as web_tables
+from core.agents import tables as agent_tables
 from protocol import paths
 
 log = logging.getLogger(__name__)
@@ -88,6 +89,8 @@ class Snapshot:
     lists: dict[str, Any] | None = None
     # Ключи SSH ядра (ssh_keys.json); None - не переносятся (архив без пароля).
     ssh_keys: list[Any] | None = None
+    # Агенты хостов (только перенос между местами хранения: агенты продолжают отчитываться); None - нет.
+    agents: list[Any] | None = None
     # имя -> {"kv": {...}, "hosts": {iid: {...}}, "version": n, "schema": [sql], "rows": {таблица: [[...]]}}
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -122,12 +125,16 @@ def take_snapshot(db: Database) -> Snapshot:
     snap.web_users = web_tables.read_file_data(db)
     snap.lists = lists.read_file_data(db)
     snap.ssh_keys = key_store.read_file_data(db)
+    snap.agents = agent_tables.read_file_data(db)
     for namespace, key, value in db.query("SELECT namespace, key, value FROM kv ORDER BY namespace, key"):
         try:
             snap.tools.setdefault(namespace, {"kv": {}})["kv"][key] = json.loads(value)
         except ValueError:
             log.error("Данные «%s/%s» повреждены и не перенесены", namespace, key)
     for namespace, iid, key, value in db.query("SELECT namespace, iid, key, value FROM host_data ORDER BY namespace, iid, key"):
+        # Одноразовая связь с загруженным Recovery остаётся у исходного ядра.
+        if namespace == "recovery" and key == "resume":
+            continue
         try:
             entry = snap.tools.setdefault(namespace, {"kv": {}})
             entry.setdefault("hosts", {}).setdefault(iid, {})[key] = json.loads(value)
@@ -153,7 +160,7 @@ def rewrap_snapshot(snap: Snapshot, source: secrets.SecretBox | None, target: se
                     report: list[str]) -> Snapshot:
     """Копия снимка с секретами под ключом target (None - секреты вырезаются)."""
     out = Snapshot(hosts=snap.hosts, commands=snap.commands, toolbar=snap.toolbar, cameras=snap.cameras,
-                   lists=snap.lists)
+                   lists=snap.lists, agents=snap.agents)
     if source is None or target is None:
         out.settings = strip_settings(snap.settings)
         out.web_users = strip_rows(snap.web_users, "password_hash")
@@ -214,6 +221,8 @@ def write_snapshot(db: Database, snap: Snapshot, sections: set[str] | None = Non
         # Хосты - раньше данных инструментов: те ссылаются на них.
         if "hosts" in sections:
             host_tables.write_file_data(db, snap.hosts, report)
+            if snap.agents is not None:
+                agent_tables.write_file_data(conn, snap.agents, report)
         if "commands" in sections:
             # Задачи - раньше панелей: кнопки ссылаются на них.
             task_tables.write_file_data(db, snap.commands, report)
@@ -273,7 +282,8 @@ def _write_tool(db: Database, conn: Any, namespace: str, entry: dict[str, Any], 
             if iid not in known_hosts:
                 skipped += len(values)
                 continue
-            rows.extend((namespace, iid, key, json.dumps(value, ensure_ascii=False), now) for key, value in values.items())
+            rows.extend((namespace, iid, key, json.dumps(value, ensure_ascii=False), now)
+                        for key, value in values.items() if not (namespace == "recovery" and key == "resume"))
         conn.executemany("INSERT INTO host_data(namespace, iid, key, value, updated_at) VALUES(?, ?, ?, ?, ?)", rows)
         if entry.get("schema"):
             prefix = f"t_{namespace}_"

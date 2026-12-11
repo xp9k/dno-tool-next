@@ -352,6 +352,10 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
 
     register_partition_routes(app, runtime, auth, lambda request: client_user(request))
 
+    from core.api.agent_routes import register_agent_routes
+
+    register_agent_routes(app, runtime, auth)
+
     from core.api.daemon_routes import register_daemon_routes
 
     register_daemon_routes(app, runtime, auth)
@@ -596,6 +600,9 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
         listen_port = nodes.get("listen_port", 8801)
         if nodes.get("listen_enabled") and merged.port == listen_port:
             raise Invalid(f"Порт {merged.port} занят приёмом подключений нод (Настройки > Ноды). Выберите другой порт.")
+        agents = runtime.agents.config()
+        if merged.enabled and agents.listen_enabled and merged.port == agents.listen_port:
+            raise Invalid(f"Порт {merged.port} занят сервером агентов хостов. Выберите другой порт.")
         save_web_config(runtime.settings_store, merged)
         sessions = getattr(runtime, "web_sessions", None)
         if sessions is not None:
@@ -688,6 +695,9 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
         web_port = load_web_config(runtime.settings_store).port
         if enabled and port == web_port:
             raise Invalid(f"Порт {web_port} указан в настройках веб-сервера управления. Выберите другой порт.")
+        agents = runtime.agents.config()
+        if enabled and agents.listen_enabled and port == agents.listen_port:
+            raise Invalid(f"Порт {port} занят сервером агентов хостов. Выберите другой порт.")
         if "show_in_tree" in body:
             if not isinstance(body["show_in_tree"], bool):
                 raise Invalid("show_in_tree - логическое значение")
@@ -1681,6 +1691,33 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
         await ws.accept()
         if not token_matches(runtime.token, bearer_token(ws.headers.get("authorization"))):
             await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="unauthorized")
+            return
+        from protocol.recovery import SCREEN_PORT, SCREEN_SOURCE
+        if ws.query_params.get("source") == SCREEN_SOURCE:
+            from core.hosts.partitions.recovery import screen_error, screen_tls
+            from core.nodes.tunnel import relay_tcp
+
+            try:
+                address = str(store.get(ref).get("host") or "")
+                context = await asyncio.to_thread(screen_tls, ref)
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(address, SCREEN_PORT, ssl=context), 6)
+            except NotFound:
+                await ws.close(code=CLOSE_NOT_FOUND, reason="Хост не найден")
+                return
+            except OSError as error:
+                reason = f"{address}:{SCREEN_PORT}: {screen_error(error)}"
+                await ws.close(code=CLOSE_UNAVAILABLE, reason=close_reason(reason))
+                return
+            except ValueError:
+                await ws.close(code=CLOSE_UNAVAILABLE, reason="Проверьте адрес хоста и сертификат экрана")
+                return
+            try:
+                await relay_tcp(ws, reader, writer)
+            finally:
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await ws.close()
             return
         if ws.query_params.get("source") == "veyon" and not is_node_ref(ref):
             await veyon_window_tunnel(ws, ref)

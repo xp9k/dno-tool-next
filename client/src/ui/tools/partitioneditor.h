@@ -10,8 +10,9 @@
 // «Загрузка EFI» открывает окно записей загрузки UEFI хоста (EfiBootDialog).
 // Край раздела на полосе тянется мышью: отпускание добавляет в очередь «Размер и место» (resize).
 // «Восстановить из образа» (RestoreImageDialog) разворачивает раздел образа .dnoimg на выбранный раздел
-// или в свободное место запуском клонирования из образа (/clone/runs, события clone.*): выполняется
-// сразу, как подключение, и только с пустой очередью; в конце разметка читается заново.
+// или в свободное место, а на выбранный диск - диск образа целиком, запуском клонирования из образа
+// (/clone/runs, события clone.*): выполняется сразу, как подключение, и только с пустой очередью; в
+// конце разметка читается заново. «Сохранить в образ» сохраняет выбранный раздел или диск целиком.
 // «Режим обслуживания» перезапускает хост в среду из памяти (агент ядра, action agent_enter): диски там
 // не подключены, поэтому доступны все действия; плашка над панелью показывает режим и возвращает хост
 // в систему (agent_leave). Состояние режима - событие partitions.agent и GET /partitions/agents.
@@ -28,6 +29,7 @@
 #include <QStringList>
 
 class QAction;
+class QMenu;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -63,7 +65,8 @@ public:
     static constexpr int KeyRole = Qt::UserRole + 80;
     static constexpr qint64 Mib = 1024 * 1024;
 
-    PartitionEditorDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr);
+    PartitionEditorDialog(CoreConnection *connection, const QJsonArray &tree, QWidget *parent = nullptr,
+                          bool recoveryOnly = false);
 
     void handleEvent(const QString &type, const QJsonObject &data);
     // Окно внутри другого окна («Диски и резервные копии»): дочерний виджет, кнопки «Закрыть» нет.
@@ -107,10 +110,13 @@ public:
     bool startMount(bool unmount, const QString &device, const QString &point = {}, bool force = false);
     // Восстановление из образа: тело запуска клонирования (RestoreImageDialog::runBody) без run_id.
     bool startRestore(const QJsonObject &body);
-    // Сохранение раздела в образ: файл на компьютере ядра (запуск клонирования save_image).
+    // Сохранение раздела в образ: файл на компьютере ядра (запуск клонирования save_image); ключ
+    // "disk:<путь>" - диск целиком (все разделы и таблица в описании образа).
     bool startSaveImage(const QString &key, const QString &path);
     // Имя файла образа для раздела по умолчанию (хост, устройство и назначение, время).
     QString suggestedImageName(const QJsonObject &part) const;
+    // Имя файла образа диска целиком («хост_sda-disk_дата_время.dnoimg»).
+    QString suggestedDiskImageName(const QJsonObject &disk) const;
 
     // Новый номер раздела очереди (id операции create).
     QString nextId();
@@ -170,10 +176,18 @@ private:
     void newTable();
     void applyQueue();
     void enterAgent();
+    void runRecovery(QAction *item);
+    bool recoveryReady() const;
     void leaveAgent();
     void updateAgentBar();
 
     CoreConnection *m_connection;
+    const bool m_recoveryOnly;
+    // Папка хранилища образов ядра (GET /clone/images/store).
+    QString m_storeDir;
+    QWidget *m_recoveryEntry = nullptr;
+    QPushButton *m_installerScreen = nullptr;
+    void openRecoveryScreen();
     QSettings *m_settings = nullptr;
     QSplitter *m_split = nullptr;
     QSplitter *m_vsplit = nullptr;
@@ -182,6 +196,7 @@ private:
     QLabel *m_title = nullptr;
     QToolBar *m_toolbar = nullptr;
     QToolButton *m_refreshButton = nullptr;
+    QMenu *m_recoveryMenu = nullptr;
     QScrollArea *m_barScroll = nullptr;
     QList<QPair<QAction *, QList<QAction *>>> m_groups;  // кнопки-меню панели и их пункты
     QProgressBar *m_progress = nullptr;

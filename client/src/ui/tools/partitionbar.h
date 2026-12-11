@@ -61,8 +61,10 @@ public:
 
     void setLimits(qint64 total, qint64 minSize, qint64 maxSize, bool movable);
     // Без сигнала (поля окна уже показывают эти значения).
-    void setRange(qint64 before, qint64 size);
-    void setPartition(const QString &fstype, qint64 used, bool created);
+    // Геометрия в МиБ, точный размер для занятости учитывает неполный МиБ на границе раздела.
+    void setRange(qint64 before, qint64 size, qint64 sizeBytes);
+    void setPartition(const QString &fstype, qint64 usedBytes, bool created);
+    QString usageText() const;
     qint64 before() const { return m_before; }
     qint64 size() const { return m_size; }
     qint64 total() const { return m_total; }
@@ -96,7 +98,8 @@ private:
     bool m_movable = false;
     qint64 m_before = 0;
     qint64 m_size = 1;
-    qint64 m_used = -1;
+    qint64 m_sizeBytes = 1024 * 1024;
+    qint64 m_usedBytes = -1;
     QString m_fstype;
     bool m_created = false;
     Part m_drag = None;

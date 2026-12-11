@@ -18,8 +18,10 @@ class QButtonGroup;
 class QCheckBox;
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QRadioButton;
+class QSpinBox;
 class QStackedWidget;
 class QToolButton;
 class QTreeWidget;
@@ -244,6 +246,44 @@ class MigrationWidget;
 
 // Первый шаг при найденных данных прежней версии (dno-tool): перенос отмеченного в базу и удаление
 // отмеченных файлов. Перенос выполняет переход дальше («Далее» или шаг в навигации), сразу и без отмены.
+// Шаг «Агент»: сервер агентов ядра должен принимать подключения до установки (агент регистрируется
+// сразу), здесь его включают и задают порт, адрес ядра и частоту отчётов агентов.
+class WizardAgentPage : public WizardPage
+{
+    Q_OBJECT
+
+public:
+    WizardAgentPage(CoreConnection *connection, QWidget *parent = nullptr);
+    void onEnter(WizardContext &ctx) override;
+    QPair<bool, QString> validate(WizardContext &ctx) override;
+    QString summaryHtml(const WizardContext &ctx) const override;
+    QLabel *statusLabel() const { return m_status; }
+    QPushButton *enableButton() const { return m_enable; }
+    QSpinBox *intervalBox() const { return m_interval; }
+    bool serverRunning() const { return m_running; }
+    // Включить приём агентов с портом, адресом и частотой отчётов полей (PATCH /agents/settings).
+    void enableServer();
+    // Такт отчётов изменён в поле и ещё не сохранён.
+    bool scheduleModified() const;
+
+signals:
+    void stateChanged();
+
+private:
+    void load();
+    void apply(const QJsonObject &document);
+
+    CoreConnection *m_connection;
+    bool m_running = false;
+    QLabel *m_status = nullptr;
+    QPushButton *m_enable = nullptr;
+    QSpinBox *m_port = nullptr;
+    QLineEdit *m_address = nullptr;
+    QSpinBox *m_interval = nullptr;
+    // Сохранённые значения: поля, которые человек правит, перечитывание не перезаписывает.
+    int m_savedInterval = 60;
+};
+
 class WizardMigrationPage : public WizardPage
 {
     Q_OBJECT
@@ -381,6 +421,7 @@ private:
     WizardPreparePage *m_prepare = nullptr;
     WizardPackagesPage *m_packages = nullptr;
     WizardInstallPage *m_install = nullptr;
+    WizardAgentPage *m_agent = nullptr;
     bool m_closing = false;  // ждём конца прерванной установки, затем закрытие
 
     QRadioButton *m_fresh = nullptr;

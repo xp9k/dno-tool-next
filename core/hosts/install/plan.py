@@ -158,8 +158,10 @@ def shrink_choice(disk: dict[str, Any], part: dict[str, Any], need: int, disk_re
     points = list(part.get("mountpoints") or [])
     offline = False
     min_size = int(info.get("min_size") or 0)
-    if not reason and not info.get("shrink"):
-        if points and part.get("fstype") in EXT_FS:
+    # Подключённый ext2/3/4 на лету не уменьшается: установка сама отключает его на время уменьшения.
+    ext_live = bool(points) and part.get("fstype") in EXT_FS
+    if not reason and (not info.get("shrink") or ext_live):
+        if ext_live:
             blocked = [p for p in points if p in LIVE_BLOCKED]
             if blocked:
                 reason = ("Раздел %s (%s) на работающей системе не уменьшить: уменьшите его в режиме обслуживания "

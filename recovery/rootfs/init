@@ -1,0 +1,46 @@
+#!/bin/bash
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 TERM=linux HOME=/root
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+mount -t tmpfs tmpfs /run
+mkdir -p /dev/pts /run/udev /etc/dno-agent /var/log
+mount -t devpts devpts /dev/pts
+hostname recovery
+# Отладка - в последовательный порт (ВМ). На машине без порта его открытие даёт ошибку: тогда вывод
+# отладки уходит в /dev/null, а не на экран.
+if ! { exec 3>/dev/ttyS0 && echo 'DNO Recovery init' >&3; } 2>/dev/null; then
+    exec 3>/dev/null
+fi
+# Первая строка активирует отложенную консоль fbcon до смены шрифта.
+echo "DNO Recovery    |    UEFI    |    Ethernet / USB / NVMe ..."
+/usr/lib/systemd/systemd-udevd --daemon
+udevadm trigger --action=add
+udevadm settle --timeout=15
+width=0 height=0
+if [[ -r /sys/class/graphics/fb0/virtual_size ]]; then
+    IFS=, read -r width height < /sys/class/graphics/fb0/virtual_size
+fi
+size=16
+if ((width >= 1280 && height >= 800)); then size=32x16
+elif ((width >= 1080 && height >= 648)); then size=24x12
+elif ((width >= 800 && height >= 500)); then size=20x10
+fi
+echo "DNO console ${width}x${height}, font $size" >&3
+setfont "/font-$size.psf" 2>&3 || setfont /font-16.psf 2>&3
+printf '\033%%G'
+ip link set lo up
+lsblk >&3 2>&3
+ip link >&3 2>&3
+export TERM=linux
+if [[ -f /vm_check.py ]]; then
+    python3 -B /vm_check.py >&3 2>&1
+    poweroff -f
+fi
+while true; do
+    python3 -B /menu.py 2>>/run/recovery.log 3>&-
+    tail -15 /run/recovery.log >&3
+    sleep 3
+done

@@ -1,0 +1,341 @@
+"""Текстовый интерфейс Recovery. Рисование не требует доступа к содержимому дисков."""
+
+from __future__ import annotations
+
+import curses
+import textwrap
+import time
+from pathlib import Path
+from typing import Any
+
+import agent
+import remote_clone as host
+from core.hosts.partitions.model import size_text
+
+TOOLS = (
+    ("Диски и разделы", "Просмотр разметки, проверка и изменение файловых систем."),
+    ("Загрузка UEFI", "Порядок загрузки, создание, правка и удаление записей UEFI с обзором файлов ESP, "
+                      "следующая загрузка, восстановление записей по файлам EFI."),
+    ("Настройки сети", "Выберите Ethernet и получите адрес по DHCP или задайте IPv4 вручную."),
+    ("Подключить dno-tool", "Понадобятся IPv4 ядра и порт из журнала dno-tool."),
+    ("Установка МОС", "Запуск установщика из памяти: DVD, USB с записанным ISO или файл ISO на разделе."),
+    ("Журнал операций", "События текущего сеанса, этапы операций и ошибки. Новые записи сверху."),
+    ("Образы и копирование", "Восстановление раздела из образа dno-tool по сети и поблочная копия на другой диск."),
+    ("Диагностика SMART", "Состояние накопителя, показатели здоровья и журнал ошибок."),
+    ("Перезагрузка", "Завершить Recovery и перезагрузить компьютер по настройкам UEFI."),
+    ("Выключение", "Завершить Recovery и отключить питание компьютера."),
+)
+
+
+class Back(Exception):
+    """Пользователь отменил ввод."""
+
+
+def network_info() -> tuple[str, str, str, str]:
+    """Адрес активной карты, способ настройки, шлюз и состояние линии."""
+    routes = host.ip_json(["-4", "route", "show", "default"])
+    default = routes[0] if routes else {}
+    cards = [c for c in host.ip_json(["addr", "show"]) if c.get("link_type") == "ether"]
+    cards.sort(key=lambda c: (c.get("operstate") != "UP", c.get("ifname") != agent.active_dev,
+                              c.get("ifname") != default.get("dev")))
+    for card in cards:
+        dev = card["ifname"]
+        for addr in card.get("addr_info", []):
+            if addr.get("family") == "inet" and addr.get("scope") == "global":
+                gateway = next((r.get("gateway", "") for r in routes if r.get("dev") == dev), "")
+                mode = agent.address_mode if agent.active_dev == dev else ""
+                return (f"{addr['local']}/{addr['prefixlen']}", f"{dev}  {mode}".strip(), gateway,
+                        "" if card.get("operstate") == "UP" else "Нет связи по кабелю")
+    if not cards:
+        return "", "", "", "Нет карты Ethernet"
+    return "", cards[0]["ifname"], "", "Настройте сеть (F2)"
+
+
+def hardware() -> tuple[str, list[str]]:
+    """Память и размеры целых физических дисков без запуска blkid."""
+    mem = {s.split(":")[0]: int(s.split()[1]) * 1024 for s in host.read_text("/proc/meminfo").splitlines()
+           if s.startswith(("MemTotal:", "MemAvailable:"))}
+    ram = f"{size_text(mem.get('MemAvailable'))} из {size_text(mem.get('MemTotal'))}"
+    disks = []
+    for disk in sorted(Path("/sys/block").glob("*")):
+        if not (disk / "device").exists() or disk.name.startswith("sr"):
+            continue
+        sectors = host.read_text(str(disk / "size")).strip()
+        if sectors.isdecimal() and int(sectors):
+            disks.append(f"{disk.name:<11} {size_text(int(sectors) * 512)}")
+    return ram, disks
+
+
+def clean(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+class Console:
+    def __init__(self, screen: Any) -> None:
+        self.screen = screen
+        self.selection = 0
+        self.next_refresh = 0.0
+        self.net = ("", "", "", "")
+        self.ram = ""
+        self.drives: list[str] = []
+        self.colors = curses.has_colors() and curses.COLORS >= 8
+        if self.colors:
+            for n, (fg, bg) in enumerate(((0, 6), (7, 4), (6, 0), (2, 0), (3, 0), (7, 0)), 1):
+                curses.init_pair(n, fg, bg)
+        for n, key in enumerate(("title", "bar", "accent", "good", "warn", "bright"), 1):
+            color = curses.color_pair(n) if self.colors else (curses.A_REVERSE if n <= 2 else 0)
+            setattr(self, key, color | (0 if n == 1 else curses.A_BOLD))
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.screen.keypad(True)
+        self.frame()
+
+    def frame(self) -> None:
+        height, width = self.screen.getmaxyx()
+        self.w = min(110, width - 2)
+        self.h = min(34, height)
+        self.left = (width - self.w) // 2
+        self.top = (height - self.h) // 2
+
+    def put(self, y: int, x: int, text: str, style: int = 0, limit: int | None = None) -> None:
+        room = min(self.w - x, limit if limit is not None else self.w)
+        if room < 1 or x < 0 or y < 0 or y >= self.h:
+            return
+        text = str(text).replace("\n", " ").replace("\r", " ").expandtabs(4)
+        if len(text) > room:
+            text = text[:max(0, room - 3)] + "." * min(room, 3)
+        try:
+            self.screen.addstr(self.top + y, self.left + x, text, style)
+        except curses.error:
+            pass  # Размер окна мог измениться между getmaxyx и выводом.
+
+    def line(self, row: int, text: str) -> None:
+        self.put(row, 2, text, self.warn)
+
+    def header(self, title: str) -> None:
+        self.frame()
+        self.screen.erase()
+        self.put(0, 0, " DNO ", self.title)
+        self.put(0, 5, ("  Recovery    /    " + title).ljust(self.w - 5), self.bar)
+        if self.w >= 62:
+            seconds = int(time.monotonic())
+            self.put(0, self.w - 19, f" UEFI   {seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02} ", self.bar)
+
+    def refresh_info(self) -> None:
+        if time.monotonic() >= self.next_refresh:
+            try:
+                self.net = network_info()
+                self.ram, self.drives = hardware()
+            except (OSError, ValueError, host.OpError, KeyError) as error:
+                self.net = ("", "", "", f"Сеть: {error}")
+            self.next_refresh = time.monotonic() + 3
+
+    def dashboard(self, index: int) -> None:
+        self.refresh_info()
+        ip, interface, gateway, error = self.net
+        wide = self.w >= 70 and self.h >= 22
+        split = self.w // 2
+        pad = (self.h - 22) // 3 if wide else 0
+        y = 4 + pad
+        status = agent.status
+        if agent.transfer["active"]:
+            status += f"   принято {size_text(agent.transfer['done'])}"
+        self.put(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
+                 split - 3 if wide else self.w - 4)
+        if wide:
+            self.put(2, split + 3, "IPv4  " + (ip or "нет адреса"), self.good if ip and not error else self.warn)
+            self.put(y, 2, "ИНСТРУМЕНТЫ", self.accent)
+            for row in range(y, self.h - 5):
+                self.put(row, split, "│", self.accent)
+            self.side_panel(y, split + 3, "F4  Журнал сеанса" if agent.status.startswith("dno-tool:")
+                            else "F3  Связь с оператором")
+            y += 1
+        else:
+            self.put(3, 2, ip or error, self.accent)
+        capacity = max(1, self.h - y - 4)
+        offset = 0 if wide else max(0, index - capacity + 1)
+        for i, (name, _) in enumerate(TOOLS):
+            row = y + i - offset + (int(i >= 4) + int(i >= 8) if wide else 0)
+            if row < y or row >= self.h - 4:
+                continue
+            width = (split if wide else self.w) - 4
+            label = f" {(i + 1) % 10}   {name}"
+            self.put(row, 2, label.ljust(width), self.title if i == index else 0, width)
+        self.put(self.h - 4, 1, "─" * (self.w - 2), self.accent)
+        for i, line in enumerate(textwrap.wrap(TOOLS[index][1], max(1, self.w - 4))[:2]):
+            self.put(self.h - 3 + i, 2, line, self.warn if index >= 8 else self.bright)
+        self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    F2  Сеть    F3  Оператор    F4  Журнал".ljust(self.w), self.bar)
+
+    def side_panel(self, y: int, x: int, tip: str) -> None:
+        """Общие сведения справа: сеть, свободная память и накопители."""
+        _, interface, gateway, error = self.net
+        self.put(y, x, "СЕТЬ", self.accent)
+        self.put(y + 1, x, interface or "Ethernet не найден", self.bright)
+        self.put(y + 2, x, "Шлюз  " + (gateway or "нет"))
+        self.put(y + 3, x, error or tip, self.warn if error else 0)
+        self.put(y + 5, x, "СВОБОДНО ОЗУ", self.accent)
+        self.put(y + 6, x, self.ram)
+        self.put(y + 8, x, f"НАКОПИТЕЛИ   {len(self.drives)}", self.accent)
+        slots = self.h - 14 - y
+        for i, label in enumerate(self.drives[:slots]):
+            if i == slots - 1 and len(self.drives) > slots:
+                label = f"Ещё {len(self.drives)-i} в разделе «Диски»"
+            self.put(y + 9 + i, x, label)
+        if not self.drives:
+            self.put(y + 9, x, "Диски не обнаружены", self.warn)
+
+    def operator_view(self) -> int:
+        """Recovery, загруженный оператором: только общие сведения и журнал операций.
+
+        Возвращает 0 - журнал целиком, 1 - переход в обычный режим, 2 - перезагрузка."""
+        self.screen.timeout(1000)
+        while True:
+            self.header("Сеанс оператора")
+            self.refresh_info()
+            ip, _, _, error = self.net
+            wide = self.w >= 70 and self.h >= 22
+            split = self.w // 2 if wide else self.w
+            status = agent.status
+            if agent.transfer["active"]:
+                status += f"   принято {size_text(agent.transfer['done'])}"
+            self.put(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
+                     split - 3 if wide else self.w - 4)
+            if wide:
+                self.put(2, split + 3, "IPv4  " + (ip or "нет адреса"), self.good if ip and not error else self.warn)
+                for row in range(4, self.h - 3):
+                    self.put(row, split, "│", self.accent)
+                self.side_panel(4, split + 3, "Управляет оператор dno-tool")
+                top = 4
+            else:
+                self.put(3, 2, ip or error, self.accent)
+                top = 5
+            width = split - 4
+            self.put(top, 2, "ЖУРНАЛ ОПЕРАЦИЙ", self.accent)
+            rows = max(0, self.h - 3 - top - 1)
+            lines = agent.journal[::-1][:rows] or ["Пусто"]
+            for i, line in enumerate(lines):
+                self.put(top + 1 + i, 2, line, 0, width)
+            self.put(self.h - 2, 2, "Компьютером управляет оператор. Локальные инструменты - F9.", self.warn)
+            self.put(self.h - 1, 0, "  F4  Журнал целиком    F9  Обычный режим    F10  Перезагрузка".ljust(self.w), self.bar)
+            key = self.screen.getch()
+            if key in (curses.KEY_F4, 10, 13, curses.KEY_ENTER):
+                return 0
+            if key == curses.KEY_F9:
+                return 1
+            if key == curses.KEY_F10:
+                return 2
+
+    def choose(self, title: str, options: list[str], main: bool = False, section: str = "", start: int = 0) -> int:
+        index = self.selection if main else min(max(0, start), max(0, len(options) - 1))
+        self.screen.timeout(1000)
+        while True:
+            self.header("Обслуживание" if main else section or TOOLS[self.selection][0])
+            lines = textwrap.wrap(clean(title), max(1, self.w - 5))
+            start = 3 + min(3, len(lines))
+            capacity = max(1, self.h - start - 3)
+            if main:
+                self.dashboard(index)
+            else:
+                for i, line in enumerate(lines[:3]):
+                    self.put(2 + i, 2, line, self.warn if title == "Ошибка" else self.accent)
+                offset = max(0, index - capacity + 1)
+                for i, item in enumerate(options[offset:offset + capacity], offset):
+                    label = f" {i + 1:2}  {item}"
+                    self.put(start + i - offset, 2, label.ljust(self.w - 4), self.title if i == index else 0, self.w - 4)
+                if options:
+                    details = clean(options[index])
+                    if len(options[index]) <= self.w - 9:
+                        details = f"Выбрано   {index + 1} из {len(options)}"
+                    self.put(self.h - 2, 2, details, self.bright)
+                else:
+                    self.put(start, 2, "Нет доступных записей. Нажмите Esc.", self.warn)
+                self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    Esc  Назад    PgUp / PgDn  Страница".ljust(self.w), self.bar)
+            key = self.screen.getch()
+            if key == 27 and not main:
+                return -1
+            if main and key in (curses.KEY_F2, curses.KEY_F3, curses.KEY_F4):
+                index = {curses.KEY_F2: 2, curses.KEY_F3: 3, curses.KEY_F4: 5}[key]
+                key = 10
+            if key in (10, 13, curses.KEY_ENTER) and options:
+                if main:
+                    self.selection = index
+                return index
+            if main and ord("0") <= key <= ord("9"):
+                index = (key - ord("1")) % 10
+            if options and key in (curses.KEY_UP, curses.KEY_DOWN):
+                index = (index + (1 if key == curses.KEY_DOWN else -1)) % len(options)
+            if options and key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+                index = min(len(options) - 1, max(0, index + (capacity if key == curses.KEY_NPAGE else -capacity)))
+
+    def dialog(self, title: str, lines: list[str] | tuple[str, ...], buttons: tuple[str, ...] = ("OK",),
+               default: int = 0, section: str = "") -> int:
+        """Сообщение с кнопками внизу: текст не выбирается, ← → (↑ ↓, Tab) выбирают кнопку, Enter нажимает её.
+
+        Esc - ответ -1. Длинный текст листается PgUp / PgDn, строки «Внимание...» выделены."""
+        index = min(max(0, default), len(buttons) - 1)
+        offset = 0
+        self.screen.timeout(1000)
+        while True:
+            self.header(section or TOOLS[self.selection][0])
+            head = textwrap.wrap(clean(title), max(1, self.w - 5))[:3]
+            for i, line in enumerate(head):
+                self.put(2 + i, 2, line, self.warn if title.startswith("Ошибка") else self.accent)
+            body: list[tuple[str, int]] = []
+            for line in lines:
+                style = self.warn if str(line).startswith("Внимание") else 0
+                body += [(part, style) for part in textwrap.wrap(str(line), max(1, self.w - 6))] or [("", 0)]
+            top = 3 + len(head)
+            capacity = max(1, self.h - top - 5)
+            offset = min(offset, max(0, len(body) - capacity))
+            for i, (line, style) in enumerate(body[offset:offset + capacity]):
+                self.put(top + i, 3, line, style)
+            if len(body) > capacity:
+                self.put(self.h - 4, 3, f"Строки {offset + 1}-{min(len(body), offset + capacity)} из {len(body)},"
+                                        " PgUp / PgDn - листать", self.accent)
+            x = 2
+            for i, text in enumerate(buttons):
+                label = f"[ {text} ]"
+                self.put(self.h - 3, x, label, self.title if i == index else self.bright)
+                x += len(label) + 3
+            self.put(self.h - 1, 0, "  ← →  Кнопка    Enter  Выбрать    Esc  Назад".ljust(self.w), self.bar)
+            key = self.screen.getch()
+            if key == 27:
+                return -1
+            if key in (10, 13, curses.KEY_ENTER):
+                return index
+            if key in (curses.KEY_LEFT, curses.KEY_UP, curses.KEY_BTAB):
+                index = (index - 1) % len(buttons)
+            elif key in (curses.KEY_RIGHT, curses.KEY_DOWN, 9):
+                index = (index + 1) % len(buttons)
+            elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+                offset = max(0, offset + (capacity if key == curses.KEY_NPAGE else -capacity))
+
+    def ask(self, title: str, hints: tuple[str, ...] = (), error: str = "", initial: str = "") -> str:
+        value = initial
+        self.screen.timeout(-1)
+        while True:
+            self.header("Связь с оператором" if hints else "Ввод параметров")
+            row = 2
+            for n, hint in enumerate(hints):
+                for part in textwrap.wrap(hint, max(1, self.w - 4)):
+                    self.put(row, 2, part, self.title if n == 1 else 0)
+                    row += 1
+            row = min(row + 1, self.h - 7)
+            self.put(row, 2, title, self.bright)
+            width = max(1, self.w - 5)
+            self.put(row + 2, 2, (value[-width:] + "_").ljust(width + 1), self.title)
+            self.put(row + 4, 2, error, self.warn)
+            self.put(self.h - 1, 0, "  Enter  Продолжить    Esc  Отмена    Ctrl+U  Очистить".ljust(self.w), self.bar)
+            key = self.screen.get_wch()
+            if key == "\x1b":
+                raise Back
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                return value.strip()
+            if key in ("\b", "\x7f", curses.KEY_BACKSPACE):
+                value = value[:-1]
+            elif key == "\x15":
+                value = ""
+            elif isinstance(key, str) and key.isprintable() and len(value) < 200:
+                value += key

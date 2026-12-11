@@ -136,6 +136,33 @@ StorageTab::StorageTab(CoreConnection *connection, QWidget *parent) : QWidget(pa
     group->setVisible(!paths::isPortable());
     storageNote->setVisible(!paths::isPortable());
 
+    // Хранилище образов разделов: туда по умолчанию сохраняются образы, его список видит консоль DNO Recovery.
+    auto *images = new QGroupBox(QStringLiteral("Хранилище образов разделов"));
+    auto *imagesLayout = new QVBoxLayout(images);
+    auto *imagesRow = new QHBoxLayout;
+    m_imageDir = new QLineEdit;
+    m_imageDir->setObjectName(QStringLiteral("imageStoreDir"));
+    auto *imagesBrowse = new QPushButton(QStringLiteral("Обзор…"));
+    m_imageSave = new QPushButton(QStringLiteral("Сохранить"));
+    imagesRow->addWidget(m_imageDir, 1);
+    imagesRow->addWidget(imagesBrowse);
+    imagesRow->addWidget(m_imageSave);
+    imagesLayout->addLayout(imagesRow);
+    m_imageNote = note(QString());
+    imagesLayout->addWidget(m_imageNote);
+    layout->addWidget(images);
+    connect(imagesBrowse, &QPushButton::clicked, this, [this] {
+        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Папка хранилища образов"),
+                                                              m_imageDir->text().isEmpty() ? m_imageDir->placeholderText()
+                                                                                           : m_imageDir->text());
+        if (!dir.isEmpty())
+            m_imageDir->setText(QDir::toNativeSeparators(dir));
+    });
+    connect(m_imageSave, &QPushButton::clicked, this, &StorageTab::saveImageDir);
+    imagesBrowse->setEnabled(m_connection->canManageMachine());
+    m_imageDir->setReadOnly(!m_connection->canManageMachine());
+    m_imageSave->setEnabled(m_connection->canManageMachine());
+
     auto *transfer = new QGroupBox(QStringLiteral("Экспорт и импорт"));
     auto *transferLayout = new QHBoxLayout(transfer);
     auto *exportButton = new QPushButton(QStringLiteral("Экспорт…"));
@@ -163,8 +190,44 @@ StorageTab::StorageTab(CoreConnection *connection, QWidget *parent) : QWidget(pa
     reload();
 }
 
+void StorageTab::reloadImageDir()
+{
+    m_connection->get(QStringLiteral("/settings"), this, [this](const ApiResult &result) {
+        if (result.ok) {
+            m_imageDir->setText(result.object().value(QStringLiteral("images")).toObject()
+                                    .value(QStringLiteral("directory")).toString());
+        }
+    });
+    m_connection->request("GET", QStringLiteral("/clone/images/store"), QJsonValue(),
+                          {{QStringLiteral("items"), QStringLiteral("false")}}, this, [this](const ApiResult &result) {
+        if (!result.ok)
+            return;
+        const QString dir = QDir::toNativeSeparators(result.object().value(QStringLiteral("directory")).toString());
+        if (m_imageDir->text().isEmpty())
+            m_imageDir->setPlaceholderText(dir);
+        m_imageNote->setText(QStringLiteral("Сейчас: %1. Пустое поле - папка images в каталоге данных ядра. Окна "
+                                            "сохраняют образы сюда по умолчанию, консоль DNO Recovery на хосте "
+                                            "показывает образы этой папки и вложенных папок.%2")
+                                 .arg(dir, m_connection->canManageMachine()
+                                               ? QString()
+                                               : QStringLiteral(" Менять папку может только администратор.")));
+    });
+}
+
+void StorageTab::saveImageDir()
+{
+    const QJsonObject body{{QStringLiteral("images"),
+                            QJsonObject{{QStringLiteral("directory"), m_imageDir->text().trimmed()}}}};
+    m_connection->request("PATCH", QStringLiteral("/settings"), body, {}, this, [this](const ApiResult &result) {
+        showStatus(result.ok ? QStringLiteral("Папка хранилища образов сохранена") : result.message, !result.ok);
+        if (result.ok)
+            reloadImageDir();
+    });
+}
+
 void StorageTab::reload()
 {
+    reloadImageDir();
     m_connection->get(QStringLiteral("/storage"), this, [this](const ApiResult &result) {
         if (!result.ok) {
             showStatus(result.message, true);

@@ -581,19 +581,31 @@ void PartitionRangeWidget::setLimits(qint64 total, qint64 minSize, qint64 maxSiz
     update();
 }
 
-void PartitionRangeWidget::setRange(qint64 before, qint64 size)
+void PartitionRangeWidget::setRange(qint64 before, qint64 size, qint64 sizeBytes)
 {
     m_before = std::clamp<qint64>(before, 0, m_total);
     m_size = std::clamp<qint64>(size, 0, m_total - m_before);
+    m_sizeBytes = sizeBytes;
     update();
 }
 
-void PartitionRangeWidget::setPartition(const QString &fstype, qint64 used, bool created)
+void PartitionRangeWidget::setPartition(const QString &fstype, qint64 usedBytes, bool created)
 {
     m_fstype = fstype;
-    m_used = used;
+    m_usedBytes = usedBytes;
     m_created = created;
     update();
+}
+
+QString PartitionRangeWidget::usageText() const
+{
+    if (m_created)
+        return {};
+    if (m_usedBytes < 0 || m_sizeBytes <= 0)
+        return QStringLiteral("Нет данных о занятом месте");
+    const double percent = 100.0 * m_usedBytes / m_sizeBytes;
+    const QString share = percent > 0 && percent < 0.1 ? QStringLiteral("< 0,1") : QLocale().toString(percent, 'f', 1);
+    return QStringLiteral("Занято %1 из %2 (%3 %)").arg(sizeText(m_usedBytes), sizeText(m_sizeBytes), share);
 }
 
 QSize PartitionRangeWidget::sizeHint() const
@@ -661,9 +673,7 @@ void PartitionRangeWidget::apply(qint64 before, qint64 size)
         size = m_total - before;
     if (before == m_before && size == m_size)
         return;
-    m_before = before;
-    m_size = size;
-    update();
+    setRange(before, size, size * PartitionBarWidget::Align);
     emit rangeChanged(m_before, m_size);
 }
 
@@ -680,13 +690,25 @@ void PartitionRangeWidget::paintEvent(QPaintEvent *)
     painter.setPen(mix(text, base, 0.55));
     painter.drawRect(bar.adjusted(0, 0, -1, -1));
     const QRect rect = partitionRect();
+    const bool known = !m_created && m_usedBytes >= 0 && m_sizeBytes > 0;
+    const QColor color = PartitionBarWidget::fsColor(m_fstype);
     const QColor fill = m_created ? mix(QColor(0x3c, 0xb3, 0x71), base, 0.15)
-                                  : mix(PartitionBarWidget::fsColor(m_fstype), base, 0.2);
+                                  : mix(color, base, known ? 0.65 : 0.2);
     painter.fillRect(rect, fill);
-    if (m_used >= 0 && m_size > 0) {
-        QRect used = rect;
-        used.setWidth(int(rect.width() * std::clamp(double(m_used) / double(m_size), 0.0, 1.0)));
-        painter.fillRect(used, mix(fill, text, 0.3));
+    QRect labelArea = rect;
+    QColor labelBackground = fill;
+    if (known) {
+        const double share = std::clamp(double(m_usedBytes) / m_sizeBytes, 0.0, 1.0);
+        const int width = qRound(rect.width() * share);
+        const QColor occupied = color.darker(125);
+        painter.fillRect(rect.left(), rect.top(), width, rect.height(), occupied);
+        // Подпись целиком на одном фоне, даже если граница проходит через середину.
+        if (width > rect.width() / 2) {
+            labelArea.setWidth(width);
+            labelBackground = occupied;
+        } else {
+            labelArea.setLeft(rect.left() + width);
+        }
     }
     painter.setPen(QPen(highlight, hasFocus() ? 2 : 1));
     painter.drawRect(rect.adjusted(0, 0, -1, -1));
@@ -701,10 +723,10 @@ void PartitionRangeWidget::paintEvent(QPaintEvent *)
         handle(rect.left(), m_drag == LeftEdge);
     if (m_minSize < m_maxSize)
         handle(rect.left() + rect.width() - 1, m_drag == RightEdge);
-    const QString label = sizeText(m_size * PartitionBarWidget::Align);
-    const QRect inner = rect.adjusted(6, 0, -6, 0);
+    const QString label = sizeText(m_sizeBytes);
+    const QRect inner = labelArea.adjusted(6, 0, -6, 0);
     if (inner.width() > fontMetrics().horizontalAdvance(label)) {
-        painter.setPen(textOn(fill.darker(118)));
+        painter.setPen(textOn(labelBackground));
         painter.drawText(inner, Qt::AlignCenter, label);
     }
     // Подписи места до и после раздела.
@@ -762,7 +784,7 @@ void PartitionRangeWidget::mouseMoveEvent(QMouseEvent *event)
     }
     QToolTip::showText(event->globalPosition().toPoint(),
                        QStringLiteral("Размер: %1\nСвободно перед: %2\nСвободно после: %3")
-                           .arg(sizeText(m_size * PartitionBarWidget::Align), sizeText(m_before * PartitionBarWidget::Align),
+                           .arg(sizeText(m_sizeBytes), sizeText(m_before * PartitionBarWidget::Align),
                                 sizeText((m_total - m_before - m_size) * PartitionBarWidget::Align)),
                        this);
 }

@@ -1808,12 +1808,15 @@ def part_type(table, kind):
     return types.get(kind, types["linux"])
 
 
-def partition_line(table, sector, start, size, kind, name):
-    """Строка sfdisk для нового раздела (start и size в байтах)."""
+def partition_line(table, sector, start, size, kind, name, partuuid=""):
+    """Строка sfdisk для нового раздела (start и size в байтах); partuuid - PARTUUID раздела GPT
+    (раздел из образа получает PARTUUID раздела образа: на него может ссылаться загрузчик)."""
     line = "start=%d, size=%d, type=%s" % (start // sector, size // sector, part_type(table, kind))
     name = re.sub(r"[\"',\\]", "", str(name or ""))[:36]
     if table == "gpt" and name:
         line += ', name="%s"' % name
+    if table == "gpt" and UUID_RE.match(str(partuuid or "")):
+        line += ", uuid=%s" % str(partuuid).upper()
     return line
 
 
@@ -1901,6 +1904,8 @@ def prepare(params):
                 commands += shrink_btrfs(step, no_tell, dry, ctx)
             elif kind == "shrink_ext":
                 commands += shrink_ext(step, no_tell, dry, ctx)
+            elif kind == "layout":
+                commands += disk_layout(step, dry, ctx, rows)
             elif kind == "merge":
                 # Файлы допишутся в существующую ФС: раздел не трогается, только проверяется.
                 device = step["device"]
@@ -1926,7 +1931,8 @@ def prepare(params):
                         rows[step["key"]] = info
                     continue
                 swap = is_true(step.get("swap"))
-                keep = (step.get("old_uuid") or "") if is_true(step.get("keep_uuid")) else ""
+                # fs_uuid - UUID раздела образа (восстановление), иначе прежний UUID заменяемого раздела.
+                keep = step.get("fs_uuid") or ((step.get("old_uuid") or "") if is_true(step.get("keep_uuid")) else "")
                 mk = mkfs_command(device or "<новый раздел>", step.get("fstype") or "", step.get("label") or "",
                                   as_int(step.get("size")), swap, keep)
                 commands.append(" ".join(mk))
@@ -1943,6 +1949,8 @@ def prepare(params):
     except Exception:
         if not dry:
             rollback(created, no_tell)
+            if ctx.get("layout_backup"):
+                ctx["notes"].append(restore_layout(ctx["layout_backup"]))
             # Очищенные разделы с резервной копией возвращаются как были (и подключаются обратно).
             restored = set()
             for item in wiped:
@@ -1967,6 +1975,122 @@ def prepare(params):
         raise
     return {"op": op, "rows": rows, "commands": commands, "dry_run": dry, "notes": ctx["notes"],
             "remount": ctx["remount"]}
+
+
+DOS_TYPE_RE = re.compile(r"^(0x)?[0-9A-Fa-f]{1,2}$")
+DOS_ID_RE = re.compile(r"^0x[0-9A-Fa-f]{8}$")
+
+
+def layout_script(disk, table, sector, label_id, partitions):
+    """Скрипт sfdisk всей таблицы: вид, идентификатор диска и разделы с номерами, местами, типами,
+    PARTUUID и именами (start и size в байтах, кратны сектору)."""
+    if table not in ("gpt", "dos"):
+        raise OpError("Неизвестный вид таблицы разделов: %s" % table)
+    lines = ["label: %s" % table]
+    label_id = str(label_id or "")
+    if (table == "gpt" and UUID_RE.match(label_id)) or (table == "dos" and DOS_ID_RE.match(label_id)):
+        lines.append("label-id: %s" % (label_id.upper() if table == "gpt" else label_id.lower()))
+    for item in sorted(partitions, key=lambda p: as_int(p.get("number"))):
+        number, start, size = as_int(item.get("number")), as_int(item.get("start")), as_int(item.get("size"))
+        if number < 1 or start <= 0 or size <= 0 or start % sector or size % sector:
+            raise OpError("Раздел %d образа не ложится на секторы диска %s" % (number, disk))
+        kind = str(item.get("type") or "")
+        if table == "gpt" and not UUID_RE.match(kind) or table == "dos" and not DOS_TYPE_RE.match(kind):
+            kind = "linux"
+        else:
+            kind = "raw:" + kind
+        line = partition_line(table, sector, start, size, kind, item.get("name"), item.get("partuuid") or "")
+        if table == "dos" and is_true(item.get("bootable")):
+            line += ", bootable"
+        lines.append("%s : %s" % (partition_path(disk, number), line))
+    return "\n".join(lines) + "\n"
+
+
+def disk_layout(step, dry, ctx, rows):
+    """Весь диск заново (восстановление диска из образа): таблица разделов одной командой sfdisk, затем
+    файловые системы и подкачка с UUID образа; разделы образов и пустые разделы только очищаются от
+    подписей (образ пишется при приёме). Прежняя таблица сохраняется (sfdisk --dump) и при сбое
+    разметки возвращается (restore_layout). Разделы диска не должны быть смонтированы."""
+    disk = step["disk"]
+    table = step.get("table") or "gpt"
+    parts = [p for p in step.get("partitions") or [] if isinstance(p, dict)]
+    if not parts:
+        raise OpError("В образе нет разделов для %s" % disk)
+    sector, current = sector_of(disk)
+    script = layout_script(disk, table, sector, step.get("label_id"), parts)
+    commands = ["sfdisk %s <<< '%s'" % (disk, script.strip().replace("\n", "; "))]
+    for item in parts:
+        device = partition_path(disk, as_int(item.get("number")))
+        if not item.get("key") or is_true(item.get("image")):
+            commands.append("wipefs -a %s" % device)
+        else:
+            commands.append(" ".join(mkfs_command(device, item.get("fstype") or "", item.get("label") or "",
+                                                  as_int(item.get("size")), is_true(item.get("swap")),
+                                                  item.get("fs_uuid") or "")))
+    if not node_majmin(disk):
+        raise OpError("Нет диска %s" % disk)
+    busy = [device_busy(p["node"]) for p in (current or {}).get("partitions") or [] if p.get("node")]
+    busy = [text for text in busy if text and not text.startswith("Нет устройства")]
+    if sys_holders(disk):
+        busy.append("Диск %s используется (device-mapper)" % disk)
+    if busy:
+        raise OpError("; ".join(busy))
+    if dry:
+        return commands
+    if current:
+        dump = run(["sfdisk", "--dump", disk], timeout=60).stdout
+        directory = backup_dir(ctx["op"])
+        os.makedirs(directory, 0o700, exist_ok=True)
+        with open(posixpath.join(directory, "table-%s.sfdisk" % re.sub(r"[^0-9A-Za-z]", "_", disk)), "w") as handle:
+            handle.write(dump)
+        ctx["layout_backup"] = {"disk": disk, "dump": dump}
+    else:
+        ctx["layout_backup"] = {"disk": disk, "dump": ""}
+    phase("Новая таблица разделов %s" % disk)
+    with DiskLock(disk):
+        run(["sfdisk", "--quiet", disk], stdin=script, timeout=120)
+        run(["partx", "-u", disk], timeout=60, check=False)
+    settle()
+    for item in parts:
+        number = as_int(item.get("number"))
+        device = partition_path(disk, number)
+        if not wait_node(device):
+            run(["partx", "-a", "--nr", str(number), disk], timeout=60, check=False)
+            settle()
+            if not wait_node(device):
+                raise OpError("Ядро не увидело новый раздел %s" % device)
+        if not item.get("key") or is_true(item.get("image")):
+            # Старые подписи на месте нового раздела: пустой раздел не должен выглядеть прежней ФС.
+            run(["wipefs", "-a", device], timeout=120, check=False)
+        else:
+            phase("Файловая система на %s" % device)
+            run(mkfs_command(device, item.get("fstype") or "", item.get("label") or "", as_int(item.get("size")),
+                             is_true(item.get("swap")), item.get("fs_uuid") or ""), timeout=1800)
+    settle()
+    for item in parts:
+        if not item.get("key"):
+            continue
+        number = as_int(item.get("number"))
+        info = blkid(partition_path(disk, number))
+        # Раздел не «создан» операцией: при сбое приёма он только очищается, таблица остаётся как в образе.
+        info.update(created=False, disk=disk, number=number, image=is_true(item.get("image")))
+        rows[item["key"]] = info
+    return commands
+
+
+def restore_layout(backup):
+    """Вернуть прежнюю таблицу разделов диска после сбоя разметки (disk_layout); ответ - заметка."""
+    disk = backup["disk"]
+    with DiskLock(disk):
+        if backup.get("dump"):
+            result = run(["sfdisk", "--quiet", "--no-reread", disk], stdin=backup["dump"], timeout=120, check=False)
+        else:
+            result = run(["wipefs", "-a", disk], timeout=120, check=False)
+        run(["partx", "-u", disk], timeout=60, check=False)
+    settle()
+    if result.returncode != 0:
+        return "Прежняя таблица разделов %s не возвращена: %s" % (disk, (result.stderr or "").strip())
+    return "Возвращена прежняя таблица разделов %s" % disk
 
 
 def size_small(device, dry):
@@ -2013,7 +2137,7 @@ def make_partition(step, no_tell, dry, created, wiped, ctx=None):
         sector, table = check_region(disk, start, size)
         label = table["label"] if table else "gpt"
         before = set(p["number"] for p in (table or {}).get("partitions") or [])
-        line = partition_line(label, sector, start, size, kind, step.get("name"))
+        line = partition_line(label, sector, start, size, kind, step.get("name"), step.get("partuuid") or "")
         commands.append("sfdisk --append %s <<< '%s'" % (disk, line))
         run(sfdisk_base(no_tell) + ["--quiet", "--append", disk], stdin=line + "\n", timeout=120)
         after = sfdisk_table(disk)
@@ -3367,6 +3491,12 @@ def update_target_fstab(text, replace, append, swaps, resolve=None):
         if item.get("fstype") == "btrfs" and compress and COMPRESS_RE.match(compress):
             options += "," + compress
         line = "UUID=%s %s %s %s %s\n" % (item["uuid"], mount, item.get("fstype"), options, tail)
+        own = "UUID=" + str(item.get("uuid") or "").lower()
+        if any(fstab_line_file(text_line) == mount and fstab_norm_line(text_line) == own for text_line in lines):
+            # Строка уже ведёт на этот раздел (раздел из образа получил прежний UUID): править нечего.
+            item["bound"] = mount
+            mounts.add(mount)
+            continue
         if mount in mounts:
             _same, stale = stale_lines(mount)
             if not stale:
@@ -3380,6 +3510,8 @@ def update_target_fstab(text, replace, append, swaps, resolve=None):
         item["bound"] = mount
         mounts.add(mount)
     for item in swaps or []:
+        if any(fstab_norm_line(text_line) == "UUID=" + str(item.get("uuid") or "").lower() for text_line in lines):
+            continue
         lines.append("UUID=%s none swap defaults,nofail 0 0\n" % item["uuid"])
     return "".join(lines), warnings
 
@@ -3491,7 +3623,8 @@ def save_fstab(op, original, text, prefix="dno-clone", path="/etc/fstab"):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(original)
         raise OpError("Новый fstab не прошёл проверку, прежний восстановлен: %s" % message)
-    run(["systemctl", "daemon-reload"], timeout=60, check=False)
+    if path == "/etc/fstab":
+        run(["systemctl", "daemon-reload"], timeout=60, check=False)
 
 
 def mark_fstab_failed(op, wiped):
@@ -5071,6 +5204,40 @@ EDIT_STEPS = {
 }
 
 
+def edit_released(step, ctx, dry, handler):
+    """Шаг очереди; смонтированный раздел шага (step["release"] - его точки при анализе) отключается
+    на время шага: сеансы, службы пользователей и программы на нём завершаются, после шага (и при
+    сбое) точки подключаются обратно. Удалённый раздел и ФС без прежней строки /etc/fstab
+    (новый UUID) не подключаются."""
+    points = [str(p) for p in step.get("release") or [] if str(p).startswith("/")]
+    if not points:
+        handler(step, ctx, dry)
+        return
+    device = str(step.get("device") or "")
+    if not node_majmin(device):
+        raise OpError("Нет устройства %s" % device)
+    live = {"notes": ctx["notes"], "remount": []}
+    ctx["commands"].extend(unmount_live(device, points, dry, live))
+    if dry:
+        handler(step, ctx, dry)
+        return
+    done = False
+    try:
+        handler(step, ctx, dry)
+        done = True
+    finally:
+        back = [] if done and (step.get("do") == "delete" or (step.get("do") == "format" and not step.get("keep_uuid"))) \
+            else points
+        again = sorted(set(back) | set(live["remount"]), key=lambda t: (t.count("/"), t))
+        if again:
+            phase("Подключение %s" % ", ".join(again))
+            ctx["notes"].extend(remount_points(again, device if not done or step.get("do") != "delete" else ""))
+        elif done:
+            ctx["notes"].append("%s отключён: раздел %s" % (", ".join(points), "удалён" if step.get("do") == "delete"
+                                                               else "получил новую ФС без строки /etc/fstab"))
+        restore_display(ctx["notes"])
+
+
 def part_apply(params):
     """Очередь операций редактора разделов; ответ - выполненные шаги, команды и заметки."""
     op = check_op(params.get("op"))
@@ -5088,7 +5255,7 @@ def part_apply(params):
                 raise OpError("Неизвестная операция: %s" % step.get("do"))
             step_mark(index, "running", step.get("text") or "")
             try:
-                handler(step, ctx, dry)
+                edit_released(step, ctx, dry, handler)
             except OpError as error:
                 step_mark(index, "failed", str(error))
                 raise
@@ -5951,7 +6118,11 @@ class SystemFstab:
             text = " ".join((result.stderr or result.stdout or "").strip().splitlines()[-2:])
             if text and text not in errors:
                 errors.append(text)
-        kernel = run(["dmesg"], timeout=30, check=False).stdout or ""
+        # Сообщения ядра - только пояснение: без dmesg причина отказа mount не должна теряться.
+        try:
+            kernel = run(["dmesg"], timeout=30, check=False).stdout or ""
+        except OpError:
+            kernel = ""
         lines = [l.strip() for l in kernel.splitlines() if re.search(r"EXT4|XFS|BTRFS|VFS|mount", l, re.I)]
         self.error = "UUID=%s (%s%s): %s%s" % (
             root["uuid"], root.get("fstype") or "?", ", устройство " + device if device else ", устройства нет",
@@ -5964,8 +6135,12 @@ class SystemFstab:
 
 
 def system_fstab_text():
-    with SystemFstab() as path:
-        return read_text(path) if path else ""
+    """Текст /etc/fstab системы; пусто, если его не прочитать: разметка видна и без него."""
+    try:
+        with SystemFstab() as path:
+            return read_text(path) if path else ""
+    except OpError:
+        return ""
 
 
 def ip_json(args):
@@ -6450,7 +6625,7 @@ def agent_leave():
 
 def agent_status():
     mark = (read_json(AGENT_MARK) or None) if os.path.exists(AGENT_MARK) else None
-    return {"agent": mark, "boot_id": boot_id()}
+    return {"agent": mark, "boot_id": boot_id(), "machine_id": read_text("/etc/machine-id").strip()}
 
 
 def agent_crash():
@@ -6537,7 +6712,8 @@ def agent_cleanup(params):
 # --- Установка системы с образа ISO ------------------------------------------------------------
 # Образ ISO целиком пишется в раздел хоста (install-write), ядро и initrd установщика копируются с него
 # в /boot, одноразовый пункт GRUB грузит их с корнем установщика на этом разделе (root=live:UUID=...).
-# Дальше установку ведёт человек через VNC установщика (inst.vnc), хост выходит в сеть тем же адресом.
+# Дальше установку ведёт человек через экран установщика (TLS на INSTALL_SCREEN_PORT, только для ядра),
+# хост выходит в сеть тем же адресом.
 
 INSTALL_TAG = "dno-install"
 INSTALL_GRUB_ID = "dno-install-"
@@ -6621,8 +6797,234 @@ ExecStop=/etc/dno-install-log.sh final
 TimeoutStopSec=30
 """
 INSTALL_LOG_PASSES = 12
+# Одни команды для мастера ISO и сетевой загрузки Recovery. Проверку связи
+# выбирает вызывающая сторона: шлюз в мастере, HTTPS-источник в Recovery.
+# Карта установщика - по MAC из BOOTIF= (имя у неё обычное, как в установленной системе).
+INSTALL_NETWORK_FIX = """install_dev() {
+    mac=$(tr ' ' '\\n' < /proc/cmdline | sed -n 's/^BOOTIF=01-//p' | head -n 1 | tr 'A-F-' 'a-f:')
+    [ -n "$mac" ] || return 1
+    for f in /sys/class/net/*; do
+        [ "$(cat "$f/address" 2>/dev/null)" = "$mac" ] && { echo "${f##*/}"; return 0; }
+    done
+    return 1
+}
+install_network_fix() {
+    dev=$(install_dev) || return 1
+    case "$1" in
+        dev) echo "$dev" ;;
+        offload) ethtool -K "$dev" rx off tx off sg off tso off gso off gro off ;;
+        restart) ip link set "$dev" down; sleep 2; ip link set "$dev" up ;;
+        *) return 2 ;;
+    esac
+}
+"""
+# Экран установщика без пароля VNC (оба способа установки: раздел хоста и DNO Recovery). Xvnc слушает
+# только локальный сокет, dno-screen.py принимает ядро dno-tool на INSTALL_SCREEN_PORT по TLS 1.3 с
+# проверкой обоих сертификатов. Файлы - в корне initramfs: dno-agent.pem (ключ и сертификат экрана),
+# dno-core.der (сертификат ядра); INSTALL_SCREEN_SETUP в хуке pre-pivot ставит службы в /run/systemd/system.
+INSTALL_SCREEN_PORT = 8811
+INSTALL_SCREEN_HOOKS = ("lib/dracut/hooks/pre-pivot/80-dno-screen.sh", "var/lib/dracut/hooks/pre-pivot/80-dno-screen.sh")
+INSTALL_SCREEN_HOOK_SCRIPT = """# dno-tool: installer screen over TLS
+if [ -x /dno-screen-setup ] && ! [ -e /run/dno-screen/setup.done ]; then
+    if /dno-screen-setup; then
+        : > /run/dno-screen/setup.done
+        echo "dno-tool: installer screen on TCP 8811 (TLS)" > /dev/kmsg
+    else
+        echo "dno-tool: installer screen setup failed" > /dev/kmsg
+    fi
+fi
+"""
+INSTALL_SCREEN_SETUP = """#!/bin/sh
+# dno-tool: installer screen over TLS. Xvnc listens on a local socket only, dno-screen.py accepts the
+# dno-tool core on TCP 8811 (TLS 1.3, both certificates checked), no VNC password.
+set -eu
+dir=/run/dno-screen
+units=/run/systemd/system
+umask 077
+mkdir -p "$dir"
+for f in dno-agent.pem dno-core.der dno-screen.py dno-url dno.crt dno-fix.sh; do
+    if [ -e "/$f" ]; then cp "/$f" "$dir/"; fi
+done
+umask 022
+mkdir -p "$units/anaconda.service.d"
+# No PrivateNetwork: Anaconda %post scripts run in a chroot of the new system and reach X only through the
+# abstract socket @/tmp/.X11-unix/X1, which belongs to the network namespace. TCP stays closed by -nolisten tcp
+# and -rfbport -1, RFB goes through the 0600 Unix socket.
+cat >"$units/dno-xvnc.service" <<'EOF'
+[Unit]
+Description=dno-tool installer Xvnc
+[Service]
+ExecStart=/usr/bin/Xvnc :1 -nolisten tcp -localhost yes -rfbport -1 -rfbunixpath /run/dno-screen/rfb -rfbunixmode 0600 -SecurityTypes None -geometry 1280x800 -AcceptSetDesktopSize=1 -depth 24 -AlwaysShared -noreset
+ExecStartPost=/bin/sh -c 'until test -S /tmp/.X11-unix/X1 && test -S /run/dno-screen/rfb; do sleep 0.2; done'
+TimeoutStartSec=30
+EOF
+# With DISPLAY set Anaconda does not start a window manager; Openbox maximizes the installer
+# and follows Xvnc size changes.
+cat >"$units/dno-openbox.service" <<'EOF'
+[Unit]
+Description=dno-tool installer window manager
+Requires=dno-xvnc.service
+After=dno-xvnc.service
+[Service]
+Environment=DISPLAY=:1 HOME=/root LC_ALL=C
+ExecStart=/usr/bin/openbox --sm-disable
+ExecStartPost=/bin/sh -c 'until /usr/bin/xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id"; do sleep 0.1; done'
+TimeoutStartSec=10
+Restart=on-failure
+RestartSec=2
+EOF
+cat >"$units/dno-screen.service" <<'EOF'
+[Unit]
+Description=dno-tool installer screen (TLS)
+Requires=dno-xvnc.service
+After=dno-xvnc.service
+[Service]
+ExecStart=/usr/bin/python3 -I /run/dno-screen/dno-screen.py
+Restart=on-failure
+RestartSec=3
+EOF
+cat >"$units/anaconda.service.d/dno-screen.conf" <<'EOF'
+[Unit]
+Requires=dno-xvnc.service
+Wants=dno-screen.service dno-openbox.service
+After=dno-xvnc.service dno-openbox.service
+[Service]
+Environment=DISPLAY=:1
+EOF
+"""
+INSTALL_SCREEN_SOURCE = r'''"""Экран установщика: TLS на 8811 к локальному сокету Xvnc. Выполняется в установщике (Python 3.8 и новее)."""
+
+import asyncio
+import ssl
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path("/run/dno-screen")
+
+
+async def copy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Передать поток до отключения одной из сторон."""
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
+
+
+async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Только после проверки сертификата ядра открыть локальный сокет Xvnc."""
+    try:
+        local, display = await asyncio.open_unix_connection(str(ROOT / "rfb"))
+        tasks = [asyncio.create_task(copy(reader, display)), asyncio.create_task(copy(local, writer))]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            display.close()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        writer.close()
+
+
+def screen_context() -> ssl.SSLContext:
+    """Доверять только сертификату ядра dno-tool."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_verify_locations(cadata=(ROOT / "dno-core.der").read_bytes())
+    context.load_cert_chain(str(ROOT / "dno-agent.pem"))
+    return context
+
+
+def report(stage: str) -> bool:
+    """Проверить связь с тем же HTTPS-источником, который отдал LiveOS."""
+    try:
+        url = (ROOT / "dno-url").read_text("ascii")
+        context = ssl.create_default_context(cafile=str(ROOT / "dno.crt"))
+        with urllib.request.urlopen(url + "stage/" + stage, context=context, timeout=3) as response:
+            return response.status == 204
+    except (OSError, ValueError):
+        return False
+
+
+def install_card() -> bool:
+    """Карта установщика задана MAC в BOOTIF= (по нему её находит dno-fix.sh)."""
+    try:
+        return "BOOTIF=" in Path("/proc/cmdline").read_text()
+    except OSError:
+        return False
+
+
+def prepare_network() -> None:
+    """После запуска Anaconda интерфейс может потерять связь, сохранив адрес и carrier. Проверка идёт через
+    HTTPS-источник Recovery; у установщика с раздела хоста его нет, связь там проверяет журнал установщика."""
+    if not (ROOT / "dno-url").is_file():
+        return
+    marker = ROOT / "network-checked"
+    if marker.exists():
+        return
+    marker.touch()
+    report("desktop")
+    # Не открывать экран на коротком промежутке между dracut и сменой профиля сети.
+    time.sleep(12)
+    if report("network") or not install_card():
+        return
+    fix = ["/bin/sh", str(ROOT / "dno-fix.sh")]
+    subprocess.run([*fix, "offload"], check=False)
+    time.sleep(2)
+    if report("network"):
+        return
+    print("LiveOS: no response from ISO source, restarting the network card once", flush=True)
+    subprocess.run([*fix, "restart"], check=False)
+    for _ in range(5):
+        time.sleep(2)
+        if report("restored"):
+            break
+
+
+async def main() -> None:
+    """Принять соединения ядра."""
+    server = await asyncio.start_server(relay, "0.0.0.0", 8811, ssl=screen_context(), ssl_handshake_timeout=6)
+    async with server:
+        await asyncio.get_running_loop().run_in_executor(None, report, "listening")
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    prepare_network()
+    asyncio.run(main())
+'''
+INSTALL_SCREEN_PEM_RE = re.compile(r"^-----BEGIN PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END PRIVATE KEY-----\n"
+                                   r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n$")
+
+
+def install_screen_files(screen):
+    """Файлы экрана установщика для initramfs: {путь: (содержимое, права)}; screen - {key: PEM ключа и
+    сертификата экрана, core: сертификат ядра base64 DER} от ядра."""
+    if not isinstance(screen, dict):
+        raise OpError("Нет ключей экрана установщика: обновите ядро dno-tool")
+    pem = str(screen.get("key") or "")
+    if len(pem) > 8192 or not INSTALL_SCREEN_PEM_RE.match(pem):
+        raise OpError("Неверный ключ экрана установщика")
+    try:
+        core = base64.b64decode(str(screen.get("core") or ""), validate=True)
+    except (ValueError, TypeError):
+        raise OpError("Неверный сертификат ядра для экрана установщика")
+    if not 0 < len(core) <= 4096:
+        raise OpError("Неверный сертификат ядра для экрана установщика")
+    files = {"dno-screen-setup": (INSTALL_SCREEN_SETUP.encode("ascii"), 0o755),
+             "dno-screen.py": (INSTALL_SCREEN_SOURCE.encode("utf-8"), 0o644),
+             "dno-agent.pem": (pem.encode("ascii"), 0o600),
+             "dno-core.der": (core, 0o600)}
+    for hook in INSTALL_SCREEN_HOOKS:
+        files[hook] = (INSTALL_SCREEN_HOOK_SCRIPT.encode("ascii"), 0o644)
+    return files
+
+
 INSTALL_LOG_SCRIPT = """#!/bin/sh
 # dno-tool: save the installer network state, kernel messages and journal to the host's /boot
+""" + INSTALL_NETWORK_FIX + """
 target=$(cat /run/dno-install-log.target 2>/dev/null) || exit 0
 uuid=${target%%:*}
 dir=${target#*:}
@@ -6636,16 +7038,17 @@ while :; do
     n=$((n + 1))
     # installer network: if the gateway does not answer, turn off NIC offloads, then restart the link once
     gw=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+    dev=$(install_dev) || dev=none
     ok=no
-    [ -n "$gw" ] && ping -c 2 -W 1 -I dno0 "$gw" >/dev/null 2>&1 && ok=yes
-    stats=$(cat /sys/class/net/dno0/statistics/rx_packets /sys/class/net/dno0/statistics/tx_packets 2>/dev/null | tr '\n' ' ')
-    echo "$(cut -d' ' -f1 /proc/uptime) pass=$n gateway=$ok rx/tx=$stats neigh=$(ip neigh show dev dno0 2>/dev/null | awk '{print $1"="$NF}' | tr '\n' ' ')" >> "$hist"
+    [ -n "$gw" ] && ping -c 2 -W 1 -I "$dev" "$gw" >/dev/null 2>&1 && ok=yes
+    stats=$(cat /sys/class/net/$dev/statistics/rx_packets /sys/class/net/$dev/statistics/tx_packets 2>/dev/null | tr '\n' ' ')
+    echo "$(cut -d' ' -f1 /proc/uptime) pass=$n dev=$dev gateway=$ok rx/tx=$stats neigh=$(ip neigh show dev "$dev" 2>/dev/null | awk '{print $1"="$NF}' | tr '\n' ' ')" >> "$hist"
     if [ "$ok" = no ] && [ "$1" != final ]; then
         if [ $fix -eq 0 ]; then
-            ethtool -K dno0 rx off tx off sg off tso off gso off gro off >> "$hist" 2>&1
+            install_network_fix offload >> "$hist" 2>&1
             echo "offload off" >> "$hist"
         elif [ $fix -eq 1 ]; then
-            ip link set dno0 down; sleep 2; ip link set dno0 up
+            install_network_fix restart
             echo "link restarted" >> "$hist"
         fi
         fix=$((fix + 1))
@@ -6663,17 +7066,17 @@ while :; do
             echo "-- $d"; ethtool -i "$d" 2>&1; ethtool "$d" 2>&1 | grep -iE 'speed|duplex|link detected|auto-neg'
             ethtool -S "$d" 2>&1 | grep -iE 'rx|tx|err|drop|miss' | head -n 30
         done
-        echo "== offload"; ethtool -k dno0 2>&1 | grep -E 'checksum|segmentation|scatter|receive-offload' | grep -v fixed
+        echo "== offload $dev"; ethtool -k "$dev" 2>&1 | grep -E 'checksum|segmentation|scatter|receive-offload' | grep -v fixed
         echo "== snmp"; grep -E '^(Ip|Icmp|Udp|Tcp):' /proc/net/snmp 2>&1
-        echo "== reach"; [ -n "$gw" ] && ping -c 2 -W 1 -I dno0 "$gw" 2>&1 | tail -n 3; ip neigh 2>&1
+        echo "== reach"; [ -n "$gw" ] && ping -c 2 -W 1 -I "$dev" "$gw" 2>&1 | tail -n 3; ip neigh 2>&1
         echo "== history"; cat "$hist" 2>&1
-        echo "== arp sysctl"; sysctl net.ipv4.conf.all.arp_ignore net.ipv4.conf.all.arp_filter net.ipv4.conf.all.rp_filter net.ipv4.conf.dno0.arp_ignore net.ipv4.conf.dno0.rp_filter 2>&1
+        echo "== arp sysctl"; sysctl net.ipv4.conf.all.arp_ignore net.ipv4.conf.all.arp_filter net.ipv4.conf.all.rp_filter "net.ipv4.conf.$dev.arp_ignore" "net.ipv4.conf.$dev.rp_filter" 2>&1
         echo "== firewall"; for u in firewalld nftables iptables ebtables arptables; do echo "$u: $(systemctl is-active $u 2>&1)"; done
         nft list ruleset 2>&1 | head -n 200; iptables-save 2>&1 | head -n 80; arptables -L 2>&1 | head -n 20
-        echo "== nic kernel"; dmesg 2>&1 | grep -iE 'r8169|r8168|realtek.*eth|dno0|enp1s0|link (up|down)|eth0' | head -n 60
+        echo "== nic kernel"; dmesg 2>&1 | grep -iE "r8169|r8168|realtek.*eth|$dev|link (up|down)|eth0" | head -n 60
         echo "== initrd"; cat /run/dno-install-initrd.txt 2>&1
         echo "== kernel"; dmesg 2>&1 | tail -n 500
-        echo "== journal"; journalctl -b --no-pager -o short-monotonic 2>&1 | grep -iE 'networkmanager|dno0|carrier|link|r816|eth|enp|dhcp|vnc|anaconda|firmware|reboot|shutdown|error|fail' | grep -v 'blivet' | tail -n 2000
+        echo "== journal"; journalctl -b --no-pager -o short-monotonic 2>&1 | grep -iE 'networkmanager|carrier|link|r816|eth|enp|dhcp|vnc|anaconda|firmware|reboot|shutdown|error|fail' | grep -v 'blivet' | tail -n 2000
         echo "== journal tail"; journalctl -b --no-pager -o short-monotonic -n 300 2>&1
     } > "$out" 2>&1
     dev=$(blkid -U "$uuid" 2>/dev/null)
@@ -7008,6 +7411,7 @@ def install_boot(params):
     метка UUID в параметрах заменяется UUID записанного раздела."""
     op = check_op(params.get("op"))
     device = install_device(params.get("device"))
+    screen = install_screen_files(params.get("screen"))
     kernel_path = str(params.get("kernel") or "")
     initrds = params.get("initrd") or []
     if not INSTALL_PATH_RE.match(kernel_path) or not isinstance(initrds, list) or not initrds \
@@ -7060,14 +7464,15 @@ def install_boot(params):
                 os.chmod(posixpath.join(target, name), 0o600)
                 copied += os.path.getsize(path)
         initrd_names = names[1:]
-        # Свой initrd после initrd образа: хуки образа в памяти (действуют только с rd.live.ram) и журнал
-        # установщика на /boot хоста.
+        # Свой initrd после initrd образа: экран установщика по TLS, хуки образа в памяти (действуют только
+        # с rd.live.ram) и журнал установщика на /boot хоста.
         log_arg = install_log_target()
         if log_arg:
             args = (args + " " + log_arg).strip()
         files = {INSTALL_LOG_HOOK: (INSTALL_LOG_HOOK_SCRIPT.encode("ascii"), 0o644),
                  INSTALL_LOG_RUN: (INSTALL_LOG_SCRIPT.encode("ascii"), 0o755),
                  INSTALL_LOG_UNIT: (INSTALL_LOG_UNIT_TEXT.encode("ascii"), 0o644)}
+        files.update(screen)
         if params.get("ram"):
             files[INSTALL_RAM_HOOK] = (INSTALL_RAM_SCRIPT.encode("ascii"), 0o644)
             files[INSTALL_RAM_RELEASE_HOOK] = (INSTALL_RAM_RELEASE_SCRIPT.encode("ascii"), 0o644)
@@ -7120,6 +7525,398 @@ def install_cleanup(params):
 
 
 # --- Точка входа ------------------------------------------------------------------------------
+
+
+RECOVERY_EFI = r"\EFI\DNO\recovery.efi"
+RECOVERY_LABEL = "DNO Recovery"
+
+
+def recovery_uki(header):
+    """Проверка формата x86-64 UKI до замены файла на ESP."""
+    if len(header) < 64 or header[:2] != b"MZ":
+        return False
+    pe = struct.unpack_from("<I", header, 60)[0]
+    if pe + 94 > len(header) or header[pe:pe + 6] != b"PE\0\0\x64\x86":
+        return False
+    count = struct.unpack_from("<H", header, pe + 6)[0]
+    offset = pe + 24 + struct.unpack_from("<H", header, pe + 20)[0]
+    names = {header[i:i + 8].rstrip(b"\0") for i in range(offset, min(len(header), offset + 40 * count), 40)}
+    return header[pe + 92:pe + 94] == b"\x0a\0" and {b".linux", b".initrd", b".osrel"} <= names
+
+
+def recovery_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for data in iter(lambda: handle.read(MIB), b""):
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def recovery_required(size):
+    """Размер образа с резервом на ESP. Рабочая версия остаётся на месте до проверки."""
+    return size + 8 * MIB
+
+
+def recovery_store(folder, params, stream):
+    """Новый образ до проверки не затрагивает рабочую версию."""
+    size = int(params["size"])
+    if not 0 < size <= 1024 * MIB or shutil.disk_usage(folder).free < recovery_required(size):
+        raise OpError("На ESP не хватает места для нового образа и резерва 8 МиБ")
+    target = posixpath.join(folder, "recovery.efi")
+    tmp = target + "." + check_op(params["op"])
+    digest = hashlib.sha256()
+    handle = open(tmp, "xb")
+    try:
+        with handle:
+            while size:
+                data = stream.read(min(size, MIB))
+                if not data:
+                    raise OpError("Передача Recovery оборвалась")
+                handle.write(data)
+                digest.update(data)
+                size -= len(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        with open(tmp, "rb") as reader:
+            if not recovery_uki(reader.read(65536)):
+                raise OpError("Ожидался загрузочный образ UKI x86-64")
+        if digest.hexdigest() != params["sha256"] or recovery_digest(tmp) != params["sha256"]:
+            raise OpError("Не совпала контрольная сумма Recovery")
+        if os.path.exists(target):
+            os.replace(target, target + ".previous")
+        try:
+            os.replace(tmp, target)
+        except OSError:
+            if os.path.exists(target + ".previous"):
+                os.replace(target + ".previous", target)
+            raise
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def recovery_network(peer):
+    """Снимок провода до перезагрузки. У маршрута к ядру и маршрута по умолчанию шлюзы могут отличаться."""
+    import ipaddress
+
+    route = ip_json(["route", "get", peer])
+    if not route or not route[0].get("dev"):
+        raise OpError("Нет маршрута к ядру")
+    net = agent_network(peer, "DNO Recovery")
+    if not net["ok"]:
+        raise OpError(net["reason"])
+    dev = net["dev"]
+    if dev != route[0]["dev"] or route[0].get("prefsrc", net["address"]) != net["address"]:
+        raise OpError("Изменился маршрут к ядру")
+    default = ip_json(["route", "show", "default", "dev", dev])
+    net["gateway"] = str(default[0].get("gateway") or "") if default else ""
+    net["peer"] = peer
+    net["via"] = str(route[0].get("gateway") or "")
+    net["dns"] = []
+    addresses = ip_json(["addr", "show", "dev", dev])
+    item = next((a for link in addresses for a in link.get("addr_info", []) if a.get("local") == net["address"]), {})
+    net["dhcp"] = bool(item.get("dynamic") or item.get("protocol") == "dhcp")
+    servers = re.findall(r"(?m)^\s*nameserver\s+([0-9.]+)", read_text("/etc/resolv.conf"))
+    if which("nmcli"):
+        reply = run(["nmcli", "-g", "IP4.DNS", "device", "show", dev], timeout=10, check=False)
+        if not reply.returncode:
+            servers = reply.stdout.split() + servers
+    for server in servers:
+        try:
+            addr = ipaddress.IPv4Address(server)
+        except ValueError:
+            continue
+        if not addr.is_loopback and server not in net["dns"]:
+            net["dns"].append(server)
+    return net
+
+
+RECOVERY_CONF = "recovery.conf"
+
+
+def read_recovery_conf(path):
+    """Настройки рядом с EFI. При ошибке удалённый вход закрыт, локальное меню доступно."""
+    import configparser
+    import ipaddress
+    import ssl
+
+    doc = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(path, encoding="utf-8-sig") as file:
+            text = file.read(16385)
+        if len(text) > 16384:
+            raise ValueError("Слишком большой recovery.conf")
+        doc.read_string(text)
+        core = doc["core"]
+        peer = core.get("address", "").strip()
+        if peer:
+            address = ipaddress.IPv4Address(peer)
+            if address.is_loopback or address.is_multicast or address.is_unspecified:
+                raise ValueError("Неверный IPv4 ядра")
+        port = core.getint("port")
+        if not port or not 1 <= port <= 65535:
+            raise ValueError("Неверный порт ядра")
+        cert = core["public_key_cert"]
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=base64.b64decode(cert, validate=True))
+        net = dict(doc["network"]) if doc.has_section("network") else {}
+        if net:
+            net.update(peer=peer, dhcp=doc.getboolean("network", "dhcp"), dns=net.get("dns", "").split(),
+                       prefix=doc.getint("network", "prefix"))
+        return dict(peer=peer, port=port, public_key_cert=cert, network=net,
+                    root=dict(doc["root"]) if doc.has_section("root") else {},
+                    expires=doc.getint("session", "expires", fallback=0),
+                    rtc=doc.getint("session", "rtc", fallback=0))
+    except (OSError, ValueError, KeyError, configparser.Error) as error:
+        raise OpError("Не удалось прочитать recovery.conf: " + str(error)) from error
+
+
+def write_recovery_conf(path, cfg):
+    """Проверяем временный файл перед заменой действующих настроек на ESP."""
+    import configparser
+
+    doc = configparser.ConfigParser(interpolation=None)
+    doc["core"] = dict(address=cfg["peer"], port=str(cfg["port"]), public_key_cert=cfg["public_key_cert"])
+    net = cfg.get("network")
+    if net:
+        doc["network"] = {key: str(net[key]) for key in ("dev", "mac", "cloned_mac", "dhcp", "address",
+                                                         "prefix", "gateway", "via") if key in net}
+        doc["network"]["dns"] = " ".join(net["dns"])
+    if cfg.get("root"):
+        doc["root"] = cfg["root"]
+    if cfg.get("expires"):
+        doc["session"] = {"expires": str(cfg["expires"])}
+        if cfg.get("rtc"):
+            doc["session"]["rtc"] = str(cfg["rtc"])
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as file:
+            doc.write(file)
+            file.flush()
+            os.fsync(file.fileno())
+        read_recovery_conf(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.isfile(tmp):
+            os.unlink(tmp)
+
+
+def rtc_seconds():
+    """Показание аппаратных часов как есть (секунды, будто часы идут в UTC), 0 - часов нет.
+
+    Сверка входа оператора идёт по этим часам, а не по времени системы: если система держит
+    аппаратные часы в местном времени, Recovery читает их как UTC, и время двух систем расходится
+    на часовой пояс, а показание часов у обеих одно.
+    """
+    try:
+        with open("/sys/class/rtc/rtc0/since_epoch", encoding="ascii") as file:
+            return max(0, int(file.read().strip()))
+    except (OSError, ValueError):
+        return 0
+
+
+def recovery_config(params, automatic=False):
+    """Профиль хоста и открытая часть ключа оператора. Временный вход разрешает только BootNext."""
+    cfg = dict(peer=params["peer"], port=params["port"], public_key_cert=params["public_key_cert"],
+               root=agent_root_info())
+    try:
+        cfg["network"] = recovery_network(params["peer"])
+    except OpError as error:
+        if automatic:
+            raise
+        return cfg, "Настройте сеть через F2: " + str(error)
+    net = cfg["network"]
+    if automatic:
+        cfg["expires"] = int(time.time()) + 600
+        cfg["rtc"] = rtc_seconds()
+    return cfg, ("Ethernet: DHCP" if net["dhcp"] else
+                 "Ethernet: %s/%s, шлюз %s" % (net["address"], net["prefix"], net["gateway"] or "-"))
+
+
+def recovery_boot_entry(op, esp, entries):
+    """Используем существующую запись. Новую ставим после всех прежних без изменения BootNext."""
+    steps = []
+    if entries:
+        ref = entries[0]["num"]
+        if not entries[0]["active"]:
+            steps.append({"do": "active", "ref": ref, "active": True})
+    else:
+        ref = "recovery"
+        steps.append({"do": "create", "device": esp["device"], "partuuid": esp["partuuid"],
+                      "label": RECOVERY_LABEL, "file": RECOVERY_EFI, "ref": ref})
+    order = efi_order()
+    if ref not in order:
+        steps.append({"do": "order", "order": order + [ref]})
+    if steps:
+        applied = efi_apply({"op": op, "steps": steps})
+        ref = applied["keys"].get(ref, ref)
+    return "DNO Recovery в меню загрузки UEFI, Boot" + ref
+
+
+def recovery(params):
+    """Управление только собственным каталогом на смонтированном системном ESP."""
+    action = params["action"]
+    info = efi_inspect()
+    if not info["writable"] or info["arch"] != "x86_64":
+        raise OpError(info["reason"] or info["write_reason"] or "Требуется UEFI x86-64")
+    candidates = [(part, path) for part in info["esps"] if part["esp"]
+                  for path in part["mountpoints"] if path in ("/boot/efi", "/efi", "/boot") and os.path.ismount(path)]
+    if len(candidates) != 1:
+        raise OpError("Нужен один подключённый системный ESP (/boot/efi, /efi или /boot)")
+    esp, top = candidates[0]
+    if esp["fstype"] != "vfat":
+        raise OpError("На %s нужна ФС FAT, обнаружена %s" % (esp["device"], esp["fstype"] or "неизвестная ФС"))
+    if os.stat(top).st_dev != os.stat(esp["device"]).st_rdev:
+        raise OpError("Точка подключения ESP изменилась, повторите проверку")
+    folder = posixpath.join(top, "EFI/DNO")
+    target = posixpath.join(folder, "recovery.efi")
+    manifest = posixpath.join(folder, "recovery.json")
+    config = posixpath.join(folder, RECOVERY_CONF)
+    entries = [e for e in info["entries"] if e["device"] == esp["device"] and e["label"] == RECOVERY_LABEL
+               and e["file"].lower() == RECOVERY_EFI.lower()]
+    meta = read_json(manifest) or {}
+    owned = meta.get("owner") == "DNO Recovery 1"
+    secure = efi_var("SecureBoot")
+    conflict = len(entries) > 1 or (not owned and (os.path.exists(folder) or entries))
+    conflict_text = "Чужая папка EFI/DNO или неоднозначная запись UEFI"
+    if action in ("status", "install", "boot_entry"):
+        size = params.get("size", 0)
+        free = shutil.disk_usage(top).free
+        batch = params.get("esp_partuuid")
+        if batch and esp["partuuid"] != batch:
+            raise OpError("Раздел EFI изменился, повторите проверку")
+        valid = (action != "install" and owned and os.path.isfile(target)
+                 and recovery_digest(target) == meta.get("sha256"))
+        matched = valid and meta["sha256"] == params.get("sha256")
+        configured = False
+        if matched:
+            try:
+                saved = read_recovery_conf(config)
+                configured = (meta.get("config_version") == 1 and saved["public_key_cert"] == params.get("public_key_cert")
+                              and saved["peer"] == params.get("peer"))
+            except OpError:
+                pass
+        current = configured and len(entries) == 1 and entries[0]["active"] and entries[0]["in_order"]
+        boot_only = matched and not current
+        reason = ""
+        if conflict:
+            reason = conflict_text
+        elif action == "boot_entry" and (not matched or not batch):
+            reason = "Образ Recovery изменился, повторите проверку"
+        elif not current and os.statvfs(top).f_flag & os.ST_RDONLY:
+            reason = "Раздел EFI подключён только для чтения"
+        elif not matched and not 0 < size <= 1024 * MIB:
+            reason = "Образ Recovery отсутствует или имеет неверный размер"
+        elif not matched and free < recovery_required(size):
+            reason = "На ESP не хватает места для нового образа и резерва 8 МиБ"
+        # Для массовой установки нужен однозначный раздел и возможность автоматического входа.
+        elif action == "status" or batch:
+            if not esp["partuuid"]:
+                reason = "У раздела EFI нет PARTUUID"
+            elif secure != b"\0":
+                reason = "Автоматический вход недоступен, Secure Boot включён или неизвестен"
+        if action != "status" and reason:
+            raise OpError(reason)
+    if action == "boot_entry":
+        cfg, note = recovery_config(params)
+        write_recovery_conf(config, cfg)
+        meta["config_version"] = 1
+        write_json(manifest, meta)
+        return {"notes": ["Обновлён recovery.conf", note, recovery_boot_entry(params["op"], esp, entries)]}
+    if action == "status":
+        check = dict(device=esp["device"], partuuid=esp["partuuid"], fstype=esp["fstype"], free=free,
+                     required=0 if matched else recovery_required(size), current=current, boot_only=boot_only, reason=reason)
+        return {"target": check, "notes": ["%s, FAT, свободно %d МиБ, Secure Boot: %s" % (
+            esp["device"], free // MIB, {b"\1": "вкл", b"\0": "выкл"}.get(secure, "?")),
+            "Recovery: %s, UEFI: %s" % ("SHA-256 совпадает" if valid else "нет проверенного образа",
+                                       ", ".join("Boot" + e["num"] + (" (отключена)" if not e["active"] else
+                                                 "" if e["in_order"] else " (вне меню)") for e in entries) or "нет записи")]}
+    if conflict:
+        raise OpError(conflict_text)
+    if action == "install":
+        cfg, note = recovery_config(params)
+        if not owned:
+            os.makedirs(folder)
+            meta = {"owner": "DNO Recovery 1"}
+            write_json(manifest, meta)
+        staged = config + ".new"
+        write_recovery_conf(staged, cfg)
+        try:
+            recovery_store(folder, params, sys.stdin.buffer)
+            if os.path.isfile(config):
+                os.replace(config, config + ".previous")
+            elif os.path.isfile(config + ".previous"):
+                os.unlink(config + ".previous")
+            os.replace(staged, config)
+        finally:
+            if os.path.isfile(staged):
+                os.unlink(staged)
+        meta.update(previous=meta.get("sha256"), sha256=params["sha256"], config_version=1)
+        write_json(manifest, meta)
+        for legacy in ("network.json", "once.json"):
+            path = posixpath.join(folder, legacy)
+            if os.path.isfile(path):
+                os.unlink(path)
+        notes = ["Recovery записан, SHA-256: " + meta["sha256"], "Создан recovery.conf", note]
+        if batch:
+            notes.append(recovery_boot_entry(params["op"], esp, entries))
+        elif not entries:
+            efi_apply({"op": params["op"], "steps": [{"do": "create", "device": esp["device"],
+                       "partuuid": esp["partuuid"], "label": RECOVERY_LABEL, "file": RECOVERY_EFI}]})
+        return {"sha256": meta["sha256"], "notes": notes}
+    if not owned:
+        raise OpError("Recovery не установлен")
+    if action == "remove":
+        for entry in entries:
+            efi_bootmgr(["-b", entry["num"], "-B"])
+        for path in (config, config + ".previous", config + ".new", posixpath.join(folder, "once.json"),
+                     posixpath.join(folder, "network.json"), target, target + ".previous", manifest):
+            if os.path.isfile(path):
+                os.unlink(path)
+        if not os.listdir(folder):
+            os.rmdir(folder)
+        return {"notes": ["Recovery удалён"]}
+    if action == "rollback":
+        if not meta.get("previous") or recovery_digest(target + ".previous") != meta["previous"]:
+            raise OpError("Нет проверенной предыдущей версии")
+        os.replace(target + ".previous", target)
+        if os.path.isfile(config + ".previous"):
+            os.replace(config + ".previous", config)
+        else:
+            meta.pop("config_version", None)
+            if os.path.isfile(config):
+                os.unlink(config)
+        meta.update(sha256=meta.pop("previous"))
+        write_json(manifest, meta)
+        return {"notes": ["Предыдущая версия восстановлена"]}
+    if action == "boot":
+        if not entries or not entries[0]["active"] or recovery_digest(target) != meta.get("sha256"):
+            raise OpError("Нет активной записи или повреждён образ Recovery")
+        if info["next"]:
+            raise OpError("Уже назначена следующая загрузка Boot" + info["next"])
+        if secure != b"\0":
+            raise OpError("Сначала проверьте доверие к подписи при локальной загрузке с Secure Boot")
+        if meta.get("config_version") != 1:
+            raise OpError("Обновите установленный образ DNO Recovery перед перезагрузкой")
+        saved = read_recovery_conf(config)
+        if saved["public_key_cert"] != params["public_key_cert"]:
+            raise OpError("Другой ключ ядра. Обновите настройки через массовую установку Recovery")
+        cfg, _ = recovery_config(params, automatic=True)
+        write_recovery_conf(config, cfg)
+        os.sync()
+        try:
+            efi_bootmgr(["-n", entries[0]["num"]])
+            if efi_u16(efi_var("BootNext")) != int(entries[0]["num"], 16):
+                raise OpError("Прошивка не приняла BootNext")
+            reboot_host()
+        except Exception:
+            saved.pop("expires", None)
+            saved.pop("rtc", None)
+            write_recovery_conf(config, saved)
+            if efi_u16(efi_var("BootNext")) == int(entries[0]["num"], 16):
+                efi_bootmgr(["-N"])
+            raise
+        return {"network": cfg["network"], "boot_id": boot_id(), "machine_id": read_text("/etc/machine-id").strip()}
+    raise OpError("Неизвестное действие Recovery")
 
 
 def main(argv, source=""):
@@ -7180,6 +7977,8 @@ def main(argv, source=""):
             return reply(efi_inspect())
         if command == "efi-apply" and len(argv) == 2:
             return reply(efi_apply(decode_arg(argv[1])))
+        if command == "recovery" and len(argv) == 2:
+            return reply(recovery(decode_arg(argv[1])))
         if command == "agent-support" and len(argv) == 2:
             return reply(agent_support(decode_arg(argv[1])))
         if command == "agent-prepare" and len(argv) == 2:

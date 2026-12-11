@@ -5,6 +5,7 @@
 
 class QCheckBox;
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QRadioButton;
 
@@ -50,9 +51,15 @@ private:
     void chooseExport();
     void chooseImport();
     void showStatus(const QString &text, bool error);
+    // Папка хранилища образов (параметр ядра images.directory).
+    void reloadImageDir();
+    void saveImageDir();
 
     CoreConnection *m_connection;
     QJsonObject m_info;
+    QLineEdit *m_imageDir = nullptr;
+    QPushButton *m_imageSave = nullptr;
+    QLabel *m_imageNote = nullptr;
     QLabel *m_current = nullptr;
     QRadioButton *m_user = nullptr;
     QRadioButton *m_system = nullptr;

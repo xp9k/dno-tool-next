@@ -546,6 +546,23 @@ QByteArray msgUpdateRequest(bool incremental, int x, int y, int width, int heigh
     return out;
 }
 
+QByteArray msgSetDesktopSize(QSize size, quint32 screenId, quint32 flags)
+{
+    QByteArray out;
+    putU8(out, 251);
+    putU8(out, 0);
+    putU16(out, size.width());
+    putU16(out, size.height());
+    putU8(out, 1);  // один экран Xvnc
+    putU8(out, 0);
+    putU32(out, screenId);
+    putU32(out, 0);  // x, y
+    putU16(out, size.width());
+    putU16(out, size.height());
+    putU32(out, flags);
+    return out;
+}
+
 QByteArray msgServerScaling(int width, int height)
 {
     QByteArray out;
@@ -1331,15 +1348,20 @@ RfbStreamParser::Step RfbStreamParser::parseRect()
         if (!c.has(4 + 16 * number))
             return Step::NeedMore;
         c.pos += 4;
-        QList<QRect> screens;
+        Event event;
+        event.type = Event::Screens;
         for (int i = 0; i < number; ++i) {
-            c.u32();
+            const quint32 id = c.u32();
             const int sx = c.u16();
             const int sy = c.u16();
             const int sw = c.u16();
             const int sh = c.u16();
-            c.u32();
-            screens.append(QRect(sx, sy, sw, sh));
+            const quint32 flags = c.u32();
+            if (number == 1) {
+                event.screenId = id;
+                event.flags = flags;
+            }
+            event.screens.append(QRect(sx, sy, sw, sh));
         }
         m_pos = c.pos;
         if (y == 0) {  // статус 0: раскладка действует
@@ -1347,9 +1369,6 @@ RfbStreamParser::Step RfbStreamParser::parseRect()
                 if (!resize(w, h))
                     return Step::Failed;
             }
-            Event event;
-            event.type = Event::Screens;
-            event.screens = screens;
             emitEvent(std::move(event));
         }
         return Step::Done;

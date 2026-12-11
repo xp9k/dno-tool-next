@@ -83,6 +83,7 @@ log = logging.getLogger(__name__)
 
 # Не запускать сервер ноды при старте ядра (тесты: порт 8801 и брандмауэр машины не трогаются).
 NO_NODE_SERVER_ENV = "DNO_NO_NODE_SERVER"
+NO_AGENT_SERVER_ENV = "DNO_NO_AGENT_SERVER"
 
 EXIT_OK = 0
 EXIT_ALREADY_RUNNING = 3
@@ -218,8 +219,24 @@ class CoreRuntime:
                                         self.hub.publish)
             self.node_server = NodeServerManager(self, self.nodes, self.hub.publish)
             # Предложенный свободный порт одного сервера не должен совпасть с портом другого.
-            self.web.avoid_ports = lambda: {self.nodes.config().listen_port}
-            self.node_server.avoid_ports = lambda: {load_web_config(self.settings_store).port}
+            self.web.avoid_ports = lambda: {self.nodes.config().listen_port, self.agents.config().listen_port}
+            self.node_server.avoid_ports = lambda: {load_web_config(self.settings_store).port,
+                                                    self.agents.config().listen_port}
+        # Агенты хостов: сервер отчётов на agents.listen_port (HTTPS, вне loopback), записи агентов и правка
+        # записей хостов по отчётам; как веб и ноды - у системного runtime.
+        if self.tenant:
+            self.agents = self.machine.agents
+            self.agent_server = self.machine.agent_server
+        else:
+            from core.agents.server import AgentServerManager
+            from core.agents.service import AgentService
+
+            self.agents = AgentService(self.settings_store, self.store, self.hub.publish,
+                                       exec_ssh=self.vnc_host.exec_ssh)
+            self.agent_server = AgentServerManager(self, self.agents, self.hub.publish)
+            self.agents.server_status = self.agent_server.status
+            self.agent_server.avoid_ports = lambda: {load_web_config(self.settings_store).port,
+                                                     self.nodes.config().listen_port}
         self.monitor = ResourceMonitor(lambda: self.thumbnails, lambda: self.thumbnail_scheduler, self.veyon,
                                        self.veyon_admin, self.settings_store, self.store.hosts,
                                        owner=self.ctx.id if self.tenant else None)
@@ -232,7 +249,14 @@ class CoreRuntime:
         self.partitions = PartitionService(self.hub.publish, self.store.get, self.settings_store.document,
                                            self.has_stream, self.clone.host_busy)
         self.clone.agent_busy = lambda iid: self.partitions.agents.get(iid) is not None
+        self.clone.partition_lock = self.partitions.reservation_lock
+        self.clone.recovery_session = self.partitions.available_recovery
         self.partitions.inspected = self.clone.remember
+        from core.hosts.clone.store import ImageStore
+
+        self.image_store = ImageStore(self.settings_store.document, self.base)
+        self.partitions.clone = self.clone
+        self.partitions.image_store = self.image_store
         self.device_info = DeviceInfoService(self.hub.publish, self.store.get, self.settings_store.raw_document,
                                              lambda: self.credentials.signature("hosts"))
         from core.services.updater import UpdateService
@@ -298,6 +322,7 @@ class CoreRuntime:
 
             set_delegate(LocalRunHub(self.hub.publish, lambda: self.jobs.client_id))
         self.store.load()
+        self.partitions.restore_recovery(self.storage.tool("recovery").hosts)
         self.commands.load()
         command_env.configure(self.settings_store, self.credentials)
         self._prober = ReachabilityProber(effective_max_inflight(self.settings.thread_count))
@@ -328,6 +353,9 @@ class CoreRuntime:
         install_ssh_guard()
         if self.nodes.config().listen_enabled and os.environ.get(NO_NODE_SERVER_ENV, "") != "1":
             CtxThread(target=self.node_server.start, name="node-autostart", daemon=True).start()
+        self.agents.start()
+        if self.agents.config().listen_enabled and os.environ.get(NO_AGENT_SERVER_ENV, "") != "1":
+            CtxThread(target=self.agent_server.start, name="agents-autostart", daemon=True).start()
         self.node_clients.sync()
 
     def _run_locked(self) -> int:
@@ -563,6 +591,8 @@ class CoreRuntime:
             self.web.stop()
             self.node_clients.stop()
             self.node_server.stop()
+            self.agent_server.stop()
+            self.agents.stop()
         self.device_info.stop()
         self.updates.stop()
         self.polkit.stop()
@@ -776,6 +806,9 @@ class CoreRuntime:
         self._sync_status()
         if self.thumbnail_scheduler is not None:
             self.thumbnail_scheduler.hosts_changed()
+        if not self.tenant and action in ("host_deleted", "folder_deleted", "tree_replaced", "reloaded"):
+            # Удаление хоста отвязывает агента (ON DELETE SET NULL): окно агентов перечитывает список.
+            self.agents.hosts_changed()
 
     def _credentials_changed(self, scope: str, details: dict) -> None:
         self.hub.publish(EventType.CREDENTIALS_CHANGED, details)

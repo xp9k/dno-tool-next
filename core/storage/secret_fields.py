@@ -7,7 +7,8 @@
 
 Столбцы таблиц с обратимыми секретами: credentials.secret, nodes.secret,
 ssh_keys.private_key (перешифровывает rewrap_rows). Хэши паролей входа (web_users.password_hash)
-не зависят от ключа: переносятся как есть, экспорт без пароля их вырезает (strip_rows).
+и токенов агентов хостов (agents.token_hash) не зависят от ключа: переносятся как есть, экспорт
+без пароля их вырезает (strip_rows).
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ NODE_RECORD_SECRET = "nodes.record.secret"
 # Столбец ssh_keys.private_key: закрытые ключи SSH ядра (core/storage/key_store.py).
 CORE_SSH_KEY = "ssh_keys.private_key"
 LDAP_BIND_PASSWORD = "web.ldap.bind_password"
+# Сервер агентов хостов: ключ TLS и секрет ключа ручной установки (раздел agents).
+AGENT_PRIVATE_KEY = "agents.private_key"
+AGENT_ENROLL_SECRET = "agents.enroll_secret"
 # Общий пароль VNC хостов (раздел vnc, поле password).
 VNC_PASSWORD = "vnc.password"
 # Секрет в данных инструмента: значение {"$secret": "<защищённое значение>"}.
@@ -54,6 +58,10 @@ def secret_fields(document: dict[str, Any]) -> Iterator[tuple[dict, str, str]]:
     if isinstance(nodes, dict):
         yield nodes, "access_secret", NODE_ACCESS_SECRET
         yield nodes, "private_key", NODE_PRIVATE_KEY
+    agents = document.get("agents")
+    if isinstance(agents, dict):
+        yield agents, "private_key", AGENT_PRIVATE_KEY
+        yield agents, "enroll_secret", AGENT_ENROLL_SECRET
     web = document.get("web")
     if isinstance(web, dict) and isinstance(web.get("ldap"), dict):
         yield web["ldap"], "bind_password", LDAP_BIND_PASSWORD

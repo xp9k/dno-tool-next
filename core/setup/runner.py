@@ -74,10 +74,13 @@ class RemoteServiceInstaller:
         ssh_settings: dict[str, Any] | None = None,
         service_options: tuple = (),
         prepare: Any = None,
+        agent: Any = None,
         thread_count: int = 8,
     ) -> None:
         self.devices = list(devices)
         self.services = dict(services)
+        # План агента хоста (AgentPlan) или None.
+        self.agent = agent if self.services.get("agent") else None
         self.installers = tuple(INSTALLERS)
         self.service_order = tuple(item.key for item in self.installers)
         if set(self.services) - set(self.service_order):

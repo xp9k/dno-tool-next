@@ -3,7 +3,7 @@
 // «Диски и резервные копии»: одно окно для снимков ФС, клонирования и разметки разделов. Первая
 // страница - выбор инструмента и варианта работы (снимки / и /home, папки пользователей, перенос
 // разделов с хоста на хосты, сохранение образа, перенос из образа, редактор разделов, записи загрузки
-// EFI, установка системы с ISO; группы - плитки сетки 2 x 3), затем выбранный инструмент
+// EFI, установка системы с ISO, Рекавери; группы - плитки сетки 2 x 3), затем выбранный инструмент
 // (`SnapshotsDialog`, `CloneWizardDialog`, `PartitionEditorDialog`, `EfiBootDialog` или
 // `RemoteInstallDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Закрыть»
 // общие для выбора и инструмента: у мастера они ведут по его шагам, «< Назад» с первого шага (и из
@@ -31,6 +31,7 @@ class CoreConnection;
 class CloneWizardDialog;
 class EfiBootDialog;
 class PartitionEditorDialog;
+class RecoveryInstallDialog;
 class RemoteInstallDialog;
 class SnapshotsDialog;
 
@@ -44,7 +45,7 @@ public:
     bool hasHeightForWidth() const override { return false; }
     // Варианты первой страницы; порядок - порядок пунктов.
     enum Tool { NoTool = -1, SnapshotsTool = 0, ProfilesTool, CloneHostsTool, CloneSaveTool, CloneImageTool,
-                PartitionEditorTool, EfiBootTool, InstallTool, ToolCount };
+                PartitionEditorTool, EfiBootTool, InstallTool, RecoveryInstallTool, RecoveryRestoreTool, ToolCount };
     // Сетка плиток первой страницы.
     static constexpr int GridRows = 2;
     static constexpr int GridColumns = 3;
@@ -73,6 +74,7 @@ public:
     SnapshotsDialog *snapshots() const;
     CloneWizardDialog *clone() const;
     PartitionEditorDialog *partitionEditor() const;
+    RecoveryInstallDialog *recoveryInstall() const;
     EfiBootDialog *efiBoot() const;
     RemoteInstallDialog *install() const;
     // Плитки (группы) первой страницы в порядке сетки.

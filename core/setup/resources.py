@@ -1,17 +1,20 @@
-"""Файлы мастера в составе ядра (RPM для хостов)."""
+"""Пакеты и образ Recovery для установки на хосты."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
+from protocol.paths import program_dir
+
+
+def setup_assets(directory: Path) -> Path:
+    """Каталог файлов установки рядом с исполняемым файлом ядра."""
+    return directory / "assets" / "setup"
+
 
 def asset_path(name: str) -> Path:
-    """Файл из core/setup/assets: рядом с модулем или внутри сборки PyInstaller."""
-    for path in (
-        Path(__file__).with_name("assets") / name,
-        Path(getattr(sys, "_MEIPASS", ".")) / "core" / "setup" / "assets" / name,
-    ):
-        if path.is_file():
-            return path
-    raise FileNotFoundError(name)
+    """Путь без проверки наличия файла до первого обращения к нему."""
+    if getattr(sys, "frozen", False):
+        return setup_assets(program_dir()) / name
+    return Path(__file__).with_name("assets") / name

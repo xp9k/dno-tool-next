@@ -9,6 +9,7 @@
 packaging/dno_core_nuitka_entry.py (задаёт sys.frozen, sys._MEIPASS и sys.executable, как у PyInstaller).
 Результат в каталоге:
   dno-core(.exe)              ядро одним файлом (onefile);
+  assets/setup/               RPM и образ EFI рядом с ядром;
   dno-core.dist/              то, что упаковано в файл (по нему check_core_bundle.py --nuitka-report сверяет состав);
   compilation-report.xml      отчёт Nuitka: модули и файлы данных.
 Нужны: Nuitka и zstandard (packaging/nuitka-requirements.txt) и компилятор C: в Windows MSVC
@@ -23,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,11 +35,11 @@ DATA_FILES = [
     "core/hosts/remote_session_lock.py",
     "core/hosts/snapshots/remote_snapshots.py",
     "core/hosts/clone/remote_clone.py",
+    "core/agents/remote_agent.py",
     "core/hosts/recording/remote_runtime.py",
     "core/hosts/recording/gst_rtsp_server.py",
 ]
 DATA_DIRS = [
-    "core/setup/assets",
     # Без интерфейса веб-сервера страница входа отвечает 404.
     "core/web/static",
 ]
@@ -150,9 +152,18 @@ def main() -> int:
     command = build_command(output, args.portable, args.jobs, args.lto)
     # Пакеты core и protocol ищутся от корня репозитория (точка входа лежит в packaging/).
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ROOT), env.get("PYTHONPATH", "")]))
-    print("Nuitka:", " ".join(command[3:]), flush=True)
-    result = subprocess.run(command, cwd=ROOT, env=env)
+    sys.path.insert(0, str(ROOT))
+    from core_assets import prepare_agent, stage_assets
+    from core.setup.recovery_keys import stage_identity
+
+    with tempfile.TemporaryDirectory(prefix="recovery-identity-") as directory:
+        stage_identity(Path(directory))
+        agent_rpm = prepare_agent(Path(directory))
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [directory, str(ROOT), env.get("PYTHONPATH", "")]))
+        command.insert(-1, "--include-module=_recovery_identity")
+        command.insert(-1, "--include-module=_agent_package")
+        print("Nuitka:", " ".join(command[3:]), flush=True)
+        result = subprocess.run(command, cwd=ROOT, env=env)
     if result.returncode != 0:
         return result.returncode
     binary = output / ("dno-core.exe" if WINDOWS else "dno-core")
@@ -161,6 +172,7 @@ def main() -> int:
         return 1
     # Nuitka называет каталог по точке входа: проверка состава ждёт dno-core.dist.
     rename_dist(output)
+    stage_assets(output, agent_rpm)
     print(f"Ядро Nuitka: {binary} ({binary.stat().st_size / 1048576:.0f} МБ)")
     return 0
 

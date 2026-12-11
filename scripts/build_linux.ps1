@@ -3,7 +3,8 @@
 Сборка RPM для МОС 12 и МОС 13 на WSL-стенде (Ubuntu + podman, дистрибутив dno-build).
 
 .DESCRIPTION
-Результат - dist\rpm\dno-tool-<версия>-1.mos12.x86_64.rpm и ...mos13... (у ядра Nuitka - dist\rpm-nuitka).
+Результат - dist\rpm\dno-tool-<версия>-1.mos12.x86_64.rpm и ...mos13..., агент хоста dno-agent-<версия>-1.noarch.rpm
+(у ядра Nuitka - dist\rpm-nuitka).
 
 Перед сборкой скрипт проверяет стенд: WSL, дистрибутив, podman и то, что на стенде не идёт другая
 сборка. Полный вывод сохраняется в build\logs.
@@ -33,6 +34,9 @@
 
 .PARAMETER SkipSmoke
 Не запускать собранное ядро в контейнере (packaging/smoke_core.py).
+
+.PARAMETER SkipRecovery
+Использовать существующий комплект dist/recovery или штатный EFI из исходников без пересборки.
 
 .PARAMETER Mos12QtVersion
 Версия Qt 6 в МОС 12 (rpm -q lib64Qt6Core).
@@ -64,6 +68,7 @@ param(
     [switch]$SkipSmoke,
     [string]$Mos12QtVersion = '6.6.2',
     [string]$Mos13QtVersion = '6.11.1',
+    [switch]$SkipRecovery,
     [string]$Distribution = 'dno-build'
 )
 
@@ -96,41 +101,52 @@ Invoke-DnoMain 'build_linux' {
                     "; ядро: $Core" + $(if ($options) { ', ' + ($options -join ', ') } else { '' }) +
                     "; результат: $($destination.Replace($root + '\', ''))\")
         Assert-Checks 'стенд Linux' { Get-LinuxBuildChecks $Distribution } -Detailed:$Check
+        if (-not $SkipRecovery) { Assert-Checks 'стенд DNO Recovery' { Get-RecoveryBuildChecks $Distribution } -Detailed:$Check }
     } else {
         Write-Title "Сборка RPM $version"
     }
     if ($Check) { return }
+    # DNO Recovery - по изменению исходников, до снимка исходников: в пакет идут проверенный EFI и метаданные.
+    if (-not $script:DnoIsNested -and -not $SkipRecovery) { Invoke-RecoveryBuild $Distribution }
 
     New-Item -ItemType Directory -Force $cache, $destination | Out-Null
     if (Test-Path $archive) { Remove-Item $archive }
     # Системный bsdtar: tar из Git Bash принимает "D:" за имя удалённого узла.
     Invoke-Step 'Снимок исходников' {
         & (Join-Path $env:SystemRoot 'System32\tar.exe') -C $root --exclude='./.git' --exclude='./.venv' --exclude='./.cache' --exclude='./dist' `
-            --exclude='./build' --exclude='./client/build*' --exclude='./tests' --exclude='./master-key.key' `
+            --exclude='./build' --exclude='./client/build*' --exclude='./tests' --exclude='./master-key.key' --exclude='recovery-core.key' `
             --exclude='./aqtinstall.log' --exclude='__pycache__' --exclude='*.pyc' -cf $archive .
+    }
+
+    if (Test-Path "$root\dist\recovery\manifest.json") {
+        Invoke-Step 'Комплект Recovery в снимок RPM' {
+            & (Join-Path $env:SystemRoot 'System32\tar.exe') -rf $archive -C $root dist/recovery/manifest.json dist/recovery/recovery.efi
+        }
     }
 
     [Console]::OutputEncoding = $DnoUtf8
     # Скрипт стенда копируется с переводами строк LF: checkout из Windows может дать CRLF, а bash их не читает.
     $runnerCopy = Join-Path $cache 'run-wsl-build.sh'
     [IO.File]::WriteAllText($runnerCopy, ([IO.File]::ReadAllText((Join-Path $root 'packaging\linux\run-wsl-build.sh'))).Replace("`r`n", "`n"), $DnoUtf8)
-    $runner = ConvertTo-WslPath $runnerCopy
+    $python = Join-Path $root '.venv\Scripts\python.exe'
 
     $built = @()
+    $script:BuiltRpms = @()
     foreach ($target in $targets) {
-        $arguments = @('-d', $Distribution, '-u', 'root', '--exec', 'bash', $runner,
+        $arguments = @($Distribution,
                        (ConvertTo-WslPath $archive), $target, $all[$target], (ConvertTo-WslPath $destination))
         if ($RebuildImage) { $arguments += '--rebuild-image' }
         $arguments += "--$Core"
         if ($SkipSmoke) { $arguments += '--skip-smoke' }
         # Стенд сообщает о готовом пакете строкой "@@RPM@@|<имя>".
         Invoke-Step "Пакет $target (Qt $($all[$target]), ядро $Core)" {
-            & wsl.exe @arguments 2>&1 | ForEach-Object {
+            & $python -X utf8 (Join-Path $root "scripts\build_rpm_wsl.py") @arguments 2>&1 | ForEach-Object {
                 $line = "$_".Replace([string][char]0, '')
-                if ($line.StartsWith('@@RPM@@|')) { $script:LastRpm = $line.Substring(8) } else { $line }
+                if ($line.StartsWith('@@RPM@@|')) { $script:BuiltRpms += $line.Substring(8) } else { $line }
             }
         }
-        if ($script:LastRpm) { $built += Join-Path $destination $script:LastRpm; $script:LastRpm = $null }
+        foreach ($name in $script:BuiltRpms) { if ($built -notcontains (Join-Path $destination $name)) { $built += Join-Path $destination $name } }
+        $script:BuiltRpms = @()
     }
     Write-Artifacts 'Собрано:' $built
 }

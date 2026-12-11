@@ -45,6 +45,7 @@ class TopologyMapDialog;
 class ResourceMonitorDialog;
 class WebServerDialog;
 class NodeSettingsDialog;
+class AgentsDialog;
 class AboutDialog;
 class FFmpegDialog;
 class DiagnosticsDialog;
@@ -185,6 +186,8 @@ public:
     WebServerDialog *openWebServer(bool modal = true);
     // «Настройки > Данные > Ноды».
     NodeSettingsDialog *openNodeSettings(bool modal = true);
+    // «Агенты хостов»: одно окно, повторный вызов поднимает его.
+    AgentsDialog *openAgents(bool modal = true);
     // «Помощь > О программе».
     AboutDialog *openAbout(bool modal = true);
     FFmpegDialog *openFFmpeg(bool modal = true);
@@ -325,6 +328,7 @@ private:
     QPointer<TopologyMapDialog> m_topology;
     QPointer<ResourceMonitorDialog> m_resourceMonitor;
     QPointer<WebServerDialog> m_webServer;
+    QPointer<AgentsDialog> m_agents;
     QPointer<CoreSettingsDialog> m_coreSettings;
     // Предупреждения о занятом порте веб-сервера и ноды, уже показанные в строке состояния.
     QSet<QString> m_portWarnings;

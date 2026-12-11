@@ -7,11 +7,13 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QJsonDocument>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
@@ -20,6 +22,8 @@
 #include <QPushButton>
 #include <QStandardItemModel>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 namespace dno {
 
@@ -39,6 +43,13 @@ qint64 num(const QJsonObject &object, const char *key)
 
 const QString titleText = QStringLiteral("Восстановить из образа");
 
+QString tableText(const QString &table)
+{
+    return table == QLatin1String("gpt") ? QStringLiteral("GPT")
+           : table == QLatin1String("dos") ? QStringLiteral("MBR")
+                                           : QStringLiteral("без таблицы");
+}
+
 // Действия плана, при которых раздел образа переносится на цель.
 bool activeAction(const QString &action)
 {
@@ -53,8 +64,10 @@ RestoreImageDialog::RestoreImageDialog(CoreConnection *connection, const Target 
 {
     setWindowTitle(titleText);
     setMinimumWidth(620);
+    setMinimumWidth(760);
     auto *layout = new QVBoxLayout(this);
     auto *form = new QFormLayout;
+    m_form = form;
     auto *fileRow = new QHBoxLayout;
     m_path = new QLineEdit;
     m_path->setReadOnly(true);
@@ -63,6 +76,18 @@ RestoreImageDialog::RestoreImageDialog(CoreConnection *connection, const Target 
     fileRow->addWidget(m_path, 1);
     fileRow->addWidget(browse);
     form->addRow(QStringLiteral("Образ:"), fileRow);
+    m_mode = new QComboBox;
+    m_mode->addItem(QStringLiteral("Раздел образа"), QStringLiteral("partition"));
+    m_mode->addItem(QStringLiteral("Весь диск образа (таблица разделов и все разделы)"), QStringLiteral("disk"));
+    if (target.wholeDisk) {
+        // Выбран диск: раздел восстанавливать некуда.
+        if (auto *model = qobject_cast<QStandardItemModel *>(m_mode->model()))
+            model->item(0)->setEnabled(false);
+        m_mode->setItemData(0, QStringLiteral("Выберите в редакторе раздел или свободное место"), Qt::ToolTipRole);
+    }
+    m_mode->setItemData(1, QStringLiteral("Все разделы диска %1 удаляются, таблица и разделы создаются как в образе")
+                               .arg(target.disk), Qt::ToolTipRole);
+    form->addRow(QStringLiteral("Восстановить:"), m_mode);
     m_partition = new QComboBox;
     m_partition->setEnabled(false);
     form->addRow(QStringLiteral("Раздел образа:"), m_partition);
@@ -78,6 +103,18 @@ RestoreImageDialog::RestoreImageDialog(CoreConnection *connection, const Target 
                                         "заменяется с перезагрузкой хоста"));
     form->addRow(QString(), m_reboot);
     layout->addLayout(form);
+    // Диск хоста до и после восстановления.
+    auto *beforeTitle = new QLabel(QStringLiteral("Сейчас:"));
+    m_before = new PartitionBarWidget;
+    m_before->setInteractive(false);
+    auto *afterTitle = new QLabel(QStringLiteral("После восстановления:"));
+    m_after = new PartitionBarWidget;
+    m_after->setInteractive(false);
+    m_after->setPlaceholder(QStringLiteral("Откройте образ"));
+    layout->addWidget(beforeTitle);
+    layout->addWidget(m_before);
+    layout->addWidget(afterTitle);
+    layout->addWidget(m_after);
     m_hint = new HintLabel(QStringLiteral("Откройте образ, сохранённый клонированием разделов"));
     m_hint->setWordWrap(true);
     m_hint->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -104,6 +141,30 @@ RestoreImageDialog::RestoreImageDialog(CoreConnection *connection, const Target 
         requestPlan();
     });
     connect(m_reboot, &QCheckBox::toggled, this, [this] { requestPlan(); });
+    connect(m_mode, &QComboBox::currentIndexChanged, this, [this] {
+        if (!m_syncing)
+            setWholeDisk(m_mode->currentData().toString() == QLatin1String("disk"));
+    });
+    setWholeDisk(target.wholeDisk);
+}
+
+void RestoreImageDialog::setWholeDisk(bool whole)
+{
+    m_wholeDisk = whole;
+    m_syncing = true;
+    m_mode->setCurrentIndex(whole ? 1 : 0);
+    m_syncing = false;
+    if (auto *label = qobject_cast<QLabel *>(m_form->labelForField(m_partition)))
+        label->setText(whole ? QStringLiteral("Диск образа:") : QStringLiteral("Раздел образа:"));
+    m_targetText->setText(whole ? QStringLiteral("%1: диск %2 целиком").arg(m_target.host, m_target.disk)
+                                : QStringLiteral("%1: %2").arg(m_target.host, m_target.text));
+    m_form->setRowVisible(m_method, !whole);
+    m_form->setRowVisible(m_reboot, !whole);
+    m_choice.clear();
+    m_disk = {};
+    m_plan = {};
+    m_row = {};
+    fillChoices();
 }
 
 void RestoreImageDialog::openImage(const QString &path)
@@ -134,14 +195,42 @@ void RestoreImageDialog::applyImage(const QJsonObject &summary)
     m_imageId = str(summary, "id");
     m_imageName = str(summary, "name");
     m_path->setText(str(summary, "path"));
+    m_summary = summary;
     m_choice.clear();
+    fillChoices();
+}
+
+void RestoreImageDialog::fillChoices()
+{
     m_syncing = true;
     m_partition->clear();
     int best = -1;
     int bestScore = -1;
-    const QJsonArray disks = summary.value(QStringLiteral("inspect")).toObject().value(QStringLiteral("disks")).toArray();
+    const QJsonArray disks = m_summary.value(QStringLiteral("inspect")).toObject().value(QStringLiteral("disks")).toArray();
     for (const QJsonValue &diskValue : disks) {
-        for (const QJsonValue &value : diskValue.toObject().value(QStringLiteral("partitions")).toArray()) {
+        const QJsonObject disk = diskValue.toObject();
+        const QJsonArray parts = disk.value(QStringLiteral("partitions")).toArray();
+        if (m_wholeDisk) {
+            int saved = 0;
+            for (const QJsonValue &value : parts)
+                saved += value.toObject().value(QStringLiteral("available")).toBool() ? 1 : 0;
+            if (saved == 0)
+                continue;
+            const bool whole = disk.value(QStringLiteral("whole")).toBool();
+            QString text = QStringLiteral("%1 (%2, %3, разделов: %4)")
+                               .arg(str(disk, "path"), tableText(str(disk, "table")), cloneSizeText(num(disk, "size")))
+                               .arg(saved);
+            if (!whole)
+                text += QStringLiteral(", в образе не весь диск");
+            m_partition->addItem(text, str(disk, "path"));
+            const int score = whole ? 1 : 0;
+            if (score > bestScore) {
+                bestScore = score;
+                best = m_partition->count() - 1;
+            }
+            continue;
+        }
+        for (const QJsonValue &value : parts) {
             const QJsonObject part = value.toObject();
             if (!part.value(QStringLiteral("available")).toBool())
                 continue;
@@ -172,11 +261,128 @@ void RestoreImageDialog::applyImage(const QJsonObject &summary)
     m_partition->setCurrentIndex(best);
     m_partition->setEnabled(m_partition->count() > 0);
     m_syncing = false;
+    updateBars();
+    if (m_summary.isEmpty())
+        return;
     if (m_imageId.isEmpty() || m_partition->count() == 0) {
-        setNotReady(QStringLiteral("В образе нет разделов, которые можно восстановить"));
+        setNotReady(m_wholeDisk ? QStringLiteral("В образе нет дисков с сохранёнными разделами")
+                                : QStringLiteral("В образе нет разделов, которые можно восстановить"));
         return;
     }
     requestPlan();
+}
+
+CloneInspect RestoreImageDialog::targetDisk() const
+{
+    CloneInspect inspect = parseCloneInspect(m_target.inspect);
+    QList<CloneDisk> disks;
+    for (const CloneDisk &disk : std::as_const(inspect.disks)) {
+        if (disk.path == m_target.disk)
+            disks.append(disk);
+    }
+    inspect.disks = disks;
+    return inspect;
+}
+
+void RestoreImageDialog::updateBars()
+{
+    const CloneInspect inspect = targetDisk();
+    if (inspect.disks.isEmpty()) {
+        m_before->setDisks({});
+        m_before->setPlaceholder(QStringLiteral("Разметка хоста не прочитана"));
+    }
+    const QString key = m_partition->currentData().toString();
+    if (!m_wholeDisk) {
+        const ClonePlanTarget *plan = m_plan.target(m_target.iid);
+        const bool matched = !m_row.isEmpty() && activeAction(str(m_row, "action")) && relevant(str(m_row, "choice"));
+        m_before->setDisks(cloneCurrentBars(inspect, matched ? plan : nullptr, key));
+        if (matched)
+            m_after->setDisks(clonePlanBars(inspect, plan, key));
+        else {
+            m_after->setDisks({});
+            m_after->setPlaceholder(m_summary.isEmpty() ? QStringLiteral("Откройте образ") : QStringLiteral("Нет плана"));
+        }
+        return;
+    }
+    // Диск целиком: сейчас - все разделы диска отмечены как удаляемые, после - разделы образа.
+    QList<PartitionDisk> before = cloneCurrentBars(inspect, nullptr);
+    for (PartitionDisk &disk : before) {
+        for (PartitionSegment &segment : disk.segments) {
+            if (segment.kind == PartitionSegment::Partition) {
+                segment.replaced = true;
+                segment.toolTip += QStringLiteral("\nБудет удалён");
+            }
+        }
+    }
+    m_before->setDisks(before);
+    const QJsonArray layout = m_disk.value(QStringLiteral("layout")).toArray();
+    if (layout.isEmpty() || inspect.disks.isEmpty()) {
+        m_after->setDisks({});
+        m_after->setPlaceholder(m_summary.isEmpty() ? QStringLiteral("Откройте образ") : QStringLiteral("Нет плана"));
+        return;
+    }
+    // Точки монтирования разделов образа - для подписей.
+    QHash<QString, QString> mounts;
+    for (const QJsonValue &diskValue : m_summary.value(QStringLiteral("inspect")).toObject().value(QStringLiteral("disks")).toArray()) {
+        for (const QJsonValue &value : diskValue.toObject().value(QStringLiteral("partitions")).toArray())
+            mounts.insert(str(value.toObject(), "key"), str(value.toObject(), "fstab_mount"));
+    }
+    const CloneDisk &target = inspect.disks.first();
+    PartitionDisk after;
+    after.title = QStringLiteral("%1, %2, %3 (как в образе)")
+                      .arg(target.path, cloneSizeText(target.size), tableText(str(m_disk, "table")));
+    after.size = target.size;
+    qint64 cursor = Mib;
+    QList<PartitionSegment> segments;
+    for (const QJsonValue &value : layout) {
+        const QJsonObject entry = value.toObject();
+        PartitionSegment segment;
+        segment.kind = str(entry, "key").isEmpty() ? PartitionSegment::Partition : PartitionSegment::Created;
+        segment.unavailable = str(entry, "key").isEmpty();
+        segment.key = str(entry, "key");
+        segment.start = num(entry, "start");
+        segment.size = num(entry, "size");
+        segment.fstype = entry.value(QStringLiteral("swap")).toBool() ? QStringLiteral("swap") : str(entry, "fstype");
+        const int number = entry.value(QStringLiteral("number")).toInt();
+        QStringList bits{QString::number(number)};
+        if (!segment.fstype.isEmpty())
+            bits.append(segment.fstype);
+        const QString mount = mounts.value(segment.key);
+        if (!mount.isEmpty())
+            bits.append(mount);
+        else if (!str(entry, "label").isEmpty())
+            bits.append(str(entry, "label"));
+        segment.text = bits.join(QLatin1Char(' '));
+        QStringList tip{QStringLiteral("Раздел %1 (в образе %2)").arg(number).arg(str(entry, "path")),
+                        QStringLiteral("Размер: %1").arg(cloneSizeText(segment.size))};
+        if (segment.unavailable)
+            tip.append(QStringLiteral("В образе нет данных раздела: он будет пустым"));
+        if (!str(entry, "fs_uuid").isEmpty())
+            tip.append(QStringLiteral("UUID: %1").arg(str(entry, "fs_uuid")));
+        segment.toolTip = tip.join(QLatin1Char('\n'));
+        if (segment.start - cursor >= 8 * Mib) {
+            PartitionSegment gap;
+            gap.kind = PartitionSegment::Free;
+            gap.start = cursor;
+            gap.size = segment.start - cursor;
+            gap.text = QStringLiteral("свободно");
+            gap.toolTip = QStringLiteral("Свободно: %1").arg(cloneSizeText(gap.size));
+            segments.append(gap);
+        }
+        cursor = std::max(cursor, segment.start + segment.size);
+        segments.append(segment);
+    }
+    if (target.size - cursor >= 8 * Mib) {
+        PartitionSegment tail;
+        tail.kind = PartitionSegment::Free;
+        tail.start = cursor;
+        tail.size = target.size - cursor;
+        tail.text = QStringLiteral("свободно");
+        tail.toolTip = QStringLiteral("Свободно: %1").arg(cloneSizeText(tail.size));
+        segments.append(tail);
+    }
+    after.segments = segments;
+    m_after->setDisks({after});
 }
 
 bool RestoreImageDialog::relevant(const QString &value) const
@@ -208,6 +414,26 @@ void RestoreImageDialog::requestPlan()
         return;
     m_ready = false;
     m_restore->setEnabled(false);
+    if (m_wholeDisk) {
+        const int seq = ++m_planSeq;
+        const QJsonObject body{{QStringLiteral("source"), m_imageId},
+                               {QStringLiteral("targets"), QJsonArray{m_target.iid}},
+                               {QStringLiteral("disk"), QJsonObject{{QStringLiteral("image"), key},
+                                                                   {QStringLiteral("target"), m_target.disk}}}};
+        m_hint->setText(QStringLiteral("Проверка…"));
+        m_connection->request("POST", QStringLiteral("/clone/plan"), body, {}, this, [this, seq](const ApiResult &result) {
+            if (seq != m_planSeq)
+                return;
+            if (!result.ok) {
+                setNotReady(result.code == QLatin1String("stale")
+                                ? QStringLiteral("Разметка хоста прочитана давно или образ закрыт: обновите разметку и откройте образ заново")
+                                : QStringLiteral("План не построен: %1").arg(result.message));
+                return;
+            }
+            applyPlan(result.object());
+        });
+        return;
+    }
     QString pin = m_choice;
     if (pin.isEmpty() && !m_target.device.isEmpty())
         pin = QStringLiteral("replace:") + m_target.device;
@@ -239,8 +465,23 @@ void RestoreImageDialog::applyPlan(const QJsonObject &plan)
     // Ответы на прежние запросы плана больше не нужны.
     ++m_planSeq;
     const QJsonObject item = plan.value(QStringLiteral("targets")).toArray().first().toObject();
-    m_row = item.value(QStringLiteral("rows")).toArray().first().toObject();
+    m_plan = parseClonePlan(plan);
     m_planHash = str(plan, "plan_hash");
+    if (m_wholeDisk) {
+        m_disk = item.value(QStringLiteral("disk")).toObject();
+        m_row = {};
+        updateBars();
+        const QString reason = str(m_disk, "reason").isEmpty() ? str(item, "reason") : str(m_disk, "reason");
+        if (!reason.isEmpty() || m_disk.isEmpty()) {
+            setNotReady(reason.isEmpty() ? QStringLiteral("Диск образа сюда не восстановить") : reason);
+            return;
+        }
+        m_hint->setText(m_disk.value(QStringLiteral("warnings")).toVariant().toStringList().join(QLatin1Char('\n')));
+        m_ready = !m_planHash.isEmpty();
+        m_restore->setEnabled(m_ready);
+        return;
+    }
+    m_row = item.value(QStringLiteral("rows")).toArray().first().toObject();
     QList<QJsonObject> choices;
     for (const QJsonValue &value : m_row.value(QStringLiteral("choices")).toArray()) {
         if (relevant(str(value.toObject(), "value")))
@@ -276,6 +517,7 @@ void RestoreImageDialog::applyPlan(const QJsonObject &plan)
     m_method->setCurrentIndex(m_method->findData(matched ? chosen : m_sentChoice));
     m_method->setEnabled(m_method->count() > 1);
     m_syncing = false;
+    updateBars();
     if (matched) {
         m_choice = chosen;
         QStringList lines;
@@ -326,6 +568,18 @@ void RestoreImageDialog::setNotReady(const QString &reason)
 QJsonObject RestoreImageDialog::runBody() const
 {
     const QString key = m_partition->currentData().toString();
+    if (m_wholeDisk) {
+        return {{QStringLiteral("action"), QStringLiteral("clone")},
+                {QStringLiteral("source"), m_imageId},
+                {QStringLiteral("targets"), QJsonArray{m_target.iid}},
+                {QStringLiteral("disk"), QJsonObject{{QStringLiteral("image"), key}, {QStringLiteral("target"), m_target.disk}}},
+                {QStringLiteral("options"), QJsonObject{{QStringLiteral("transport"), QStringLiteral("relay")},
+                                                        {QStringLiteral("parallel"), 1},
+                                                        {QStringLiteral("compression"), QStringLiteral("auto")},
+                                                        {QStringLiteral("screen"), false},
+                                                        {QStringLiteral("confirm"), true},
+                                                        {QStringLiteral("plan_hash"), m_planHash}}}};
+    }
     return {{QStringLiteral("action"), QStringLiteral("clone")},
             {QStringLiteral("source"), m_imageId},
             {QStringLiteral("partitions"), QJsonArray{QJsonObject{{QStringLiteral("key"), key}}}},
@@ -342,6 +596,14 @@ QJsonObject RestoreImageDialog::runBody() const
 
 QString RestoreImageDialog::confirmText() const
 {
+    if (m_wholeDisk) {
+        QString text = QStringLiteral("Восстановить на хосте %1 диск образа «%2»:\n%3\n\nна диск %4 целиком.")
+                           .arg(m_target.host, m_imageName, m_partition->currentText(), m_target.disk);
+        const QStringList warnings = m_disk.value(QStringLiteral("warnings")).toVariant().toStringList();
+        if (!warnings.isEmpty())
+            text += QStringLiteral("\n\nВнимание:\n") + warnings.join(QLatin1Char('\n'));
+        return text + QStringLiteral("\n\nПродолжить?");
+    }
     QString text = QStringLiteral("Восстановить на хосте %1 раздел образа «%2»:\n%3\n\nКуда: %4\nСпособ: %5")
                        .arg(m_target.host, m_imageName, m_partition->currentText(), m_target.text, m_method->currentText());
     const QStringList warnings = m_row.value(QStringLiteral("warnings")).toVariant().toStringList();

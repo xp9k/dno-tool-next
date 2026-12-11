@@ -98,6 +98,10 @@ _VALIDATORS: dict[str, dict[str, Callable[[Any], Any]] | Callable[[Any], Any]] =
     "execution": {
         "thread_count": lambda v: _int(v, *THREAD_COUNT_RANGE, "execution.thread_count"),
     },
+    # Хранилище образов разделов (core/hosts/clone/store.py): пусто - <данные ядра>/images.
+    "images": {
+        "directory": lambda v: _str(v, "images.directory", 1024).strip(),
+    },
     "log": {
         "level": lambda v: _choice(v, logging_setup.LEVELS, "log.level"),
         "journal_level": lambda v: _choice(v, logging_setup.LEVELS, "log.journal_level"),

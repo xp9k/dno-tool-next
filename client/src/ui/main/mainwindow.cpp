@@ -25,6 +25,7 @@
 #include "ui/main/customtoolbar.h"
 #include "ui/common/coredata.h"
 #include "ui/hosts/deviceeditdialog.h"
+#include "ui/hosts/hostagenttab.h"
 #include "ui/main/devicelist.h"
 #include "ui/main/devicetree.h"
 #include "ui/main/hostfeatures.h"
@@ -48,6 +49,7 @@
 #include "ui/tools/snapshots.h"
 #include "ui/main/hostinfo.h"
 #include "ui/settings/nodesettings.h"
+#include "ui/settings/agentsdialog.h"
 #include "ui/about/aboutdialog.h"
 #include "ui/common/icons.h"
 #include "ui/scanner/ipscanner.h"
@@ -382,6 +384,8 @@ void MainWindow::setupMenu()
     QMenu *data = addMenu(settings, QStringLiteral("menu_commands"), QStringLiteral("Данные"));
     connect(add(data, QStringLiteral("menu_nodes"), QStringLiteral("Ноды")), &QAction::triggered, this,
             [this] { openNodeSettings(); });
+    connect(add(data, QStringLiteral("menu_hosts"), QStringLiteral("Агенты хостов")), &QAction::triggered, this,
+            [this] { openAgents(); });
     connect(add(data, QStringLiteral("command"), QStringLiteral("Редактировать задачи"), nullptr,
                 QKeySequence(QStringLiteral("Ctrl+E"))),
             &QAction::triggered, this, &MainWindow::showCommandEditor);
@@ -1308,6 +1312,25 @@ AboutDialog *MainWindow::openAbout(bool modal)
     return dialog;
 }
 
+AgentsDialog *MainWindow::openAgents(bool modal)
+{
+    if (m_agents) {
+        m_agents->show();
+        m_agents->raise();
+        m_agents->activateWindow();
+        return m_agents;
+    }
+    auto *dialog = new AgentsDialog(m_connection, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    m_agents = dialog;
+    if (modal) {
+        dialog->exec();
+        return nullptr;
+    }
+    dialog->show();
+    return dialog;
+}
+
 NodeSettingsDialog *MainWindow::openNodeSettings(bool modal)
 {
     auto *dialog = new NodeSettingsDialog(m_connection, this);
@@ -1532,6 +1555,8 @@ void MainWindow::onEvent(const QJsonObject &event)
     const QJsonObject data = event.value(QStringLiteral("data")).toObject();
     if (type == QLatin1String("web.state") && m_webServer)
         m_webServer->handleEvent(type, data);
+    if (m_agents && (type.startsWith(QLatin1String("agents.")) || type == QLatin1String("hosts.changed")))
+        m_agents->handleEvent(type, data);
     // Сервер не запустился: порт занят службой, программой другого пользователя или другой
     // программой (в том числе при автозапуске). Одно предупреждение на причину.
     if ((type == QLatin1String("web.state") || type == QLatin1String("nodes.server"))
@@ -1784,6 +1809,8 @@ void MainWindow::editHost(const QString &iid)
         const QJsonObject host = result.object().value(QStringLiteral("host")).toObject();
         auto *dialog = new DeviceEditDialog(m_data, host, this);
         dialog->setAttribute(Qt::WA_DeleteOnClose);
+        // Агент хоста: состояние из отчётов и привязка (действия сразу, без «OK»).
+        dialog->tabs()->addTab(new HostAgentTab(m_connection, iid), QStringLiteral("Агент"));
         connect(dialog, &DeviceEditDialog::submitted, this, [this, dialog, iid] {
             const QJsonObject changes = dialog->changes();
             if (changes.isEmpty()) {

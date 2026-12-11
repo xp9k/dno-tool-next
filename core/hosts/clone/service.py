@@ -29,6 +29,7 @@ btrfs-progs (а копирование файлов - в btrfs).
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import logging
 import re
@@ -38,6 +39,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from protocol.recovery import IMAGE_MODE
+from core.hosts.clone.recovery import RecoveryConnection
 from core.commands.device import Device
 from core.context import CtxThread, CtxTimer
 from core.errors import Busy, CoreError, Invalid, NotFound
@@ -119,6 +122,7 @@ class _Host:
     role: str
     rows: list[dict[str, Any]] = field(default_factory=list)
     inspect: dict[str, Any] = field(default_factory=dict)
+    recovery: Any = None
     connection: CloneConnection | None = None
     prepared: dict[str, dict[str, Any]] = field(default_factory=dict)
     done_keys: list[str] = field(default_factory=list)
@@ -170,6 +174,12 @@ class _Run:
     finished: bool = False
     # Образ: источник (развёртывание) - {path, data, owner, members}, приёмник (save_image) - {path, owner}.
     image: dict[str, Any] | None = None
+    # Наблюдатель запуска без окна (консоль DNO Recovery): получает те же события, что и окно.
+    listener: Callable[[str, dict[str, Any]], None] | None = None
+    # Восстановление диска целиком из образа: сведения plan_disk (новая таблица, разделы образа).
+    disk: dict[str, Any] | None = None
+    # Сохранение диска целиком: путь диска источника (описание образа хранит все его разделы).
+    whole_disk: str = ""
 
 
 class CloneService:
@@ -189,6 +199,8 @@ class CloneService:
         # Открытые образы: iid источника -> {path, data, owner, members}.
         self._images: dict[str, dict[str, Any]] = {}
         # Хост в режиме обслуживания редактора разделов (вход туда - только временным ключом редактора).
+        self.partition_lock = threading.Lock()
+        self.recovery_session: Callable[[str], Any] = lambda _iid: None
         self.agent_busy: Callable[[str], bool] = lambda _iid: False
 
     # ------------------------------------------------------------------ анализ в памяти
@@ -272,7 +284,9 @@ class CloneService:
         pins = body.get("pins") or {}
         if not isinstance(source, str) or not source:
             raise Invalid("Не выбран источник")
-        if not isinstance(partitions, list) or not partitions:
+        if body.get("disk") is not None and not partitions:
+            partitions = []
+        elif not isinstance(partitions, list) or not partitions:
             raise Invalid("Не выбраны разделы")
         if any(not isinstance(p, dict) or not isinstance(p.get("key"), str) for p in partitions):
             raise Invalid("partitions - список объектов с key")
@@ -288,22 +302,47 @@ class CloneService:
             raise Invalid("allow_reboot - true или false")
         return source, partitions, targets, pins, allow_reboot
 
-    def plan(self, body: dict[str, Any]) -> dict[str, Any]:
-        return self._compute(*self._selection(body))[0]
+    @staticmethod
+    def _disk_choice(body: dict[str, Any]) -> dict[str, str] | None:
+        """Восстановление диска целиком: {image: диск образа, target: диск цели} или None."""
+        disk = body.get("disk")
+        if disk is None:
+            return None
+        if (not isinstance(disk, dict) or not isinstance(disk.get("image"), str) or not disk["image"]
+                or not isinstance(disk.get("target"), str) or not disk["target"]):
+            raise Invalid("disk - объект {image, target}: диск образа и диск цели")
+        return {"image": disk["image"], "target": disk["target"]}
 
-    def _compute(self, source: str, partitions, targets, pins, allow_reboot: bool = False):
+    def plan(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self._compute(*self._selection(body), disk=self._disk_choice(body))[0]
+
+    def _compute(self, source: str, partitions, targets, pins, allow_reboot: bool = False,
+                 disk: dict[str, str] | None = None):
         if not (isinstance(source, str) and source.startswith("image:")):
             # Источник и цели проверяются вместе: окно узнаёт сразу все устаревшие анализы.
             self._inspections_of([source, *targets])
         source_inspect = self.inspection(source)
+        if disk is not None:
+            if not source.startswith("image:"):
+                raise Invalid("Диск целиком восстанавливается только из образа")
+            if len(targets) != 1:
+                raise Invalid("Диск целиком восстанавливается на один хост")
         try:
+            if disk is not None:
+                partitions = planner.disk_selection(source_inspect, disk["image"])
             sources = planner.source_rows(source_inspect, partitions)
         except ValueError as error:
             raise Invalid(str(error)) from None
         if not sources:
             raise Invalid("Не выбраны разделы")
         inspects = {iid: self.inspection(iid) for iid in targets}
-        plans = planner.plan_all(sources, inspects, pins, allow_reboot)
+        layouts: dict[str, dict[str, Any]] = {}
+        if disk is not None:
+            rows, layouts[targets[0]] = planner.plan_disk(sources, source_inspect, inspects[targets[0]],
+                                                          disk["image"], disk["target"])
+            plans = {targets[0]: rows}
+        else:
+            plans = planner.plan_all(sources, inspects, pins, allow_reboot)
         digest = planner.plan_hash(source, sources, source_inspect, plans, inspects)
         items = []
         for iid in targets:
@@ -311,12 +350,17 @@ class CloneService:
             active = [r for r in rows if r["action"] in ACTIVE]
             reason = "" if active else "Ни один раздел не помещается на цель" if any(
                 r["action"] == "none" for r in rows) else "Ничего не переносится"
-            items.append({"iid": iid, "rows": rows, "ok_rows": len(active), "reason": reason})
+            item = {"iid": iid, "rows": rows, "ok_rows": len(active), "reason": reason}
+            if iid in layouts:
+                item["disk"] = layouts[iid]
+                item["reason"] = layouts[iid]["reason"] or reason
+            items.append(item)
         return {"targets": items, "plan_hash": digest}, sources, plans, inspects, source_inspect
 
     # ------------------------------------------------------------------ запуск
 
-    def start(self, client_id: str, body: dict[str, Any], owner: Any = None) -> dict[str, Any]:
+    def start(self, client_id: str, body: dict[str, Any], owner: Any = None,
+              listener: Callable[[str, dict[str, Any]], None] | None = None) -> dict[str, Any]:
         run_id = str(body.get("run_id") or "")
         action = str(body.get("action") or "")
         if not RUN_ID_RE.match(run_id):
@@ -350,8 +394,12 @@ class CloneService:
             else:
                 source_host = _Host(source_iid, self._device(source_iid), "source")
             target_hosts = [_Host(iid, self._device(iid), "target") for iid in targets]
+            disk = self._disk_choice(body)
             result, sources, plans, inspects, source_inspect = self._compute(source_iid, partitions, targets, pins,
-                                                                             allow_reboot)
+                                                                             allow_reboot, disk)
+            layout = result["targets"][0].get("disk") if disk is not None else None
+            if layout is not None and layout.get("reason"):
+                raise Invalid(layout["reason"])
             if action == "clone":
                 if options.get("confirm") is not True:
                     raise Invalid("Клонирование нужно подтвердить")
@@ -362,15 +410,31 @@ class CloneService:
                 host.inspect = inspects[host.iid]
             source_host.inspect = source_inspect
             hosts = target_hosts if action == "dry_run" else [source_host] + target_hosts
-            run = _Run(client_id, run_id, action, hosts, options, source=source_host, sources=sources, image=image)
+            run = _Run(client_id, run_id, action, hosts, options, source=source_host, sources=sources, image=image,
+                       disk=layout)
             run.op = uuid.uuid4().hex[:16]
-        with self._lock:
+        run.listener = listener
+        with self.partition_lock, self._lock:
+            if body.get(IMAGE_MODE):
+                if body[IMAGE_MODE] is not True or action not in ("save_image", "clone") or run.image is None:
+                    raise Invalid("Recovery поддерживает сохранение и восстановление образов")
+                devices = [h for h in run.hosts if not h.iid.startswith("image:")]
+                if len(devices) != 1:
+                    raise Invalid("Выберите один хост Recovery")
+                device = devices[0]
+                session = self.recovery_session(device.iid)
+                if not session or session.method != "recovery" or not session.link:
+                    raise Busy("Нет свободного сеанса Recovery")
+                if any(row.get("reboot") for row in device.rows):
+                    raise Invalid("В Recovery недоступна разметка с перезагрузкой")
+                device.recovery = session
+                run.options.update(transport="relay", screen=False)
             if run_id in self._runs:
                 raise Invalid("Запуск с таким номером уже идёт")
             if action != "inspect":
                 # Образ-источник не занимается: из одного образа можно разворачивать несколько запусков.
                 lockable = [h for h in run.hosts if not h.iid.startswith("image:")]
-                agents = [h.device.name or h.iid for h in lockable if self.agent_busy(h.iid)]
+                agents = [h.device.name or h.iid for h in lockable if not h.recovery and self.agent_busy(h.iid)]
                 if agents:
                     raise Busy("Хосты в режиме обслуживания (редактор разделов): " + ", ".join(agents))
                 taken = [h.device.name or h.iid for h in lockable if h.iid in self._busy]
@@ -392,14 +456,22 @@ class CloneService:
         source_iid = body.get("source")
         partitions = body.get("partitions")
         target = body.get("image")
+        whole = body.get("disk")
         if not isinstance(source_iid, str) or not source_iid or source_iid.startswith("image:"):
             raise Invalid("Источник образа - хост")
+        if whole is not None and (not isinstance(whole, str) or not whole):
+            raise Invalid("disk - путь диска источника")
+        # Копия: раздел загрузчика BIOS помечается сохраняемым только для этого запуска.
+        source_inspect = copy.deepcopy(self.inspection(source_iid)) if whole else None
+        if whole:
+            partitions = self._whole_selection(source_inspect, whole)
         if not isinstance(partitions, list) or not partitions or any(
                 not isinstance(p, dict) or not isinstance(p.get("key"), str) for p in partitions):
             raise Invalid("Не выбраны разделы")
         if not isinstance(target, dict):
             raise Invalid("image - объект {path}")
-        source_inspect = self.inspection(source_iid)
+        if source_inspect is None:
+            source_inspect = self.inspection(source_iid)
         try:
             sources = planner.source_rows(source_inspect, partitions)
         except ValueError as error:
@@ -414,9 +486,33 @@ class CloneService:
         path = images.image_path(target.get("path"))
         image = {"path": path, "owner": owner}
         run = _Run(client_id, run_id, "save_image", [source_host], options, source=source_host, sources=sources,
-                   image=image)
+                   image=image, whole_disk=whole or "")
         run.op = uuid.uuid4().hex[:16]
         return run
+
+    @staticmethod
+    def _whole_selection(inspect: dict[str, Any], path: str) -> list[dict[str, Any]]:
+        """Разделы диска для образа диска целиком: все, что можно прочитать, и подкачка (её описание).
+
+        Раздел загрузчика BIOS (без ФС, мегабайт) сохраняется образом раздела: без него диск BIOS с GPT
+        не загрузится. Остальные недоступные разделы попадают в описание без данных (окно восстановления
+        создаёт их пустыми и предупреждает).
+        """
+        disk = next((d for d in inspect.get("disks") or [] if d.get("path") == path), None)
+        if disk is None:
+            raise Invalid(f"Нет диска {path}")
+        selection = []
+        for part in disk.get("partitions") or []:
+            if part.get("extended"):
+                continue
+            if (not part.get("available") and str(part.get("parttype") or "").lower() == planner.BIOS_GRUB_GUID
+                    and not part.get("holders")):
+                part.update(available=True, method="image", reason="")
+            if part.get("available") or part.get("swap"):
+                selection.append({"key": part["key"]})
+        if not any(p.get("available") for p in disk.get("partitions") or []):
+            raise Invalid(f"На диске {path} нет разделов, которые можно сохранить")
+        return selection
 
     @staticmethod
     def _options(action: str, options: Any) -> dict[str, Any]:
@@ -459,6 +555,16 @@ class CloneService:
 
     def _event(self, run: _Run, kind: str, data: dict[str, Any]) -> None:
         self._publish(kind, {"client_id": run.client_id, "run_id": run.run_id, **data})
+        self._tell(run, kind, data)
+
+    @staticmethod
+    def _tell(run: _Run, kind: str, data: dict[str, Any]) -> None:
+        if run.listener is None:
+            return
+        try:
+            run.listener(kind, data)
+        except Exception:  # noqa: BLE001 - наблюдатель не останавливает запуск
+            log.exception("Наблюдатель запуска клонирования")
 
     def _emit(self, run: _Run, host: _Host, **values: Any) -> None:
         with run.lock:
@@ -531,9 +637,11 @@ class CloneService:
             flushing.join(1)
             self._flush(run)
             aborted = run.cancel.is_set() or run.hard.is_set()
+            finished = {"action": run.action, "aborted": aborted, "ok": ok, "failed": failed}
             if not run.detach.is_set():
-                self._event(run, "clone.finished", {"action": run.action, "aborted": aborted,
-                                                    "ok": ok, "failed": failed})
+                self._event(run, "clone.finished", finished)
+            else:
+                self._tell(run, "clone.finished", finished)
             with self._lock:
                 self._runs.pop(run.run_id, None)
                 for host in run.hosts:
@@ -545,7 +653,8 @@ class CloneService:
             return host.connection
         if not quiet:
             self._emit(run, host, state="connecting", phase="Подключение", percent=None)
-        connection = CloneConnection(host.device, self._connect_settings(), run.hard)
+        connection = (RecoveryConnection(host.recovery) if host.recovery else
+                      CloneConnection(host.device, self._connect_settings(), run.hard))
         with run.lock:
             run.connections.add(connection)
         try:
@@ -770,18 +879,25 @@ class CloneService:
         disks = []
         for disk in inspect.get("disks") or []:
             parts = []
+            whole = bool(run.whole_disk) and disk.get("path") == run.whole_disk
             for part in disk.get("partitions") or []:
-                if part["key"] not in written and not part.get("swap"):
+                # Образ диска целиком хранит все его разделы (без данных - только место и тип).
+                if not whole and part["key"] not in written and not part.get("swap"):
                     continue
-                if part.get("swap") and not any(s["key"] == part["key"] for s in run.sources):
+                if not whole and part.get("swap") and not any(s["key"] == part["key"] for s in run.sources):
+                    continue
+                if whole and part.get("extended"):
                     continue
                 record = images.partition_record(part)
                 record["stream"] = written.get(part["key"])
                 parts.append(record)
             if parts:
-                disks.append({"path": disk.get("path"), "model": disk.get("model") or "", "size": disk.get("size"),
-                              "table": disk.get("table"), "table_id": disk.get("table_id") or "",
-                              "partitions": parts})
+                record = {"path": disk.get("path"), "model": disk.get("model") or "", "size": disk.get("size"),
+                          "table": disk.get("table"), "table_id": disk.get("table_id") or "",
+                          "sector": disk.get("sector") or 512, "partitions": parts}
+                if whole:
+                    record["whole"] = True
+                disks.append(record)
         return {"kind": images.KIND, "format": images.FORMAT,
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "source": {"name": source.device.name or "", "host": source.device.host or "",
@@ -835,7 +951,7 @@ class CloneService:
                 connection = self._reboot_phase(run, host, connection, offline)
                 if connection is None:
                     return
-        steps = planner.steps_for(host.rows)
+        steps = planner.disk_steps(run.disk) if run.disk else planner.steps_for(host.rows)
         self._emit(run, host, state="preparing", phase="Разметка диска")
         reply = connection.run_script(["prepare", _encode({"op": run.op, "steps": steps, "dry_run": dry})],
                                       timeout=7200)
@@ -943,6 +1059,9 @@ class CloneService:
                 mapping["partuuid"][source["partuuid"]] = info["partuuid"]
             if source.get("path"):
                 mapping["device"][source["path"]] = "UUID=" + info["uuid"]
+        if run.disk:
+            # Диск восстанавливается целиком: прежних разделов цели не остаётся, ссылки ведут на диск образа.
+            return mapping
         # Разделы источника, которые не переносятся (EFI, /boot, корень, swap), - на разделы цели той же
         # роли: так копия fstab и настройки загрузчика в копии раздела EFI ведут на систему цели.
         replaced = {r["device"]: (host.prepared.get(r["key"]) or {}).get("uuid") or ""
@@ -992,9 +1111,10 @@ class CloneService:
                 "subvolumes": btrfs.get("subvolumes") or [], "readonly": btrfs.get("readonly") or [],
                 "compress": btrfs.get("compress") or "", "default_subvol": "" if merge else btrfs.get("default") or "",
                 "fstab_map": {} if merge else self._fstab_map(run, host),
-                # Образ раздела приносит UUID источника: после приёма раздел получает прежний UUID цели.
-                "keep_uuid": (row.get("old_uuid") or "") if row.get("action") == "replace" and row.get("keep_uuid")
-                and source.get("image") else ""}
+                # Образ раздела приносит UUID источника: после приёма раздел получает UUID раздела образа
+                # (восстановление) или прежний UUID цели.
+                "keep_uuid": (row.get("fs_uuid") or ((row.get("old_uuid") or "") if row.get("action") == "replace"
+                                                     and row.get("keep_uuid") else "")) if source.get("image") else ""}
 
     def _stream_format(self, run: _Run, part: dict[str, Any], hosts: list[_Host]) -> str:
         """Формат потока раздела для этих целей: образ раздела, tar или кадры btrfs (send)."""
@@ -1324,6 +1444,9 @@ class CloneService:
             elif row.get("hide"):
                 mounts += list(row["hide"])
         mounts += host.remount
+        if run.disk:
+            # Диск восстановлен целиком: fstab системы из образа уже ведёт на его разделы (UUID те же).
+            replace, append, swaps, failed = [], [], [], []
         self._emit(run, host, state="finalizing", phase="fstab цели")
         try:
             reply = connection.run_script(["finalize", _encode({

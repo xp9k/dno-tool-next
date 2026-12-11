@@ -2,7 +2,7 @@
 # Сборка ядра (PyInstaller): один spec для Windows и Linux.
 #   pyinstaller --noconfirm --distpath <каталог> --workpath <каталог> packaging/dno-core.spec
 #
-# Результат - один файл dno-core(.exe) со всеми библиотеками внутри (onefile). При запуске он
+# Результат - dno-core(.exe) с библиотеками внутри (onefile) и assets/setup рядом. При запуске он
 # распаковывает себя во временный каталог (около 140 МБ; в Windows это +1-2 с к запуску).
 # Переменные окружения:
 #   DNO_CORE_ONEDIR=1    вместо одного файла - dno-core(.exe) и рядом каталог dno-core-lib (onedir):
@@ -15,6 +15,8 @@
 
 import os
 import sys
+import tempfile
+from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -27,15 +29,26 @@ def source(*parts):
     return os.path.join(ROOT, *parts)
 
 
+sys.path[:0] = [ROOT, SPECPATH]
+from core_assets import prepare_agent, stage_assets  # noqa: E402
+from core.setup.recovery_keys import stage_identity  # noqa: E402
+
+identity = tempfile.TemporaryDirectory(prefix="recovery-identity-")
+stage_identity(Path(identity.name))
+
+agent_rpm = prepare_agent(Path(identity.name))
+
+
 # Файлы, которые ядро читает с диска (не импортирует): пути внутри сборки повторяют
 # пути в репозитории.
 datas = [
     (source("core", "hosts", "remote_session_lock.py"), os.path.join("core", "hosts")),
     (source("core", "hosts", "snapshots", "remote_snapshots.py"), os.path.join("core", "hosts", "snapshots")),
     (source("core", "hosts", "clone", "remote_clone.py"), os.path.join("core", "hosts", "clone")),
+    # Скрипт агента хоста: мастер и окно агентов отдают его готовым текстом (core/agents/build_script.py).
+    (source("core", "agents", "remote_agent.py"), os.path.join("core", "agents")),
     (source("core", "hosts", "recording", "remote_runtime.py"), os.path.join("core", "hosts", "recording")),
     (source("core", "hosts", "recording", "gst_rtsp_server.py"), os.path.join("core", "hosts", "recording")),
-    (source("core", "setup", "assets"), os.path.join("core", "setup", "assets")),
     # Без интерфейса веб-сервера страница входа отвечает 404.
     (source("core", "web", "static"), os.path.join("core", "web", "static")),
 ]
@@ -72,13 +85,14 @@ excludes = [
 
 analysis = Analysis(
     [os.path.join(SPECPATH, "dno_core_entry.py")],
-    pathex=[ROOT],
+    pathex=[ROOT, identity.name],
     datas=datas,
-    hiddenimports=hiddenimports,
+    hiddenimports=hiddenimports + ["_recovery_identity", "_agent_package"],
     excludes=excludes,
     noarchive=False,
 )
 archive = PYZ(analysis.pure)
+identity.cleanup()
 
 icon = source("client", "assets", "icons", "favicon.ico") if WINDOWS else None
 
@@ -95,3 +109,7 @@ else:
         contents_directory="dno-core-lib",
     )
     COLLECT(exe, analysis.binaries, analysis.datas, name="dno-core", upx=False)
+
+# COLLECT очищает каталог onedir. Копируем только после сборки.
+output = Path(DISTPATH) if ONEFILE else Path(DISTPATH) / "dno-core"
+stage_assets(output, agent_rpm)

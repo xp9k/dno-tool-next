@@ -96,6 +96,8 @@ public:
     void setCodec(Codec codec);
     // Разрешение (ScaleAuto или делитель); применяется, если kmsvnc его поддерживает.
     void setScale(int scale);
+    // Только виртуальный дисплей установщика Recovery, после ExtendedDesktopSize.
+    void setRecoverySize(QSize size);
     void setMaxFps(int fps);
     void requestFullUpdate();
 
@@ -118,12 +120,13 @@ signals:
     void veyonScreens(const QStringList &names, const QList<QRect> &geometries);
 
 private:
-    enum class Kind { Raw, Clipboard, Full, Scale, CursorShape, Quality, Codec, Fps };
+    enum class Kind { Raw, Clipboard, Full, Scale, DesktopSize, CursorShape, Quality, Codec, Fps };
     struct OutItem {
         Kind kind;
         QByteArray data;
         QString text;
         int value = 0;
+        QSize size = {};
     };
 
     void run();
@@ -141,6 +144,7 @@ private:
     void write(const QByteArray &data);
     void sendEncodings();
     void sendScale();
+    void sendRecoverySize();
     void requestUpdate();
     void scheduleRequest();
     void resizeImage(int width, int height);
@@ -188,6 +192,9 @@ private:
     QElapsedTimer m_clock;
     qint64 m_lastRequest = 0;
     int m_scalingVersion = 0;
+    std::optional<quint32> m_screenId;
+    quint32 m_screenFlags = 0;
+    QSize m_pendingSize;
     int m_fullWidth = 0;
     int m_fullHeight = 0;
     qint64 m_bytes = 0;

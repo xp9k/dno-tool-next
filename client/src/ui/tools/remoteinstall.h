@@ -10,13 +10,16 @@
 // У свободного места два варианта: начало и конец области. «Образ в память» (живой образ, rd.live.ram=1):
 // раздел образа после загрузки не нужен, установщик может стереть весь диск (полная переустановка). «Начать установку»
 // запускает install: образ потоком с ядра в раздел, ядро и initrd установщика в /boot, одноразовый
-// пункт GRUB, перезагрузка (страница «Выполнение»; «Подготовка» - образ, установщик и место); когда установщик открывает экран по VNC, окно «Установка - <хост>»
+// пункт GRUB, перезагрузка (страница «Выполнение»; «Подготовка» - образ, установщик и место); когда экран установщика отвечает, окно «Установка - <хост>»
 // открывается само (кнопка «Экран установки» - снова). «Убрать пункт загрузки» - install_cleanup.
 // Установка идёт и без окна: снова открытое окно при выборе хоста подключается к ней
 // (POST /partitions/runs/attach) и показывает ход, экран и «Прервать»; запуска нет, а экран установщика
-// отвечает - кнопка «Экран установки» ведёт к нему. Пароль VNC один на программу: по умолчанию задаётся при
-// сборке (DNO_INSTALL_VNC_PASSWORD), в окне его можно изменить. Раздел, куда этот образ уже записан, - отдельное место (written): образ
-// не записывается заново.
+// отвечает - кнопка «Экран установки» ведёт к нему. Экран установщика у обоих способов один: Xvnc на локальном
+// сокете хоста и TLS для ядра на 8811 (туннель source=recovery), без пароля VNC. Раздел, куда этот образ уже записан, - отдельное место (written): образ
+// не записывается заново. Способ «DNO Recovery по сети» (install с via: recovery) на диск хоста ничего не
+// пишет: хост перезагружается в DNO Recovery (или уже в нём), ядро раздаёт ядро, initrd и LiveOS образа по
+// HTTPS, установщик загружается в память. Место, «Образ в память» и «Сразу перезагрузить» у этого способа не
+// нужны и скрыты (видны только поля выбранного способа); нужен живой образ и установленный DNO Recovery.
 
 #include <QDialog>
 #include <QHash>
@@ -25,6 +28,7 @@
 
 class QCheckBox;
 class QComboBox;
+class QFormLayout;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -64,10 +68,14 @@ public:
     QString hostIid() const { return m_iid; }
     QLabel *status() const { return m_status; }
     QLineEdit *isoEdit() const { return m_isoPath; }
-    QLineEdit *passwordEdit() const { return m_password; }
     QComboBox *languageBox() const { return m_lang; }
     QCheckBox *rebootBox() const { return m_reboot; }
     QCheckBox *ramBox() const { return m_ram; }
+    // Способ запуска установщика: disk (раздел на диске хоста, GRUB) или recovery (DNO Recovery по сети).
+    QComboBox *viaBox() const { return m_via; }
+    bool viaRecovery() const;
+    QWidget *placeBox() const { return m_placeBox; }
+    QWidget *recoveryBox() const { return m_recoveryBox; }
     QTreeWidget *targets() const { return m_targets; }
     PartitionBarWidget *bars() const { return m_bars; }
     QPushButton *startButton() const { return m_start; }
@@ -97,19 +105,19 @@ public:
     // Тело запуска install (без run_id); пусто - запуск невозможен, причина - startReason().
     QJsonObject requestBody() const;
     QString startReason() const;
-    // Параметры экрана установщика (address, port, password) последнего запуска.
+    // Параметры экрана установщика (address, port, source) последнего запуска.
     QJsonObject vnc() const { return m_vnc; }
-
-    // Пароль VNC установщика по умолчанию (задаётся при сборке, DNO_INSTALL_VNC_PASSWORD); в окне его можно
-    // изменить, изменённый хранится в [ui.remote_install] password.
-    static QString defaultPassword();
 
     bool startInspect();
     // Идущая на хосте установка (ответ POST /partitions/runs/attach, поле run): окно подключается к ней.
     void adoptRun(const QJsonObject &run);
-    // Запуска нет, а экран установщика хоста отвечает (ответ attach, поле installer {address, port, password}):
-    // кнопка «Экран установки» ведёт к нему. Пароль - из ответа, иначе пароль программы.
+    // Запуска нет, а экран установщика хоста отвечает (ответ attach, поле installer {address, port, source}):
+    // кнопка «Экран установки» ведёт к нему.
     void adoptInstaller(const QJsonObject &installer);
+    // Сеанс режима обслуживания хоста (GET /partitions/agents, событие partitions.agent): открытый сеанс
+    // DNO Recovery позволяет запустить установщик без перезагрузки.
+    void applyAgent(const QJsonObject &agent);
+    bool recoverySession() const { return m_recoverySession; }
     // Запуск install без вопроса (его задаёт «Начать установку»).
     bool startInstall();
     bool startCleanup();
@@ -130,6 +138,12 @@ private:
     void build(const QJsonArray &tree);
     void hostChanged();
     void attachOrInspect();
+    // Сеанс Recovery, затем проверка хоста (хост в сеансе Recovery не проверяется: SSH системы там нет).
+    void refreshHost();
+    void updateHint();
+    void viaChanged();
+    // Видимость полей по способу установки.
+    void applyVia();
     void browseIso();
     void loadTargets();
     void rebuildTargets();
@@ -141,7 +155,6 @@ private:
     void log(const QString &line);
     bool confirmClose();
     void saveState();
-    void savePassword();
     // Размер корня живого образа выбранного места: образа в разделе хоста или файла ISO.
     qint64 liveSize() const;
     QString hostName() const;
@@ -163,9 +176,12 @@ private:
     PartitionBarWidget *m_bars = nullptr;
     QTreeWidget *m_targets = nullptr;
     QComboBox *m_lang = nullptr;
-    QLineEdit *m_password = nullptr;
     QCheckBox *m_reboot = nullptr;
     QCheckBox *m_ram = nullptr;
+    QComboBox *m_via = nullptr;
+    QFormLayout *m_form = nullptr;
+    QWidget *m_placeBox = nullptr;
+    QWidget *m_recoveryBox = nullptr;
     QPushButton *m_start = nullptr;
     QPushButton *m_viewer = nullptr;
     QPushButton *m_cleanup = nullptr;
@@ -190,6 +206,8 @@ private:
     bool m_syncing = false;
     // Экран установщика найден при открытии окна (а не получен от своего запуска).
     bool m_installerFound = false;
+    bool m_recoverySession = false;
+    int m_agentsRequest = 0;
 };
 
 } // namespace dno

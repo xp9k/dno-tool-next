@@ -68,6 +68,7 @@ const QList<QPair<QString, QString>> &remoteServices()
         {QStringLiteral("packages"), QStringLiteral("Пакеты")},
         {QStringLiteral("veyon"), QStringLiteral("Veyon")},
         {QStringLiteral("vnc"), QStringLiteral("VNC")},
+        {QStringLiteral("agent"), QStringLiteral("Агент")},
     };
     return services;
 }

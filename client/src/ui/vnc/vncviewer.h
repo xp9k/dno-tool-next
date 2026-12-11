@@ -73,6 +73,7 @@ public:
 
 signals:
     void screenCycleRequested(bool forward);
+    void viewResized();
 
 public:
     vnc::KeyboardMode keyboardMode = vnc::KeyboardMode::Physical;
@@ -129,6 +130,7 @@ public:
     struct Direct {
         quint16 port = 0;
         QString password;
+        bool recovery = false;
     };
 
     // veyon - экран через Veyon Server хоста (туннель ядра выполняет вход Veyon); direct - адрес host,
@@ -150,6 +152,9 @@ public:
     QString host() const { return m_host; }
     quint16 port() const { return m_port; }
     bool isDirect() const { return m_direct; }
+    bool isRecoveryScreen() const { return m_direct && m_tunnel; }
+    static QSize recoveryDesktopSize(QSize viewport);
+    void manualReconnect();
     QList<QRect> availableScreens() const;
     // Итог функции Veyon поверх изображения (окно может быть во весь экран, строка состояния
     // главного окна не видна). state: busy, ok, error; busy держится до следующего итога.
@@ -173,6 +178,7 @@ private:
     void focusView();
     void onFitChanged(bool fit);
     void applyScaleMode();
+    void fitRecoveryDesktop();
     void setKeyboardMode(vnc::KeyboardMode mode);
     void setLowColor(bool low);
     void setQuality(int quality);
@@ -187,7 +193,6 @@ private:
     void loadParams();
     void connectWorker();
     void stopWorker();
-    void manualReconnect();
     void setMessage(const QString &text);
     void onConnected(const QString &name, int width, int height);
     void onResized(int width, int height);
@@ -226,6 +231,7 @@ private:
     ViewState m_viewState;
     QPointer<vnc::VncViewerWorker> m_worker;
     bool m_control = true;
+    QTimer *m_recoveryResize = nullptr;
     bool m_connected = false;
     bool m_everConnected = false;
     QString m_desktopName;
@@ -277,7 +283,7 @@ VncViewerWindow *findVncViewer(const QString &iid);
 // Экран установщика системы на хосте iid (VNC установщика с адреса host:port и паролем): своё окно,
 // не то же, что окно VNC хоста; повторный вызов поднимает его с новыми параметрами.
 VncViewerWindow *openInstallerViewer(CoreConnection *connection, const QString &iid, const QString &name,
-                                     const QString &host, quint16 port, const QString &password);
+                                     const QString &host, quint16 port, const QString &password, bool recoveryScreen = false);
 // Закрыть все окна VNC и дождаться потоков соединений (выход из программы).
 void closeAllVncViewers();
 
