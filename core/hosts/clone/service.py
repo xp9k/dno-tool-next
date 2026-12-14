@@ -1036,6 +1036,40 @@ class CloneService:
             self._log(run, host, GUARD_NOTE)
         return None
 
+    def _system_changes(self, run: _Run, host: _Host, done: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Что finalize в DNO Recovery должен знать о системе цели после переноса.
+
+        root - перенесённый корень системы ({uuid, fstype, device, old_uuid}; пусто - корень не переносился):
+        Recovery правит /etc/fstab именно этой системы, а прежний UUID корня из его настроек мог смениться.
+        boot_fix - смена UUID заменённых разделов ({"uuids": {прежний: новый}, "devices": [{device, fstype}]}):
+        ссылки на прежние UUID в настройках загрузчика непереносимых разделов EFI и /boot цели заменяются
+        новыми, иначе загрузчик искал бы раздел, которого больше нет."""
+        rows = {r["key"]: r for r in host.rows}
+        sources = {s["key"]: s for s in run.sources}
+        root: dict[str, Any] = {}
+        uuids: dict[str, str] = {}
+        touched = set()
+        for key in done:
+            row, info = rows[key], host.prepared.get(key) or {}
+            if row["action"] not in ("replace", "free", "shrink") or row["swap"]:
+                continue
+            touched.add(row.get("device") or "")
+            source = sources.get(key) or {}
+            if not root and info.get("uuid") and (source.get("mount") == "/" or source.get("role") == "system"):
+                root = {"uuid": info["uuid"], "fstype": row["fstype"], "device": info.get("device") or row.get("device") or "",
+                        "old_uuid": (row.get("old_uuid") or "") if row["action"] == "replace" else ""}
+            old, new = str(row.get("old_uuid") or ""), str(info.get("uuid") or "")
+            if row["action"] == "replace" and old and new and old.lower() != new.lower():
+                uuids[old] = new
+        devices = []
+        if uuids and not run.disk:
+            for disk in host.inspect.get("disks") or []:
+                for part in disk.get("partitions") or []:
+                    if part.get("role") in ("efi", "boot") and part.get("path") not in touched \
+                            and part.get("fstype") in ("vfat", "ext2", "ext3", "ext4", "xfs", "btrfs"):
+                        devices.append({"device": part["path"], "fstype": part["fstype"]})
+        return root, ({"uuids": uuids, "devices": devices} if devices else {})
+
     def _fstab_map(self, run: _Run, host: _Host) -> dict[str, dict[str, Any]]:
         mapping: dict[str, dict[str, Any]] = {"uuid": {}, "partuuid": {}, "device": {}, "subvols": {}}
         # Номера подтомов btrfs источника: subvolid=N в копии fstab станет subvol=/путь.
@@ -1062,22 +1096,29 @@ class CloneService:
         if run.disk:
             # Диск восстанавливается целиком: прежних разделов цели не остаётся, ссылки ведут на диск образа.
             return mapping
-        # Разделы источника, которые не переносятся (EFI, /boot, корень, swap), - на разделы цели той же
-        # роли: так копия fstab и настройки загрузчика в копии раздела EFI ведут на систему цели.
+        # Разделы источника, которые не переносятся, - на разделы цели с той же точкой в fstab цели (/home,
+        # /var и другие, кроме заменённых: в них теперь другие данные), затем той же роли (EFI, /boot,
+        # корень, swap): так копия fstab и настройки загрузчика в копии ведут на систему цели, а не на
+        # разделы источника, которых у цели нет (система не загружалась дальше аварийного режима).
         replaced = {r["device"]: (host.prepared.get(r["key"]) or {}).get("uuid") or ""
                     for r in host.rows if r["action"] == "replace"}
         by_role: dict[str, str] = {}
+        by_mount: dict[str, str] = {}
         for disk in host.inspect.get("disks") or []:
             for part in disk.get("partitions") or []:
-                role = part.get("role")
+                role, path, mount = part.get("role"), part.get("path"), part.get("fstab_mount") or ""
                 if role in ("efi", "boot", "system", "swap") and role not in by_role:
-                    path = part.get("path")
                     by_role[role] = replaced[path] if path in replaced else part.get("uuid") or ""
+                if mount and path not in replaced and part.get("uuid") and mount not in by_mount:
+                    by_mount[mount] = part["uuid"]
         for disk in (run.source.inspect if run.source else {}).get("disks") or []:
             for part in disk.get("partitions") or []:
                 uuid, role = part.get("uuid") or "", part.get("role")
-                if uuid and uuid not in mapping["uuid"] and by_role.get(role):
-                    mapping["uuid"][uuid] = by_role[role]
+                if not uuid or uuid in mapping["uuid"]:
+                    continue
+                found = by_mount.get(part.get("fstab_mount") or "") or by_role.get(role)
+                if found:
+                    mapping["uuid"][uuid] = found
         return mapping
 
     def _compression(self, run: _Run, hosts: list[_Host]) -> str:
@@ -1444,6 +1485,7 @@ class CloneService:
             elif row.get("hide"):
                 mounts += list(row["hide"])
         mounts += host.remount
+        root, boot_fix = self._system_changes(run, host, done)
         if run.disk:
             # Диск восстановлен целиком: fstab системы из образа уже ведёт на его разделы (UUID те же).
             replace, append, swaps, failed = [], [], [], []
@@ -1451,7 +1493,8 @@ class CloneService:
         try:
             reply = connection.run_script(["finalize", _encode({
                 "op": run.op, "replace": replace, "append": append, "swaps": swaps, "failed": failed,
-                "unhide": True, "mount": list(dict.fromkeys(mounts)), "unlease": True})], timeout=600)
+                "unhide": True, "mount": list(dict.fromkeys(mounts)), "unlease": True,
+                "root": root, "boot_fix": boot_fix})], timeout=600)
             host.offline_pending = False
             host.leased = False
             for text in reply.get("warnings") or []:

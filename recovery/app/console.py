@@ -269,6 +269,45 @@ class Console:
             if options and key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
                 index = min(len(options) - 1, max(0, index + (capacity if key == curses.KEY_NPAGE else -capacity)))
 
+    def checklist(self, title: str, options: list[str], checked: list[bool], section: str = "",
+                  empty: str = "Отметьте хотя бы один пункт") -> list[int] | None:
+        """Список с отметками: Пробел отмечает пункт, Enter - дальше с отмеченными (номера по порядку).
+
+        Esc - None. Без отметок Enter не проходит, внизу - пояснение empty."""
+        marks = [bool(m) for m in checked] + [False] * max(0, len(options) - len(checked))
+        index = 0
+        error = ""
+        self.screen.timeout(1000)
+        while True:
+            self.header(section or TOOLS[self.selection][0])
+            lines = textwrap.wrap(clean(title), max(1, self.w - 5))
+            for i, line in enumerate(lines[:3]):
+                self.put(2 + i, 2, line, self.accent)
+            start = 3 + min(3, len(lines))
+            capacity = max(1, self.h - start - 3)
+            offset = max(0, index - capacity + 1)
+            for i, item in enumerate(options[offset:offset + capacity], offset):
+                label = f" [{'x' if marks[i] else ' '}]  {item}"
+                self.put(start + i - offset, 2, label.ljust(self.w - 4), self.title if i == index else 0, self.w - 4)
+            count = sum(marks)
+            self.put(self.h - 2, 2, error or f"Отмечено {count} из {len(options)}", self.warn if error else self.bright)
+            self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Пробел  Отметить    Enter  Далее    Esc  Назад".ljust(self.w), self.bar)
+            key = self.screen.getch()
+            if key == 27:
+                return None
+            if key in (10, 13, curses.KEY_ENTER):
+                if any(marks):
+                    return [i for i, mark in enumerate(marks) if mark]
+                error = empty
+                continue
+            error = ""
+            if options and key in (32, curses.KEY_IC):
+                marks[index] = not marks[index]
+            elif options and key in (curses.KEY_UP, curses.KEY_DOWN):
+                index = (index + (1 if key == curses.KEY_DOWN else -1)) % len(options)
+            elif options and key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+                index = min(len(options) - 1, max(0, index + (capacity if key == curses.KEY_NPAGE else -capacity)))
+
     def dialog(self, title: str, lines: list[str] | tuple[str, ...], buttons: tuple[str, ...] = ("OK",),
                default: int = 0, section: str = "") -> int:
         """Сообщение с кнопками внизу: текст не выбирается, ← → (↑ ↓, Tab) выбирают кнопку, Enter нажимает её.

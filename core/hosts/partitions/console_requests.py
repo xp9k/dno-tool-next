@@ -7,10 +7,13 @@
 
 Виды запросов:
 - catalog - образы хранилища (core/hosts/clone/store.py), образы этого хоста первыми;
-- plan {image, key, choice?} - варианты переноса раздела образа на этот хост (план клонирования
-  с одной целью по свежему анализу разметки);
-- restore {image, key, choice, plan_hash} - запуск клонирования из образа в сеансе Recovery;
-  сразу ответ `accepted` с объёмом потока, по окончании - ответ с номером `<id>:done`.
+- plan {image, keys, choices?} - варианты переноса отмеченных разделов образа на этот хост (план
+  клонирования с одной целью по свежему анализу разметки): строка `rows` на раздел, у каждой свои
+  варианты; `choices` {раздел: выбор} закрепляет выбор оператора, остальные разделы план раскладывает сам;
+- restore {image, keys, choices, plan_hash} - запуск клонирования из образа в сеансе Recovery (выбор
+  закреплён у каждого раздела); сразу ответ `accepted` с объёмом потока, по окончании - ответ с номером
+  `<id>:done`.
+Прежняя консоль присылает один раздел (`key`, `choice`) и читает поля первой строки плана в корне ответа.
 Ход восстановления виден окнам в фазе сеанса (событие partitions.agent).
 """
 
@@ -114,38 +117,50 @@ class ConsoleRequests:
         items.sort(key=lambda i: not i["own"])
         return {**store.info(), "items": items[:CATALOG_MAX], "more": max(0, len(items) - CATALOG_MAX)}
 
-    def _open(self, session: Any, request: dict[str, Any]) -> tuple[dict[str, Any], str, int]:
+    @staticmethod
+    def _selection(request: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+        """Отмеченные разделы образа и выбор оператора по разделам (новая и прежняя консоль)."""
+        keys = request.get("keys")
+        if keys is None and request.get("key") is not None:
+            keys = [request.get("key")]
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k for k in keys):
+            raise Invalid("Не выбран раздел образа")
+        keys = list(dict.fromkeys(keys))
+        choices = request.get("choices")
+        if choices is None and isinstance(request.get("choice"), str) and request.get("choice"):
+            choices = {keys[0]: request["choice"]}
+        if choices is None:
+            choices = {}
+        if not isinstance(choices, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in choices.items()):
+            raise Invalid("Неверный выбор места")
+        return keys, {k: v for k, v in choices.items() if k in keys and v}
+
+    def _open(self, session: Any, request: dict[str, Any]) -> tuple[dict[str, Any], list[str], dict[str, str], dict[str, int]]:
         file = self._service.image_store.resolve(request.get("image"))
         summary = self._service.clone.open_image(str(file), None)
-        key = request.get("key")
-        if not isinstance(key, str) or not key:
-            raise Invalid("Не выбран раздел образа")
-        total = 0
+        keys, choices = self._selection(request)
+        sizes: dict[str, int] = {}
         for disk in summary["inspect"]["disks"]:
             for part in disk["partitions"]:
-                if part["key"] == key:
+                if part["key"] in keys:
                     if not part.get("available"):
-                        raise Invalid(part.get("reason") or "Раздел нельзя восстановить")
-                    total = int((part.get("stream") or {}).get("bytes") or 0)
-        if not total:
-            raise Invalid("В образе нет этого раздела")
-        return summary, key, total
+                        raise Invalid(part.get("reason") or f"Раздел {part.get('path') or part['key']} нельзя восстановить")
+                    sizes[part["key"]] = int((part.get("stream") or {}).get("bytes") or 0)
+        missing = [k for k in keys if not sizes.get(k)]
+        if missing:
+            raise Invalid("В образе нет раздела " + ", ".join(missing))
+        return summary, keys, choices, sizes
 
-    def _compute(self, session: Any, summary: dict[str, Any], key: str, choice: Any) -> dict[str, Any]:
-        body: dict[str, Any] = {"source": summary["id"], "partitions": [{"key": key}], "targets": [session.iid]}
-        if isinstance(choice, str) and choice:
-            body["pins"] = {session.iid: {key: choice}}
+    def _compute(self, session: Any, summary: dict[str, Any], keys: list[str], choices: dict[str, str]) -> dict[str, Any]:
+        body: dict[str, Any] = {"source": summary["id"], "partitions": [{"key": k} for k in keys],
+                                "targets": [session.iid]}
+        if choices:
+            body["pins"] = {session.iid: dict(choices)}
         return self._service.clone.plan(body)
 
-    def _plan(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
-        summary, key, total = self._open(session, request)
-        # Свежая разметка: консоль показывает варианты по тому, что сейчас на дисках.
-        data = session.link.inspect(session.boot_id)
-        self._service.remember(session.iid, data)
-        self._service.inspected(session.iid, data)
-        plan = self._compute(session, summary, key, request.get("choice"))
-        target = plan["targets"][0]
-        row = target["rows"][0]
+    @staticmethod
+    def _row(row: dict[str, Any], target: dict[str, Any], size: int) -> dict[str, Any]:
+        """Строка плана для консоли: варианты раздела (с перезагрузкой - выключены) и выбор плана."""
         choices = []
         for choice in row.get("choices") or []:
             value = str(choice.get("value") or "")
@@ -158,31 +173,50 @@ class ConsoleRequests:
                 enabled, reason = False, "В Recovery недоступно: нужна перезагрузка"
             choices.append({"value": value, "text": str(choice.get("text") or value), "enabled": enabled,
                             "reason": reason})
-        return {"choices": choices, "choice": row.get("choice") or "", "action": row.get("action") or "",
-                "active": row.get("action") in planner.ACTIVE, "warnings": list(row.get("warnings") or []),
-                "reason": row.get("reason") or target.get("reason") or "", "plan_hash": plan["plan_hash"],
-                "mount": row.get("mount") or "", "size": row.get("size") or 0, "total": total}
+        chosen = str(row.get("choice") or "")
+        active = row.get("action") in planner.ACTIVE and not chosen.startswith(REBOOT_CHOICES)
+        return {"key": row.get("key") or "", "choices": choices, "choice": chosen, "action": row.get("action") or "",
+                "active": active, "warnings": list(row.get("warnings") or []),
+                "reason": row.get("reason") or ("" if active else target.get("reason") or ""),
+                "mount": row.get("mount") or "", "size": row.get("size") or 0, "total": size,
+                "fs_uuid": row.get("fs_uuid") or "", "keep_uuid": bool(row.get("keep_uuid"))}
+
+    def _plan(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
+        summary, keys, choices, sizes = self._open(session, request)
+        # Свежая разметка: консоль показывает варианты по тому, что сейчас на дисках.
+        data = session.link.inspect(session.boot_id)
+        self._service.remember(session.iid, data)
+        self._service.inspected(session.iid, data)
+        plan = self._compute(session, summary, keys, choices)
+        target = plan["targets"][0]
+        rows = [self._row(row, target, sizes.get(row.get("key"), 0)) for row in target["rows"]]
+        first = rows[0]
+        # Поля первой строки в корне ответа - для консоли, которая восстанавливает один раздел.
+        return {**{k: first[k] for k in ("choices", "choice", "action", "warnings", "mount", "size")},
+                "active": all(r["active"] for r in rows), "reason": first["reason"] or target.get("reason") or "",
+                "rows": rows, "plan_hash": plan["plan_hash"], "total": sum(sizes.values())}
 
     def _restore(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
         iid = session.iid
-        choice = request.get("choice")
-        if not isinstance(choice, str) or not choice or choice.startswith(REBOOT_CHOICES):
-            raise Invalid("Не выбрано, куда восстановить")
-        summary, key, total = self._open(session, request)
-        plan = self._compute(session, summary, key, choice)
-        row = plan["targets"][0]["rows"][0]
-        if row.get("choice") != choice or row.get("action") not in planner.ACTIVE:
-            raise Invalid(row.get("reason") or "Выбранный вариант недоступен")
+        summary, keys, choices, sizes = self._open(session, request)
+        for key in keys:
+            choice = choices.get(key) or ""
+            if not choice or choice.startswith(REBOOT_CHOICES):
+                raise Invalid("Не выбрано, куда восстановить раздел " + key)
+        plan = self._compute(session, summary, keys, choices)
+        for row in plan["targets"][0]["rows"]:
+            if row.get("choice") != choices.get(row.get("key")) or row.get("action") not in planner.ACTIVE:
+                raise Invalid(row.get("reason") or "Выбранный вариант недоступен")
         if plan["plan_hash"] != request.get("plan_hash"):
-            raise Invalid("Разметка или образ изменились. Выберите раздел заново")
+            raise Invalid("Разметка или образ изменились. Выберите разделы заново")
         with self._lock:
             if iid in self._restoring:
                 raise Busy("Восстановление уже идёт")
             self._restoring.add(iid)
         run_id = uuid.uuid4().hex
         watch = _Progress(self, session, str(request["id"]), summary["name"])
-        body = {"run_id": run_id, "action": "clone", "source": summary["id"], "partitions": [{"key": key}],
-                "targets": [iid], "pins": {iid: {key: choice}}, "allow_reboot": False, IMAGE_MODE: True,
+        body = {"run_id": run_id, "action": "clone", "source": summary["id"], "partitions": [{"key": k} for k in keys],
+                "targets": [iid], "pins": {iid: {k: choices[k] for k in keys}}, "allow_reboot": False, IMAGE_MODE: True,
                 "options": {"transport": "relay", "parallel": 1, "compression": "auto", "screen": False,
                             "confirm": True, "plan_hash": plan["plan_hash"]}}
         try:
@@ -192,7 +226,7 @@ class ConsoleRequests:
                 self._restoring.discard(iid)
             raise
         self._service.agents.update(session, phase=f"Восстановление из образа {summary['name']}")
-        return {"accepted": True, "run_id": run_id, "total": total}
+        return {"accepted": True, "run_id": run_id, "total": sum(sizes.values())}
 
     def _finished(self, session: Any, request_id: str, ok: bool, error: str, warnings: list[str]) -> None:
         with self._lock:

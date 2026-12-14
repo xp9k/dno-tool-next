@@ -62,6 +62,15 @@ def image_text(item: dict[str, Any]) -> str:
            f"   {item.get('name') or ''}"
 
 
+def uuid_text(row: dict[str, Any]) -> str:
+    """Какой UUID получит раздел после восстановления (по строке плана)."""
+    if row.get("fs_uuid"):
+        return "UUID раздела образа"
+    if row.get("keep_uuid") and row.get("action") == "replace":
+        return "прежний UUID раздела назначения"
+    return "новый UUID"
+
+
 def restore_effect(choice: str) -> str:
     """Что произойдёт с местом назначения при выбранном варианте плана."""
     kind = choice.split(":", 1)[0]
@@ -147,16 +156,45 @@ class ImageMenu(Console):
                 return
             item = items[i]
             parts = item["partitions"]
-            if len(parts) == 1:
-                part = parts[0]
-            else:
-                j = self.choose(f"Какой раздел образа {item['name']} восстановить?",
-                                [image_part_text(p) for p in parts], section=section)
-                if j < 0:
-                    continue
-                part = parts[j]
-            if self.restore_target(item, part):
-                return
+            marked: list[bool] = [True] * len(parts)
+            while True:
+                if len(parts) == 1:
+                    chosen = parts
+                else:
+                    picked = self.checklist(f"Какие разделы образа {item['name']} восстановить? Пробел - отметить "
+                                            "или снять отметку, Enter - дальше", [image_part_text(p) for p in parts],
+                                            marked, section=section, empty="Отметьте хотя бы один раздел")
+                    if picked is None:
+                        break
+                    marked = [n in picked for n in range(len(parts))]
+                    chosen = [parts[n] for n in picked]
+                done = self.restore_target(item, chosen[0]) if len(chosen) == 1 else self.restore_many(item, chosen)
+                if done:
+                    return
+                if len(parts) == 1:
+                    break
+
+    def pick_choice(self, what: str, choices: list[dict[str, Any]], recommended: str,
+                    section: str) -> dict[str, Any] | None:
+        """Куда восстановить раздел: варианты плана, недоступные - с причиной; None - Esc."""
+        labels = []
+        for c in choices:
+            text = c["text"]
+            if not c["enabled"]:
+                text += f"   (недоступно: {c['reason'] or 'нет'})"
+            elif c["value"] == recommended:
+                text += "   - рекомендуется"
+            labels.append(text)
+        start = next((n for n, c in enumerate(choices) if c["value"] == recommended and c["enabled"]),
+                     next(n for n, c in enumerate(choices) if c["enabled"]))
+        while True:
+            k = self.choose(f"Куда восстановить {what}?", labels, section=section, start=start)
+            if k < 0:
+                return None
+            start = k
+            if choices[k]["enabled"]:
+                return choices[k]
+            self.dialog("Этот вариант недоступен", [choices[k]["reason"] or "Выберите другой вариант"], section=section)
 
     def restore_target(self, item: dict[str, Any], part: dict[str, Any]) -> bool:
         """Место назначения, подтверждение и запуск; False - вернуться к выбору образа."""
@@ -171,26 +209,9 @@ class ImageMenu(Console):
                         [plan.get("reason") or "Подходящего раздела или свободного места нет.", *reasons,
                          "Освободите место в «Диски и разделы» или выберите другой раздел образа."], section=section)
             return False
-        recommended = plan.get("choice") or ""
-        labels = []
-        for c in choices:
-            text = c["text"]
-            if not c["enabled"]:
-                text += f"   (недоступно: {c['reason'] or 'нет'})"
-            elif c["value"] == recommended:
-                text += "   - рекомендуется"
-            labels.append(text)
-        start = next((n for n, c in enumerate(choices) if c["value"] == recommended and c["enabled"]),
-                     next(n for n, c in enumerate(choices) if c["enabled"]))
-        while True:
-            k = self.choose(f"Куда восстановить {what}?", labels, section=section, start=start)
-            if k < 0:
-                return False
-            start = k
-            if choices[k]["enabled"]:
-                break
-            self.dialog("Этот вариант недоступен", [choices[k]["reason"] or "Выберите другой вариант"], section=section)
-        choice = choices[k]
+        choice = self.pick_choice(what, choices, plan.get("choice") or "", section)
+        if choice is None:
+            return False
         if choice["value"] != plan.get("choice") or not plan.get("active"):
             plan = self.core(section, "Проверка выбранного варианта...", "plan",
                              image=item["image"], key=part["key"], choice=choice["value"])
@@ -202,6 +223,9 @@ class ImageMenu(Console):
                  f"Куда: {choice['text']}"]
         if plan.get("mount"):
             lines.append(f"Подключение в системе: {plan['mount']} (строка в /etc/fstab)")
+        rows = plan.get("rows") or []
+        if rows:
+            lines.append(f"UUID: {uuid_text(rows[0])}. Ссылки /etc/fstab и загрузчика на раздел будут исправлены")
         if total:
             lines.append(f"Передать по сети: {model.size_text(total)}")
         lines += ["", restore_effect(choice["value"])]
@@ -214,9 +238,101 @@ class ImageMenu(Console):
                           key=part["key"], choice=choice["value"], plan_hash=plan.get("plan_hash"))
         agent.record(f"Восстановление из образа {item['name']}: {what} -> {choice['text']}")
         self.restoring = dict(done=reply["id"] + ":done", total=int(reply.get("total") or total), name=item["name"],
-                              what=what, target=choice["text"], started=time.monotonic())
+                              what=what, target=choice["text"], started=time.monotonic(), count=1)
         self.restore_progress()
         return True
+
+    def restore_many(self, item: dict[str, Any], parts: list[dict[str, Any]]) -> bool:
+        """Несколько разделов образа: план (место каждого раздела, Enter на строке - выбрать другое),
+        подтверждение и запуск одним переносом; False - вернуться к отметкам разделов."""
+        section = "Восстановление из образа"
+        keys = [p["key"] for p in parts]
+        names = {p["key"]: image_part_text(p) for p in parts}
+        pins: dict[str, str] = {}
+        start = len(keys)
+        while True:
+            plan = self.core(section, "Проверка дисков этого компьютера и вариантов...", "plan",
+                             image=item["image"], keys=keys, choices=dict(pins))
+            rows = plan.get("rows")
+            if not isinstance(rows, list) or [r.get("key") for r in rows] != keys:
+                raise ValueError("dno-tool на компьютере оператора восстанавливает только один раздел за раз: "
+                                 "обновите dno-tool или отметьте один раздел")
+            labels = []
+            for row in rows:
+                target = next((c["text"] for c in row["choices"] if c["value"] == row["choice"]), "")
+                if not row["active"]:
+                    target = "место не выбрано" + (f" ({row['reason']})" if row.get("reason") else "")
+                labels.append(f"{names[row['key']]}   ->   {target}")
+            labels.append("Восстановить отмеченные разделы")
+            k = self.choose("План восстановления. Enter на разделе - выбрать, куда его восстановить", labels,
+                            section=section, start=start)
+            if k < 0:
+                return False
+            start = k
+            if k < len(rows):
+                row = rows[k]
+                if not any(c["enabled"] for c in row["choices"]):
+                    reasons = [f"{c['text']}: {c['reason']}" for c in row["choices"] if c.get("reason")]
+                    self.dialog("Этот раздел некуда восстановить на этом компьютере",
+                                [row.get("reason") or "Подходящего раздела или свободного места нет.", *reasons,
+                                 "Снимите отметку раздела или освободите место в «Диски и разделы»."], section=section)
+                    continue
+                choice = self.pick_choice(names[row["key"]], row["choices"], row["choice"], section)
+                if choice is not None:
+                    pins[row["key"]] = choice["value"]
+                continue
+            missing = [names[r["key"]] + (f": {r['reason']}" if r.get("reason") else "") for r in rows if not r["active"]]
+            if missing:
+                self.dialog("Не для всех разделов выбрано место", [*missing,
+                            "Выберите место (Enter на строке раздела) или снимите отметку раздела."], section=section)
+                continue
+            choices = {r["key"]: r["choice"] for r in rows}
+            if choices != pins:
+                # Закрепить и выбор плана: восстановление проверяет план со всеми закреплёнными местами.
+                pins = dict(choices)
+                checked = self.core(section, "Проверка выбранных вариантов...", "plan",
+                                    image=item["image"], keys=keys, choices=dict(pins))
+                if {r["key"]: r["choice"] for r in checked.get("rows") or []} != choices or not checked.get("active"):
+                    self.dialog("План изменился", [checked.get("reason") or "Проверьте места разделов ещё раз."],
+                                section=section)
+                    continue
+                plan, rows = checked, checked["rows"]
+            if self.confirm_many(item, rows, names, int(plan.get("total") or 0)):
+                break
+        reply = self.core(section, "Запуск восстановления...", "restore", image=item["image"], keys=keys,
+                          choices=choices, plan_hash=plan.get("plan_hash"))
+        targets = [next((c["text"] for c in r["choices"] if c["value"] == r["choice"]), r["choice"]) for r in rows]
+        what = plural(len(keys), "раздел", "раздела", "разделов")
+        agent.record(f"Восстановление из образа {item['name']}: {what} -> {'; '.join(targets)}")
+        self.restoring = dict(done=reply["id"] + ":done", total=int(reply.get("total") or plan.get("total") or 0),
+                              name=item["name"], what=what, target="; ".join(targets), started=time.monotonic(),
+                              count=len(keys))
+        self.restore_progress()
+        return True
+
+    def confirm_many(self, item: dict[str, Any], rows: list[dict[str, Any]], names: dict[str, str], total: int) -> bool:
+        section = "Восстановление из образа"
+        lines = [f"Образ: {item['name']}, {created_text(item.get('created') or '')}, "
+                 f"{item.get('host') or 'компьютер неизвестен'}", ""]
+        effects = []
+        for row in rows:
+            target = next((c["text"] for c in row["choices"] if c["value"] == row["choice"]), row["choice"])
+            lines.append(f"{names[row['key']]}")
+            lines.append(f"    куда: {target}; {uuid_text(row)}")
+            if row.get("mount"):
+                lines.append(f"    подключение в системе: {row['mount']} (строка в /etc/fstab)")
+            lines += [f"Внимание: {w}" for w in row.get("warnings") or []]
+            effect = restore_effect(row["choice"])
+            if effect not in effects:
+                effects.append(effect)
+        if total:
+            lines += ["", f"Передать по сети: {model.size_text(total)}"]
+        lines += ["", *effects,
+                  "UUID разделов могут смениться: /etc/fstab и настройки загрузчика установленной системы будут "
+                  "исправлены под новые UUID.",
+                  "", "Не выключайте компьютер и не отключайте сеть до конца восстановления."]
+        return self.dialog("Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
+                           section=section) == 1
 
     def restore_progress(self) -> None:
         """Ход восстановления до итога ядра; Esc возвращает в меню, восстановление продолжается."""
@@ -266,8 +382,9 @@ class ImageMenu(Console):
         took = duration_text(time.monotonic() - job["started"])
         if result.get("ok"):
             agent.record(f"Восстановление из образа {job['name']} завершено за {took}")
+            done = "Разделы восстановлены" if job.get("count", 1) > 1 else "Раздел восстановлен"
             answer = self.dialog("Восстановление завершено", [
-                f"Раздел восстановлен из образа {job['name']} за {took}.", f"Куда: {job['target']}", *notes,
+                f"{done} из образа {job['name']} за {took}.", f"Куда: {job['target']}", *notes,
                 "", "Чтобы загрузить систему, перезагрузите компьютер."],
                 ("В меню", "Перезагрузить компьютер"), section="Восстановление из образа")
             if answer == 1:

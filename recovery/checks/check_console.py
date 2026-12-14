@@ -138,7 +138,8 @@ calls = []
 
 def ask(kind, data, **_kwargs):
     calls.append((kind, data))
-    return answers[kind]
+    answer = answers[kind]
+    return answer(data) if callable(answer) else answer
 
 
 with patch.object(menu.agent, "ask_core", side_effect=ask):
@@ -168,6 +169,50 @@ with patch.object(menu.agent, "ask_core", side_effect=ask):
     ui.screen.keys = iter([10])
     ui.restore_progress()
     assert ui.restoring is None and "Сеть оборвалась" in "\n".join(ui.screen.rows)
+    # Несколько разделов: отметки (Пробел), план по строкам с выбором места, подтверждение, один запуск.
+    efi = dict(key="sda1", path="/dev/sda1", fstype="vfat", label="", mount="/boot/efi", role="efi", size=512 << 20)
+    answers["catalog"] = dict(id="c", directory="/data/images", items=[dict(
+        image="pc1.dnoimg", name="pc1", created="", host="pc1", own=True, bytes=2 << 20, partitions=[efi, part])])
+
+    def plan_many(data):
+        pinned = data.get("choices") or {}
+        home = pinned.get("sda2", "free:/dev/vda:1")
+        return dict(id="p", active=True, plan_hash="h2", total=2 << 20, rows=[
+            dict(key="sda1", choice="replace:/dev/vda1", active=True, warnings=[], reason="", mount="",
+                 fs_uuid="AAAA-BBBB", keep_uuid=False, action="replace",
+                 choices=[dict(value="replace:/dev/vda1", text="Заменить /dev/vda1", enabled=True, reason="")]),
+            dict(key="sda2", choice=home, active=True, warnings=[], reason="", mount="/home", fs_uuid="",
+                 keep_uuid=True, action=home.split(":")[0],
+                 choices=[dict(value="free:/dev/vda:1", text="Свободное место", enabled=True, reason=""),
+                          dict(value="replace:/dev/vda2", text="Заменить /dev/vda2", enabled=True, reason="")])])
+
+    answers["plan"] = plan_many
+    calls.clear()
+    menu.agent.replies["r:done"] = dict(id="r:done", done=True, ok=True, warnings=[])
+    D, U = curses.KEY_DOWN, curses.KEY_UP
+    ui = console(80, 25, [10,                     # образ
+                          32, D, 32, 10,          # без отметок Enter не проходит
+                          32, U, 32, 10,          # отметки снова, оба раздела: план
+                          U, 10, D, 10,           # /home: «Заменить /dev/vda2»
+                          D, 10,                  # «Восстановить отмеченные разделы»
+                          curses.KEY_RIGHT, 10,   # подтверждение
+                          10])                    # итог
+    ui.restore()
+    assert [kind for kind, _ in calls] == ["catalog", "plan", "plan", "plan", "restore"]
+    assert calls[1][1] == dict(image="pc1.dnoimg", keys=["sda1", "sda2"], choices={})
+    assert calls[2][1]["choices"] == {"sda2": "replace:/dev/vda2"}
+    final = {"sda1": "replace:/dev/vda1", "sda2": "replace:/dev/vda2"}
+    assert calls[4][1] == dict(image="pc1.dnoimg", keys=["sda1", "sda2"], choices=final, plan_hash="h2")
+    assert "Разделы восстановлены" in "\n".join(ui.screen.rows) and ui.restoring is None
+    # Прежний dno-tool отвечает на план без строк: восстановление нескольких разделов не начинается.
+    answers["plan"] = dict(id="p", choices=[], choice="", active=True, plan_hash="h")
+    calls.clear()
+    try:
+        console(80, 25, [10, 10]).restore()
+        raise AssertionError("план без строк принят")
+    except ValueError as error:
+        assert "обновите dno-tool" in str(error)
+    assert [kind for kind, _ in calls] == ["catalog", "plan"]
     # Пустое хранилище - пояснение, как создать образ.
     answers["catalog"] = dict(id="c", directory="/data/images", items=[])
     ui = console(80, 25, [10])

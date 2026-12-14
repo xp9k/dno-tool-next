@@ -2990,6 +2990,70 @@ def fix_boot_configs(root, mapping):
     return ["Загрузчик: ссылки на разделы источника заменены разделами цели в %s" % ", ".join(sorted(changed)[:6])]
 
 
+# Настройки загрузки внутри корня системы или раздела /boot, где разделы названы UUID (root=UUID=...,
+# search --fs-uuid): пути от корня ФС.
+SYSTEM_BOOT_FILES = ("etc/default/grub", "etc/kernel/cmdline", "boot/grub2/grub.cfg", "boot/grub/grub.cfg",
+                     "boot/grub2/grubenv", "grub2/grub.cfg", "grub/grub.cfg", "grub2/grubenv")
+SYSTEM_BOOT_DIRS = ("boot/loader/entries", "loader/entries")
+
+
+def grubenv_fit(text, size):
+    """Блок окружения GRUB - ровно size байт: разница длины снимается с заполнителя «#» в конце или
+    добавляется к нему. None - заполнителя не хватает."""
+    diff = len(text) - size
+    if diff <= 0:
+        return text + "#" * -diff
+    if len(text) - len(text.rstrip("#")) < diff:
+        return None
+    return text[:size]
+
+
+def fix_system_boot(root, subvols, mapping):
+    """UUID разделов источника в настройках загрузки копии корня или /boot -> разделы цели.
+
+    Корень с новым UUID (раздел цели сохранил свой) иначе не находился при загрузке: записи BLS и grub.cfg
+    копии вели на корень источника. Ответ - заметки (какие файлы изменены)."""
+    uuids = dict((k.lower(), v) for k, v in (mapping.get("uuid") or {}).items() if k and v and k.lower() != v.lower())
+    if not uuids:
+        return []
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(uuids, key=len, reverse=True)), re.I)
+    changed, skipped = [], []
+    for base in [root] + [posixpath.join(root, s) for s in subvols or []]:
+        paths = [posixpath.join(base, rel) for rel in SYSTEM_BOOT_FILES]
+        for rel in SYSTEM_BOOT_DIRS:
+            folder = posixpath.join(base, rel)
+            try:
+                paths += [posixpath.join(folder, n) for n in sorted(os.listdir(folder)) if n.endswith(".conf")]
+            except OSError:
+                continue
+        for path in paths:
+            try:
+                if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > MIB:
+                    continue
+                with open(path, "rb") as handle:
+                    text = handle.read().decode("utf-8", "surrogateescape")
+            except OSError:
+                continue
+            new = pattern.sub(lambda match: uuids[match.group(0).lower()], text)
+            if new == text:
+                continue
+            if path.endswith("grubenv"):
+                new = grubenv_fit(new, len(text))
+                if new is None:
+                    skipped.append(posixpath.relpath(path, root))
+                    continue
+            with open(path, "wb") as handle:
+                handle.write(new.encode("utf-8", "surrogateescape"))
+            changed.append(posixpath.relpath(path, root))
+    notes = []
+    if changed:
+        notes.append("Загрузка: ссылки на разделы источника заменены разделами цели в %s" % ", ".join(changed[:6]))
+    if skipped:
+        notes.append("Загрузка: %s не изменён (нет места в блоке окружения GRUB), проверьте параметры ядра"
+                     % ", ".join(skipped))
+    return notes
+
+
 def receive_image(params, stdin_fd=0):
     """Принять образ раздела источника прямо в раздел params["device"]."""
     op = check_op(params.get("op"))
@@ -3341,7 +3405,10 @@ def receive_into(params, stdin_fd=0):
             if fstype == "btrfs":
                 warnings += mark_readonly(dst.path, params.get("readonly"))
             warnings += fix_copied_fstab(dst.path, subvols if fstype == "btrfs" else [], params.get("fstab_map") or {})
-            notes = fix_boot_configs(dst.path, params.get("fstab_map") or {}) if fstype == "vfat" else []
+            if fstype == "vfat":
+                notes = fix_boot_configs(dst.path, params.get("fstab_map") or {})
+            else:
+                notes = fix_system_boot(dst.path, subvols if fstype == "btrfs" else [], params.get("fstab_map") or {})
         run(["sync"], timeout=600, check=False)
         ok = True
         screen_write("Раздел %s готов" % device)
@@ -6085,16 +6152,18 @@ class SystemFstab:
     """Путь к /etc/fstab системы. В агенте корень системы подключается на время чтения или правки,
     пустой путь - корень недоступен (раздел удалён, ФС не читается); причина - в error."""
 
-    def __init__(self, write=False):
+    def __init__(self, write=False, root=None):
         self.write = write
         self.mounted = False
         self.error = ""
+        # Корень системы вместо записанного в настройках агента (корень только что восстановлен).
+        self.root = root
 
     def __enter__(self):
         cfg = agent_config()
         if cfg is None:
             return "/etc/fstab"
-        root = cfg.get("root") or {}
+        root = self.root if self.root is not None else (cfg.get("root") or {})
         if not root.get("uuid"):
             self.error = "в описании агента нет UUID корня системы"
             return ""
