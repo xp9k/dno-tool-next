@@ -79,18 +79,15 @@ AboutDialog::AboutDialog(CoreConnection *connection, QWidget *parent) : QDialog(
     author->setCursor(Qt::PointingHandCursor);
     connect(author, &QLabel::linkActivated, this, &openLink);
 
-    auto *link = new QLabel(QStringLiteral("<a href=\"https://wiki.dno-it.ru/\">wiki.dno-it.ru</a>"));
-    link->setOpenExternalLinks(false);
-    link->setAlignment(Qt::AlignCenter);
-    link->setCursor(Qt::PointingHandCursor);
-    connect(link, &QLabel::linkActivated, this, &openLink);
+    auto *motto = new QLabel(QStringLiteral("Deploy, Navigate, Operate"));
+    motto->setAlignment(Qt::AlignCenter);
 
     layout->addWidget(title);
     layout->addWidget(description);
     layout->addWidget(m_versionLabel);
     layout->addWidget(m_updateButton);
     layout->addWidget(author);
-    layout->addWidget(link);
+    layout->addWidget(motto);
     layout->addStretch(1);
     buildMusicRow(layout, module.get());
 

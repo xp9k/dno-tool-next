@@ -184,7 +184,7 @@ MainWindow::MainWindow(CoreConnection *connection, const UiSettings &settings, Q
 {
     // Локальные команды задач, которые ядро-служба передаёт этому клиенту.
     new LocalRunner(connection, this);
-    setWindowTitle(QStringLiteral("DNO Tool v%1").arg(QStringLiteral(DNO_CLIENT_VERSION)));
+    setWindowTitle(QStringLiteral("Deploy, Navigate, Operate v%1").arg(QStringLiteral(DNO_CLIENT_VERSION)));
     // Подсветка языков редактора кода, кроме Bash, размечается ядром.
     CoreSyntaxHighlighter::setConnection(connection);
 
