@@ -101,6 +101,14 @@ _VALIDATORS: dict[str, dict[str, Callable[[Any], Any]] | Callable[[Any], Any]] =
     # Хранилище образов разделов (core/hosts/clone/store.py): пусто - <данные ядра>/images.
     "images": {
         "directory": lambda v: _str(v, "images.directory", 1024).strip(),
+        # Образы ISO для установки системы с консоли DNO Recovery: пусто - <папка образов>/iso.
+        "iso_directory": lambda v: _str(v, "images.iso_directory", 1024).strip(),
+    },
+    # Приём подключений DNO Recovery (core/hosts/partitions/recovery_server.py): Recovery, запущенный вручную,
+    # сам подключается к ядру на этот порт.
+    "recovery": {
+        "listen_enabled": lambda v: _bool(v, "recovery.listen_enabled"),
+        "listen_port": lambda v: _int(v, 1, 65535, "recovery.listen_port"),
     },
     "log": {
         "level": lambda v: _choice(v, logging_setup.LEVELS, "log.level"),

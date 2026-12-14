@@ -31,6 +31,8 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
     def __init__(self, screen: Any) -> None:
         super().__init__(screen)
         self.worker: threading.Thread | None = None
+        # Приём прямого подключения ядра рядом с набором (ручной запуск): «Подключиться по IP» в окне оператора.
+        self.listener: threading.Thread | None = None
         self.profile: dict[str, Any] = {}
         self.cancel = threading.Event()
         # Загрузка по запросу оператора (BootNext): на экране только общие сведения и журнал.
@@ -77,21 +79,18 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         if self.worker and self.worker.is_alive():
             if agent.connected.is_set():
                 raise ValueError("Ядро dno-tool уже подключено")
-            if self.choose("Прекратить ожидание ядра и подключиться через F3?",
-                           ["Продолжить ожидание", "Подключиться заново"]) != 1:
+            if self.choose("Recovery сам подключается к ядру по профилю. Указать другой адрес ядра?",
+                           ["Продолжить подключение", "Другой адрес"]) != 1:
                 return
             if agent.connected.is_set():
                 raise ValueError("Связь с dno-tool восстановлена")
-            self.cancel.set()
-            self.worker.join(timeout=1)
-            if self.worker.is_alive():
-                raise ValueError("Завершается подключение. Повторите F3 через несколько секунд.")
+            self.stop_workers()
         agent.status = "Локальный режим"
         self.cancel = threading.Event()
         hints = (
-            f"Сообщите оператору IP этой машины: {address}",
-            "В окне восстановления выберите «Обратное подключение (F3)».",
-            "Введите IPv4 ядра и порт из журнала dno-tool.",
+            "Ядро dno-tool принимает подключения Recovery само, в окне программы ничего делать не нужно.",
+            "Адрес - IPv4 компьютера с dno-tool, порт по умолчанию 8810.",
+            f"IP этой машины: {address}.",
         )
         peer = self.profile["peer"]
         error = ""
@@ -113,8 +112,21 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
             error = "Порт должен быть числом от 1 до 65535"
         if self.choose(f"Разрешить ядру {peer}:{port} управление дисками и установку ОС?",
                        ["Отмена", "Подключить dno-tool"]) == 1:
-            cfg = dict(peer=peer, port=int(port), public_key_cert=self.profile["public_key_cert"])
-            self.worker = agent.start(cfg, cancel=self.cancel)
+            self.start_workers(dict(peer=peer, port=int(port), public_key_cert=self.profile["public_key_cert"]))
+
+    def start_workers(self, cfg: dict[str, Any]) -> None:
+        """Ручной запуск и F3: Recovery сам набирает ядро (повторяя, пока оно не ответит) и рядом принимает
+        прямое подключение ядра («Подключиться по IP», прежние версии dno-tool)."""
+        self.worker = agent.start(dict(cfg, persistent=True), cancel=self.cancel)
+        self.listener = agent.start(dict(cfg, listen=True, quiet=True), cancel=self.cancel)
+
+    def stop_workers(self) -> None:
+        self.cancel.set()
+        for worker in (self.worker, self.listener):
+            if worker is not None:
+                worker.join(timeout=2)
+        if any(worker is not None and worker.is_alive() for worker in (self.worker, self.listener)):
+            raise ValueError("Завершается подключение. Повторите F3 через несколько секунд.")
 
     def operator_screen(self) -> None:
         """Сеанс оператора: журнал, переход в обычный режим и перезагрузка."""
@@ -149,9 +161,13 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                     except Exception as error:
                         agent.record("Сеть: " + str(error))
                 host.write_json(host.AGENT_CONFIG, {"method": "recovery", "root": cfg.get("root", {})})
-                if cfg.get("peer"):
-                    self.worker = agent.start(dict(cfg, listen=True), bool(cfg.get("automatic")), cancel=self.cancel)
-                    self.operator = bool(cfg.get("automatic"))
+                agent.automatic_boot = bool(cfg.get("automatic"))
+                if cfg.get("peer") and cfg.get("automatic"):
+                    # Вход по запросу оператора (BootNext): ядро подключается к Recovery само.
+                    self.worker = agent.start(dict(cfg, listen=True), True, cancel=self.cancel)
+                    self.operator = True
+                elif cfg.get("peer"):
+                    self.start_workers(cfg)
         except Exception as error:
             agent.record(str(error))
         serial("DNO Recovery ready")
@@ -173,6 +189,15 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                     # Запросы к ядру выполняет поток агента под тем же замком: держать его нельзя.
                     self.images()
                     continue
+                if i == 4:
+                    where = self.choose("Установка МОС", ["С компьютера dno-tool (по сети)",
+                                                          "С DVD, USB или файла ISO на этом компьютере"])
+                    if where < 0:
+                        continue
+                    if where == 0:
+                        # Запросы к ядру выполняет поток агента под тем же замком: держать его нельзя.
+                        self.install_network()
+                        continue
                 with agent.lock:
                     if i < 4:
                         [self.disks, self.firmware, self.configure, self.pair][i]()

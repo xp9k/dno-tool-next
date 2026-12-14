@@ -53,11 +53,13 @@ Invoke-DnoMain 'build_client' {
         New-Check 'cmake и ninja в .venv' ((Test-Path (Join-Path $venv 'cmake.exe')) -and (Test-Path (Join-Path $venv 'ninja.exe'))) '.venv\Scripts\python -m pip install -r requirements.txt'
     }
 
-    # Компилятор, DLL Qt и MinGW, cmake и ninja из .venv.
+    # Компилятор, DLL Qt и MinGW, cmake и ninja из .venv. Вариант сборки задаётся явно: кэш CMake помнит
+    # прежние -D, и переносной клиент в client\build запускал бы ядро тестов на настоящем ~/.dno-tool.
     $env:PATH = "$MinGWDir\bin;$QtDir\bin;$venv;$env:PATH"
     Invoke-Step "Настройка CMake" {
         cmake -S (Join-Path $DnoRoot "client") -B $build -G Ninja `
-            "-DCMAKE_PREFIX_PATH=$QtDir" "-DCMAKE_BUILD_TYPE=$Config" "-DCMAKE_CXX_COMPILER=$MinGWDir\bin\g++.exe" @(Get-DnoVulkanArgs)
+            "-DCMAKE_PREFIX_PATH=$QtDir" "-DCMAKE_BUILD_TYPE=$Config" "-DCMAKE_CXX_COMPILER=$MinGWDir\bin\g++.exe" `
+            "-DDNO_PORTABLE=OFF" "-DDNO_SPLIT_LAYOUT=OFF" @(Get-DnoVulkanArgs)
     }
     $targetArgs = @()
     if ($Target) { $targetArgs = @('--target') + $Target }

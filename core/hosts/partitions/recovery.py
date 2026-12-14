@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import queue
 import secrets
 import socket
 import ssl
@@ -127,17 +128,26 @@ class RecoveryOffline(RemoteError):
 
 
 class RecoveryLink:
-    """Прямое соединение к Recovery или обратное через F3."""
+    """Прямое соединение к Recovery, обратное через F3 или входящее через общий слушатель ядра.
 
-    def __init__(self, address: str, op: str, *, host: str, port: int = 0, direct: bool = False) -> None:
+    shared - постоянный слушатель ядра (recovery_server.RecoveryListener): своего порта нет, соединения хоста
+    (первое и повторные после обрыва) слушатель отдаёт сюда (offer) уже проверенными по TLS и сопоставленными
+    с хостом."""
+
+    def __init__(self, address: str, op: str, *, host: str, port: int = 0, direct: bool = False,
+                 shared: Any = None) -> None:
         self.direct = direct
+        self.shared = None if direct else shared
+        self._offers: queue.Queue[tuple[Any, Any, str] | None] = queue.Queue()
         self.context = _tls_context(direct)
         self._expected = socket.gethostbyname(host)
         # Текущий адрес хоста из списка хостов: правка адреса действует на следующей попытке связи.
         self.locate: Callable[[], str] | None = None
         self.listener: socket.socket | None = None
         self.started = time.time()
-        if not direct:
+        if self.shared is not None:
+            port = port or self.shared.port or recovery_keys.DEFAULT_PORT
+        elif not direct:
             try:
                 self.listener = socket.create_server((address, port or recovery_keys.DEFAULT_PORT), backlog=3)
             except OSError as error:
@@ -164,11 +174,12 @@ class RecoveryLink:
     def resume_secret(self, boot_id: str) -> str:
         """Только для закрытого поля хранилища. Очередь команд не сохраняется."""
         return json.dumps(dict(peer=self.request["peer"], port=self.request["port"], host=self._expected,
-                               direct=self.direct, build=recovery_keys.public_certificate(), boot_id=boot_id,
+                               direct=self.direct, shared=self.shared is not None,
+                               build=recovery_keys.public_certificate(), boot_id=boot_id,
                                seen=self.last_response or self.started, boot_before=self.boot_before, machine_before=self.machine_before))
 
     @classmethod
-    def resume(cls, secret: str, op: str, *, current_host: str = "") -> tuple[RecoveryLink, str]:
+    def resume(cls, secret: str, op: str, *, current_host: str = "", shared: Any = None) -> tuple[RecoveryLink, str]:
         data = json.loads(secret)
         address = ipaddress.IPv4Address(data["peer"])
         if address.is_unspecified or address.is_multicast or not 1024 <= data["port"] <= 65535:
@@ -181,7 +192,10 @@ class RecoveryLink:
         if data.get("build") != recovery_keys.public_certificate():
             raise ValueError("Ключи Recovery изменились")
         host = current_host if direct and current_host else str(ipaddress.IPv4Address(data["host"]))
-        link = cls(local_address(host) if direct else str(address), op, port=data["port"], host=host, direct=direct)
+        if data.get("shared") is True and shared is not None and shared.running:
+            link = cls(str(address), op, port=shared.port, host=host, shared=shared)
+        else:
+            link = cls(local_address(host) if direct else str(address), op, port=data["port"], host=host, direct=direct)
         link.started = data["seen"]
         before = data.get("boot_before")
         link.boot_before = before if isinstance(before, str) else ""
@@ -196,9 +210,40 @@ class RecoveryLink:
             self.sock.close()
         self.sock = None
 
+    def peer_address(self) -> str:
+        """Адрес хоста, с которого ждём соединение (адрес из списка хостов на момент создания)."""
+        return self._expected
+
+    def offer(self, sock: Any, reader: Any, peer: str) -> bool:
+        """Новое соединение хоста от общего слушателя. Прежнее (оборванное) закрывается, если канал свободен;
+        занятый канал заметит обрыв сам и возьмёт новое из очереди."""
+        if self.closed or self.shared is None:
+            return False
+        self._offers.put((sock, reader, peer))
+        if self.lock.acquire(blocking=False):
+            try:
+                if self.sock is not None:
+                    self._disconnect()
+            finally:
+                self.lock.release()
+        self.wake_watch.set()
+        return True
+
+    def _drain_offers(self) -> None:
+        while True:
+            try:
+                item = self._offers.get_nowait()
+            except queue.Empty:
+                return
+            if item is not None:
+                for part in (item[1], item[0]):
+                    with contextlib.suppress(OSError):
+                        part.close()
+
     def shutdown(self) -> None:
         self.closed = True
         self.wake_watch.set()
+        self._offers.put(None)
         if self.listener is not None:
             self.listener.close()
         sock = self.sock
@@ -210,6 +255,7 @@ class RecoveryLink:
                 self._disconnect()
             finally:
                 self.lock.release()
+        self._drain_offers()
 
     def _read(self) -> dict[str, Any]:
         line = self.reader.readline(16 * 1024 * 1024)
@@ -228,7 +274,40 @@ class RecoveryLink:
         except Exception:  # noqa: BLE001 - хост удалён или имя не разрешается: остаётся прежний адрес
             pass
 
+    def _take_offer(self, deadline: float) -> None:
+        """Ждём соединение хоста от общего слушателя; из нескольких берётся последнее."""
+        while not self.closed:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Recovery не подключился")
+            try:
+                item = self._offers.get(timeout=min(1.0, left))
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            while True:
+                try:
+                    newer = self._offers.get_nowait()
+                except queue.Empty:
+                    break
+                if newer is None:
+                    self._offers.put(None)
+                    break
+                for part in (item[1], item[0]):
+                    with contextlib.suppress(OSError):
+                        part.close()
+                item = newer
+            sock, reader, peer = item
+            sock.settimeout(max(0.1, min(8, deadline - time.monotonic())))
+            self.sock, self.reader, self.peer = sock, reader, peer
+            return
+        raise OSError("Сеанс Recovery закрыт")
+
     def _open(self, deadline: float) -> None:
+        if self.shared is not None:
+            self._take_offer(deadline)
+            return
         self._refresh_address()
         if self.direct:
             peer = (self._expected, self.request["port"])
@@ -309,6 +388,8 @@ class RecoveryLink:
             if self.direct:
                 raise RecoveryOffline(f"Recovery на {self._expected}:{self.request['port']} не ответил. "
                                       "Проверьте адрес хоста и загрузку Recovery или используйте F3.")
+            if self.shared is not None:
+                raise RecoveryOffline("Recovery не отвечает. Когда связь вернётся, он подключится к ядру сам")
             raise RecoveryOffline("Recovery не ответил. Проверьте связь или подключитесь заново через F3")
         finally:
             if self.closed:

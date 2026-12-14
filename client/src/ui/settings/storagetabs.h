@@ -8,6 +8,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QRadioButton;
+class QSpinBox;
 
 namespace dno {
 
@@ -51,14 +52,22 @@ private:
     void chooseExport();
     void chooseImport();
     void showStatus(const QString &text, bool error);
-    // Папка хранилища образов (параметр ядра images.directory).
+    // Папка хранилища образов (параметр ядра images.directory) и образов ISO (images.iso_directory).
     void reloadImageDir();
     void saveImageDir();
+    // Приём подключений DNO Recovery (раздел ядра recovery: listen_enabled, listen_port).
+    void saveRecoveryListener();
+    void showRecoveryListener(const QJsonObject &listener);
 
     CoreConnection *m_connection;
     QJsonObject m_info;
     QLineEdit *m_imageDir = nullptr;
+    QLineEdit *m_isoDir = nullptr;
     QPushButton *m_imageSave = nullptr;
+    QCheckBox *m_recoveryListen = nullptr;
+    QSpinBox *m_recoveryPort = nullptr;
+    QPushButton *m_recoverySave = nullptr;
+    QLabel *m_recoveryNote = nullptr;
     QLabel *m_imageNote = nullptr;
     QLabel *m_current = nullptr;
     QRadioButton *m_user = nullptr;

@@ -7861,7 +7861,7 @@ def recovery(params):
             try:
                 saved = read_recovery_conf(config)
                 configured = (meta.get("config_version") == 1 and saved["public_key_cert"] == params.get("public_key_cert")
-                              and saved["peer"] == params.get("peer"))
+                              and saved["peer"] == params.get("peer") and saved["port"] == params.get("port"))
             except OpError:
                 pass
         current = configured and len(entries) == 1 and entries[0]["active"] and entries[0]["in_order"]

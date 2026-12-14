@@ -87,6 +87,8 @@ INSTALL_READ = 1024 * 1024
 INSTALL_STALL = 120
 # Загрузка живого образа в память: память хоста сверх корня образа (установщик и его программы).
 INSTALL_RAM_SPARE = 2 * 1024 ** 3
+# iid ручного сеанса Recovery: префикс и boot_id загрузки.
+MANUAL_PREFIX = "recovery-"
 INSPECT_TTL = 30 * 60
 RUN_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
 # Замок хоста на время очереди: операции с большими разделами (проверка, перемещение) идут часами.
@@ -142,6 +144,10 @@ class _Run:
     install: dict[str, Any] = field(default_factory=dict)
     # Итоги этапов установки (partitions.note) для окна, подключившегося позже.
     notes: list[str] = field(default_factory=list)
+    # Итог запуска для того, кто его начал не из окна (консоль Recovery); вызывается после partitions.finished.
+    on_finish: Callable[[dict[str, Any]], None] | None = None
+    # Запуск ждёт release_deferred: консоль Recovery сначала получает ответ, потом канал занимает запуск.
+    released: threading.Event = field(default_factory=threading.Event)
 
 
 class PartitionService:
@@ -165,6 +171,11 @@ class PartitionService:
         self._images: dict[str, dict[str, Any]] = {}
         self.agents = AgentSessions(publish, self._forget_recovery)
         self._recovery_data: HostData | None = None
+        # Постоянный слушатель ядра (recovery_server.RecoveryListener): Recovery, запущенный вручную,
+        # подключается сам. Задаёт runtime; у tenant - слушатель системного runtime.
+        self.recovery_listener: Any = None
+        # Хосты ручных сеансов Recovery (iid MANUAL_PREFIX + boot_id): их нет в списке хостов.
+        self._manual_hosts: dict[str, dict[str, Any]] = {}
         # Анализ хоста в системе передаётся клонированию: «Восстановить из образа» строит план и запуск
         # клонирования по разметке, которую видит окно (анализ из агента не передаётся: клонирование
         # хосты в режиме обслуживания не берёт).
@@ -252,7 +263,8 @@ class PartitionService:
         return self.agents.get(iid) is not None
 
     def agent_items(self) -> dict[str, Any]:
-        return {"items": self.agents.items()}
+        listener = self.recovery_listener
+        return {"items": self.agents.items(), "listener": listener.status() if listener is not None else None}
 
     def preview(self, body: dict[str, Any]) -> dict[str, Any]:
         iid = body.get("iid")
@@ -309,12 +321,14 @@ class PartitionService:
         if _is_node_ref(iid):
             raise Invalid("Хосты нод не поддерживаются")
         try:
-            return Device.from_host(self._hosts(iid))
+            return Device.from_host(self.manual_host(iid) or self._hosts(iid))
         except Exception:  # noqa: BLE001 - хоста нет в списке
             raise NotFound(f"Хост не найден: {iid}") from None
 
-    def start(self, client_id: str, body: dict[str, Any], owner: Any = None) -> dict[str, Any]:
-        """owner - пользователь программы: образ установки читается от его имени."""
+    def start(self, client_id: str, body: dict[str, Any], owner: Any = None, *,
+              on_finish: Callable[[dict[str, Any]], None] | None = None, defer: bool = False) -> dict[str, Any]:
+        """owner - пользователь программы: образ установки читается от его имени. defer - работа начнётся после
+        release_deferred(run_id)."""
         run_id = str(body.get("run_id") or "")
         action = str(body.get("action") or "")
         if not RUN_ID_RE.match(run_id):
@@ -411,6 +425,9 @@ class PartitionService:
             raise Busy("Нет связи с Recovery. Дождитесь ответа или подключитесь заново через F3")
         run = _Run(client_id, run_id, iid, action, device, body)
         run.owner = owner
+        run.on_finish = on_finish
+        if not defer:
+            run.released.set()
         if action == "install":
             run.iso, run.owner = iso_info, owner
         with self._lock:
@@ -436,6 +453,12 @@ class PartitionService:
         run.thread = CtxThread(target=self._work, args=(run,), name="partitions", daemon=True)
         run.thread.start()
         return {"run_id": run_id, "iid": iid, "action": action}
+
+    def release_deferred(self, run_id: str) -> None:
+        with self._lock:
+            run = self._runs.get(run_id)
+        if run is not None:
+            run.released.set()
 
     def cancel(self, run_id: str, client_id: str | None = None) -> bool:
         """Прервать анализ; очередь операций не прерывается: шаг разметки остановить посередине нельзя."""
@@ -565,6 +588,9 @@ class PartitionService:
         result: dict[str, Any] = {"action": run.action, "ok": False, "error": "", "done": [], "notes": [],
                                   "stale": False}
         try:
+            while not run.released.wait(0.5):
+                if run.abort.is_set():
+                    raise Aborted()
             self._state(run, "connecting", "Подключение")
             if run.action in ("recovery_connect", "recovery_pair"):
                 self._recovery_enter(run, None, result)
@@ -624,6 +650,11 @@ class PartitionService:
                 self._runs.pop(run.run_id, None)
                 if self._busy.get(run.iid) == run.run_id:
                     self._busy.pop(run.iid, None)
+            if run.on_finish is not None:
+                try:
+                    run.on_finish(result)
+                except Exception:  # noqa: BLE001 - итог для консоли не должен ронять поток запуска
+                    log.exception("Итог запуска %s для консоли Recovery", run.run_id)
 
     def _connection(self, run: _Run, session: AgentSession | None = None) -> CloneConnection:
         connection = CloneConnection(run.device, self._connect_settings(), run.abort,
@@ -674,7 +705,8 @@ class PartitionService:
                 session = AgentSession(iid, uuid.uuid4().hex, "recovery", state="rebooting",
                                        phase="Восстановление связи с Recovery")
                 session.link, session.boot_id = RecoveryLink.resume(
-                    data.get_secret(iid, "resume"), session.op, current_host=device.host)
+                    data.get_secret(iid, "resume"), session.op, current_host=device.host,
+                    shared=self._shared_listener())
                 session.boot_before = session.link.boot_before
                 session.link.locate = self._locator(iid)
                 if not session.boot_id:
@@ -787,7 +819,8 @@ class PartitionService:
 
     def _save_recovery(self, session: AgentSession, *, force: bool = False) -> None:
         link = session.link
-        if not self._recovery_data or link.closed or (not session.boot_id and not link.direct):
+        # Ручной сеанс не переживает ядро: Recovery подключится снова сам.
+        if not self._recovery_data or link.closed or session.manual or (not session.boot_id and not link.direct):
             return
         if not force and link.last_response - link.saved_at < 300:
             return
@@ -798,11 +831,85 @@ class PartitionService:
             log.warning("Не удалось сохранить сеанс Recovery для %s", session.iid)
 
     def _forget_recovery(self, iid: str) -> None:
+        with self._lock:
+            self._manual_hosts.pop(iid, None)
         if self._recovery_data:
             try:
                 self._recovery_data.delete(iid, "resume")
             except Exception:
                 log.warning("Не удалось удалить сеанс Recovery для %s", iid)
+
+    def _shared_listener(self) -> Any:
+        listener = self.recovery_listener
+        return listener if listener is not None and listener.running else None
+
+    def _recovery_port(self) -> int:
+        """Порт ядра в профиле Recovery: на нём слушает ядро (Recovery набирает его сам) и Recovery (прямое
+        подключение ядра по BootNext и «Подключиться по IP»)."""
+        listener = self.recovery_listener
+        if listener is not None:
+            return listener.config().port
+        from core.hosts.partitions.recovery_server import load_config
+
+        return load_config(self._settings()).port
+
+    def claim_recovery(self, status: dict[str, Any], peer: str, sock: Any, reader: Any) -> bool:
+        """Соединение с общего слушателя достаётся сеансу оператора, который ждёт этот хост на общем порту
+        («Обратное подключение» или его повтор после обрыва): оператор ведёт хост сам."""
+        listener = self._shared_listener()
+        boot = str(status.get("boot_id") or "")
+        for item in self.agents.items():
+            session = self.agents.get(item["iid"])
+            link = session.link if session is not None else None
+            if (session is None or session.manual or link is None or link.shared is not listener or link.closed
+                    or link.peer_address() != peer or session.state not in ("rebooting", "ready", "waiting")
+                    or (session.boot_id and session.boot_id != boot)):
+                continue
+            link.offer(sock, reader, peer)
+            log.info("Recovery %s на связи с оператором (%s)", session.iid, peer)
+            return True
+        return False
+
+    def accept_manual(self, status: dict[str, Any], peer: str, sock: Any, reader: Any) -> None:
+        """Recovery загружен вручную и подключился сам: сеанс без связи со списком хостов. Консоль хоста
+        берёт образы и ISO хранилища и запускает восстановление или установку; ядро только исполняет её
+        запросы. Сеанс живёт, пока жива эта загрузка Recovery (boot_id)."""
+        from core.hosts.partitions.recovery_server import Refused
+
+        listener = self._shared_listener()
+        if listener is None:
+            raise Refused("Приём подключений Recovery в ядре выключен")
+        boot = re.sub(r"[^0-9a-f]", "", str(status.get("boot_id") or "").lower())[:32]
+        if not boot:
+            raise Refused("Recovery не сообщил идентификатор загрузки")
+        iid = MANUAL_PREFIX + boot
+        session = self.agents.get(iid)
+        if session is not None and session.link is not None and session.link.shared is listener \
+                and not session.link.closed:
+            session.link.offer(sock, reader, peer)
+            return
+        # Прежние загрузки Recovery этого адреса больше не вернутся.
+        for item in self.agents.items():
+            old = self.agents.get(item["iid"])
+            if old is not None and old.manual and (old.iid == iid or old.address == peer):
+                self.agents.drop(old, phase="Recovery загружен заново")
+        with self._lock:
+            self._manual_hosts[iid] = {"iid": iid, "name": f"Recovery {peer}", "host": peer}
+        session = AgentSession(iid, uuid.uuid4().hex, "recovery", state="rebooting", manual=True,
+                               phase="Recovery загружен вручную и подключился к ядру")
+        link = RecoveryLink(peer, session.op, host=peer, shared=listener)
+        session.link = link
+        session.boot_id = str(status.get("boot_id") or "")
+        link.offer(sock, reader, peer)
+        self.agents.put(session)
+        log.info("Recovery с %s подключился сам (ручной запуск)", peer)
+        self._recovery_ready(session)
+
+    def manual_host(self, iid: str) -> dict[str, Any] | None:
+        """Хост ручного сеанса Recovery (его нет в списке хостов)."""
+        with self._lock:
+            data = self._manual_hosts.get(iid)
+        return dict(data) if data else None
 
     def _recovery_ready(self, session: AgentSession) -> None:
         self._save_recovery(session)
@@ -824,7 +931,9 @@ class PartitionService:
         direct = run.action != "recovery_pair"
         peer = self._recovery_address(self._core_address(connection)) if connection else local_address(run.device.host)
         session = AgentSession(run.iid, uuid.uuid4().hex, "recovery")
-        link = RecoveryLink(peer, session.op, host=run.device.host, direct=direct)
+        shared = None if direct else self._shared_listener()
+        link = RecoveryLink(peer, session.op, host=run.device.host, direct=direct, shared=shared,
+                            port=self._recovery_port() if direct else 0)
         link.locate = self._locator(run.iid)
         run.recovery = link
         session.link = link
@@ -1010,7 +1119,7 @@ class PartitionService:
             self._recovery_iso(run, connection, result)
             return
         if action in ("install", "status"):
-            params.update(peer=self._recovery_address(self._core_address(connection)), port=recovery_keys.DEFAULT_PORT,
+            params.update(peer=self._recovery_address(self._core_address(connection)), port=self._recovery_port(),
                           public_key_cert=recovery_keys.public_certificate())
         if action == "install" and run.body.get("boot_only"):
             self._state(run, "preparing", "Проверка образа и добавление DNO Recovery в меню UEFI")

@@ -84,6 +84,8 @@ log = logging.getLogger(__name__)
 # Не запускать сервер ноды при старте ядра (тесты: порт 8801 и брандмауэр машины не трогаются).
 NO_NODE_SERVER_ENV = "DNO_NO_NODE_SERVER"
 NO_AGENT_SERVER_ENV = "DNO_NO_AGENT_SERVER"
+# Тесты не занимают порт приёма DNO Recovery (8810).
+NO_RECOVERY_LISTENER_ENV = "DNO_NO_RECOVERY_LISTENER"
 
 EXIT_OK = 0
 EXIT_ALREADY_RUNNING = 3
@@ -244,7 +246,7 @@ class CoreRuntime:
                                               self._diagnostics_veyon_key)
         self.snapshots = SnapshotService(self.hub.publish, self.store.get, self.settings_store.document,
                                          self._execution_threads)
-        self.clone = CloneService(self.hub.publish, self.store.get, self.settings_store.document,
+        self.clone = CloneService(self.hub.publish, self._clone_host, self.settings_store.document,
                                   self._execution_threads, self.has_stream)
         self.partitions = PartitionService(self.hub.publish, self.store.get, self.settings_store.document,
                                            self.has_stream, self.clone.host_busy)
@@ -257,6 +259,18 @@ class CoreRuntime:
         self.image_store = ImageStore(self.settings_store.document, self.base)
         self.partitions.clone = self.clone
         self.partitions.image_store = self.image_store
+        # Приём подключений DNO Recovery: один порт на машину, у системного runtime.
+        if self.tenant:
+            self.recovery_listener = self.machine.recovery_listener
+        else:
+            from core.hosts.partitions.recovery_server import RecoveryListener
+
+            self.recovery_listener = RecoveryListener(self.settings_store.document, self._accept_recovery,
+                                                      self.hub.publish)
+            self.recovery_listener.avoid_ports = lambda: {load_web_config(self.settings_store).port,
+                                                          self.nodes.config().listen_port,
+                                                          self.agents.config().listen_port}
+        self.partitions.recovery_listener = self.recovery_listener
         self.device_info = DeviceInfoService(self.hub.publish, self.store.get, self.settings_store.raw_document,
                                              lambda: self.credentials.signature("hosts"))
         from core.services.updater import UpdateService
@@ -357,6 +371,8 @@ class CoreRuntime:
         if self.agents.config().listen_enabled and os.environ.get(NO_AGENT_SERVER_ENV, "") != "1":
             CtxThread(target=self.agent_server.start, name="agents-autostart", daemon=True).start()
         self.node_clients.sync()
+        if os.environ.get(NO_RECOVERY_LISTENER_ENV, "") != "1":
+            CtxThread(target=self.recovery_listener.start, name="recovery-listen-start", daemon=True).start()
 
     def _run_locked(self) -> int:
         self._start_services()
@@ -593,6 +609,7 @@ class CoreRuntime:
             self.node_server.stop()
             self.agent_server.stop()
             self.agents.stop()
+            self.recovery_listener.stop()
         self.device_info.stop()
         self.updates.stop()
         self.polkit.stop()
@@ -797,6 +814,24 @@ class CoreRuntime:
         self.storage.reloaded()
         self.hub.publish(EventType.STORAGE_RELOADED, {})
 
+    def _clone_host(self, iid: str) -> dict:
+        """Хост для клонирования: из списка или хост ручного сеанса Recovery (восстановление с его консоли)."""
+        return self.partitions.manual_host(iid) or self.store.get(iid)
+
+    def _accept_recovery(self, status: dict, peer: str, sock, reader) -> None:
+        """Recovery подключился к слушателю: если этот хост ждёт оператор (системный runtime или пользователь
+        службы) - соединение его сеансу, иначе ручной сеанс системного runtime (консоль хоста ведёт сама)."""
+        runtimes = [self]
+        if self.tenants is not None:
+            from core.service.tenants import READY
+
+            runtimes += [t.runtime for t in self.tenants.tenants() if t.state == READY and t.runtime is not None]
+        for runtime in runtimes:
+            with context.bind(runtime.ctx):
+                if runtime.partitions.claim_recovery(status, peer, sock, reader):
+                    return
+        self.partitions.accept_manual(status, peer, sock, reader)
+
     # --- События хранилища --------------------------------------------------------
 
     def _hosts_changed(self, revision: int, action: str, details: dict) -> None:
@@ -823,6 +858,8 @@ class CoreRuntime:
         self.hub.publish(EventType.SETTINGS_CHANGED, details)
         if not self.tenant:
             self._apply_log_settings()
+            if "recovery" in (details.get("keys") or []) and os.environ.get(NO_RECOVERY_LISTENER_ENV, "") != "1":
+                self.recovery_listener.apply_settings()
         if not self.tenant and self._machine_listeners:
             # Параметры машины изменены: пользовательские runtime применяют их у себя.
             for listener in list(self._machine_listeners):

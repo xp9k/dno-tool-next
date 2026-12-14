@@ -13,6 +13,10 @@
 - restore {image, keys, choices, plan_hash} - запуск клонирования из образа в сеансе Recovery (выбор
   закреплён у каждого раздела); сразу ответ `accepted` с объёмом потока, по окончании - ответ с номером
   `<id>:done`.
+- iso_catalog - образы ISO папки установки хранилища (метка, размер LiveOS, причина, если не подходит);
+- install {iso, lang} - установка системы с ISO хранилища через этот сеанс Recovery (установщик в памяти,
+  как способ «DNO Recovery по сети» окна установки); сразу ответ `accepted`, при сбое до запуска установщика -
+  ответ `<id>:done` с ошибкой (после запуска Recovery уже заменён установщиком).
 Прежняя консоль присылает один раздел (`key`, `choice`) и читает поля первой строки плана в корне ответа.
 Ход восстановления виден окнам в фазе сеанса (событие partitions.agent).
 """
@@ -35,7 +39,9 @@ from protocol.recovery import IMAGE_MODE
 
 log = logging.getLogger(__name__)
 
-KINDS = ("catalog", "plan", "restore")
+KINDS = ("catalog", "plan", "restore", "iso_catalog", "install")
+# Запросы без хранилища образов .dnoimg и клонирования.
+ISO_KINDS = ("iso_catalog", "install")
 CATALOG_MAX = 300
 PHASE_INTERVAL = 1.0
 # Варианты плана, недоступные в Recovery (перезагрузка хоста).
@@ -77,10 +83,14 @@ class ConsoleRequests:
             kind = request.get("kind")
             if kind not in KINDS:
                 raise Invalid("Неизвестный запрос консоли")
-            if self._service.clone is None or self._service.image_store is None:
+            if self._service.image_store is None or (kind not in ISO_KINDS and self._service.clone is None):
                 raise Invalid("Хранилище образов недоступно")
-            reply.update({"catalog": self._catalog, "plan": self._plan, "restore": self._restore}[kind](
-                session, request))
+            if kind == "install":
+                # Запуск занимает канал Recovery надолго: ответ уходит до запуска.
+                self._install(session, request)
+                return
+            reply.update({"catalog": self._catalog, "plan": self._plan, "restore": self._restore,
+                          "iso_catalog": self._iso_catalog}[kind](session, request))
         except Exception as error:  # noqa: BLE001 - ошибка уходит в консоль хоста
             if not isinstance(error, (CoreError, RemoteError, ValueError)):
                 log.exception("Запрос консоли Recovery")
@@ -227,6 +237,33 @@ class ConsoleRequests:
             raise
         self._service.agents.update(session, phase=f"Восстановление из образа {summary['name']}")
         return {"accepted": True, "run_id": run_id, "total": sum(sizes.values())}
+
+    def _iso_catalog(self, _session: Any, _request: dict[str, Any]) -> dict[str, Any]:
+        store = self._service.image_store
+        items = [{k: item[k] for k in ("iso", "name", "label", "size", "live_size", "modified", "error")}
+                 for item in store.isos()]
+        info = store.info()
+        return {"directory": info["iso_directory"], "exists": info["iso_exists"], "items": items[:CATALOG_MAX],
+                "more": max(0, len(items) - CATALOG_MAX)}
+
+    def _install(self, session: Any, request: dict[str, Any]) -> None:
+        identifier = str(request["id"])
+        file = self._service.image_store.resolve_iso(request.get("iso"))
+        lang = request.get("lang") or "ru_RU"
+        run_id = uuid.uuid4().hex
+        body = {"run_id": run_id, "action": "install", "iid": session.iid, "via": "recovery", "iso": str(file),
+                "lang": lang, "confirm": True}
+
+        def finished(result: dict[str, Any]) -> None:
+            if result.get("ok") or session.link.closed:
+                return
+            self.reply(session, {"id": identifier + ":done", "done": True, "ok": False,
+                                 "error": result.get("error") or "Ошибка запуска установщика"})
+
+        # Проверка образа и хоста до ответа: ошибка уходит консоли обычным ответом.
+        self._service.start(f"recovery:{session.iid}", body, None, on_finish=finished, defer=True)
+        self.reply(session, {"id": identifier, "accepted": True, "run_id": run_id, "name": file.name})
+        self._service.release_deferred(run_id)
 
     def _finished(self, session: Any, request_id: str, ok: bool, error: str, warnings: list[str]) -> None:
         with self._lock:

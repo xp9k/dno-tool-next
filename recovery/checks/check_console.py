@@ -74,9 +74,11 @@ keys = list("\x15127.0.0.1\n\x1510.1.2.3\n\x1565536\n\x15443\n")
 with patch.object(menu.agent, "start") as start, patch.object(menu.Menu, "refresh_info"):
     ui = console(80, 25, keys + [curses.KEY_DOWN, 10])
     ui.pair()
-    start.assert_called_once()
-    config = start.call_args.args[0]
-    assert config == ui.profile
+    # Набор ядра с повтором и рядом приём прямого подключения оператора.
+    assert start.call_count == 2
+    config = start.call_args_list[0].args[0]
+    assert config == dict(ui.profile, persistent=True)
+    assert start.call_args_list[1].args[0] == dict(ui.profile, listen=True, quiet=True)
     start.reset_mock()
     console(80, 25, keys + [10]).pair()
     start.assert_not_called()
@@ -87,9 +89,9 @@ with patch.object(menu.agent, "start") as start, patch.object(menu.Menu, "refres
     ui.worker.start()
     ui.pair()
     assert old.is_set() and not ui.cancel.is_set()
-    start.assert_called_once()
-    assert start.call_args.kwargs["cancel"] is ui.cancel
-    assert start.call_args.args[0] == config
+    assert start.call_count == 2
+    assert all(call.kwargs["cancel"] is ui.cancel for call in start.call_args_list)
+    assert start.call_args_list[0].args[0] == config
 
 # Обзор папок раздела: Enter - в папку, «..» - выше, Esc в корне - отмена.
 import tempfile
@@ -381,4 +383,28 @@ with patch.object(menu.host, "efi_inspect", side_effect=lambda: copy.deepcopy(bo
     apply.assert_not_called()
 assert [t.split(" ")[0] for t in titles] == ["Записи", "Boot0001", "Загрузчик", "Boot0001", "Записи"], titles
 
+
+# Установка с ISO хранилища dno-tool: каталог, язык, подтверждение, запрос install, ошибка запуска.
+answers = [{"directory": "/data/iso", "items": [
+    {"iso": "mos.iso", "name": "mos", "label": "MOS 13", "size": 4 << 30, "live_size": 1 << 30, "error": ""}]},
+    {"id": "r2", "accepted": True}]
+asked = []
+
+
+def fake_ask(kind, data, timeout=120, cancel=None):
+    asked.append((kind, dict(data)))
+    return answers[len(asked) - 1]
+
+
+with patch.object(image_menu.agent, "ask_core", fake_ask), \
+        patch.object(image_menu.agent, "wait_reply", side_effect=ValueError("Нет LiveOS")):
+    image_menu.agent.connected.set()
+    try:
+        ui = console(80, 25, [10, 10, curses.KEY_RIGHT, 10, 10, 10])
+        ui.install_network()
+    finally:
+        image_menu.agent.connected.clear()
+assert [kind for kind, _ in asked] == ["iso_catalog", "install"]
+assert asked[1][1] == {"iso": "mos.iso", "lang": "ru_RU"}
+assert not image_menu.agent.console
 print("DNO Recovery console OK")

@@ -28,10 +28,12 @@ def register_clone_routes(app: FastAPI, runtime, auth: list, owner=lambda reques
         return runtime.clone.open_image(body.get("path"), owner(request))
 
     @app.get(f"{API_PREFIX}/clone/images/store", dependencies=auth)
-    def clone_image_store(items: bool = True) -> dict:
+    def clone_image_store(items: bool = True, isos: bool = False) -> dict:
         info = runtime.image_store.info()
         if items:
             info["items"] = runtime.image_store.items()
+        if isos:
+            info["isos"] = runtime.image_store.isos()
         return info
 
     @app.post(f"{API_PREFIX}/clone/images/check", dependencies=auth)

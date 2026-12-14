@@ -45,6 +45,8 @@ class AgentSession:
     since: float = 0.0
     error: str = ""
     note: str = ""
+    # Recovery загружен на хосте вручную и подключился сам: хоста может не быть в списке, ведёт его консоль.
+    manual: bool = False
     started: float = field(default_factory=time.time)
 
     def login(self) -> CredentialsResult:
@@ -52,7 +54,8 @@ class AgentSession:
 
     def public(self) -> dict[str, Any]:
         return {"iid": self.iid, "state": self.state, "phase": self.phase, "method": self.method,
-                "address": self.address, "since": self.since, "error": self.error, "note": self.note}
+                "address": self.address, "since": self.since, "error": self.error, "note": self.note,
+                "manual": self.manual}
 
 
 def new_session(iid: str, op: str, method: str) -> AgentSession:

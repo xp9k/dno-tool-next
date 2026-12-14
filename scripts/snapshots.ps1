@@ -271,6 +271,7 @@ try {
         $env:DNO_SSH_DIR = $sshDir
         # Сервер ноды (порт 8801, брандмауэр) и отметки блокировки машины снимки не трогают.
         $env:DNO_NO_NODE_SERVER = "1"
+        $env:DNO_NO_RECOVERY_LISTENER = "1"
         $env:DNO_POLICY_DIR = Join-Path $data "policy"
         # Окно «О программе»: проверка обновлений без сети (последняя версия).
         $env:DNO_UPDATE_API = "http://127.0.0.1:9"

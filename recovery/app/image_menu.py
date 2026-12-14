@@ -106,6 +106,106 @@ class ImageMenu(Console):
         finally:
             self.screen.timeout(1000)
 
+    def offline(self, section: str, why: str) -> None:
+        """Связи с ядром нет: что делать (Recovery подключается сам, F3 - другой адрес)."""
+        answer = self.dialog("Нет связи с dno-tool", [
+            why,
+            f"Recovery подключается к ядру сам по адресу из профиля. Сейчас: {agent.status}.",
+            "Проверьте сеть (F2) и что dno-tool запущен. "
+            "Другой адрес ядра можно указать в «Подключить dno-tool» (F3).",
+            "Когда связь появится (вверху экрана «dno-tool: ...»), откройте этот пункт снова."],
+            ("Назад", "Подключить dno-tool (F3)"), section=section)
+        if answer == 1:
+            self.pair()
+
+    def install_network(self) -> None:
+        """Установка системы с ISO из хранилища dno-tool: установщик загружается в память по сети."""
+        section = "Установка с dno-tool"
+        if not agent.connected.is_set():
+            self.offline(section, "Образы ISO хранятся на компьютере с dno-tool, установщик передаётся по сети.")
+            return
+        agent.console = True
+        try:
+            self._install_network(section)
+        finally:
+            agent.console = False
+
+    def _install_network(self, section: str) -> None:
+        catalog = self.core(section, "Запрос списка образов ISO у dno-tool...", "iso_catalog")
+        items = catalog.get("items") or []
+        if not items:
+            self.dialog("Образов ISO нет", [
+                "В папке образов ISO dno-tool нет ни одного файла .iso.",
+                f"Положите образ МОС в папку на компьютере dno-tool: {catalog.get('directory') or 'не задана'}",
+                "(«Настройки ядра» > «Хранение данных» > «Папка образов ISO»)."], section=section)
+            return
+        try:
+            memory = int(open("/proc/meminfo").read().split("MemTotal:")[1].split()[0]) * 1024
+        except (OSError, ValueError, IndexError):
+            memory = 0
+        labels = []
+        for it in items:
+            text = f"{it.get('label') or it.get('name')}   {model.size_text(it.get('size') or 0)}   {it.get('iso')}"
+            if it.get("error"):
+                text += f"   (недоступно: {it['error']})"
+            elif memory and memory < int(it.get("live_size") or 0) + 2 * 1024 ** 3:
+                text += "   (мало памяти)"
+            labels.append(text)
+        while True:
+            i = self.choose("Какую систему установить? Новые образы сверху", labels, section=section)
+            if i < 0:
+                return
+            item = items[i]
+            if item.get("error"):
+                self.dialog("Этот образ недоступен", [item["error"]], section=section)
+                continue
+            need = int(item.get("live_size") or 0) + 2 * 1024 ** 3
+            if memory and memory < need:
+                self.dialog("Мало памяти", [f"Установщик загружается в память целиком: нужно около "
+                                            f"{model.size_text(need)}, у этого компьютера {model.size_text(memory)}."],
+                            section=section)
+                continue
+            lang = self.choose("Язык установщика", ["Русский", "English"], section=section)
+            if lang < 0:
+                continue
+            if self.dialog("Установить систему?", [
+                    f"Образ: {item.get('label') or item.get('name')} ({item.get('iso')})",
+                    "Recovery загрузит установщик в память по сети и передаст ему управление (kexec).",
+                    "Диски не меняются, пока в установщике не выбрано, куда ставить систему.",
+                    "Экран установщика открывается в dno-tool: окно «Установка с ISO» этого хоста "
+                    "или кнопка экрана в редакторе разделов."],
+                    ("Отмена", "Установить"), section=section) != 1:
+                continue
+            reply = self.core(section, "Запуск установки...", "install", iso=item["iso"],
+                              lang="ru_RU" if lang == 0 else "en_US")
+            self.install_wait(section, str(reply.get("id") or ""), item.get("label") or item.get("name") or "")
+            return
+
+    def install_wait(self, section: str, identifier: str, name: str) -> None:
+        """Ход до kexec: ядро передаёт установщик, затем Recovery заменяется им. Esc - вернуться в меню."""
+        start = time.monotonic()
+        self.screen.timeout(1000)
+        while True:
+            self.header(section)
+            self.put(2, 2, f"Установка {name}: dno-tool передаёт установщик", self.bright)
+            self.put(4, 2, f"Состояние: {agent.status}")
+            self.put(5, 2, f"Прошло: {duration_text(time.monotonic() - start)}")
+            row = 7
+            for line in agent.journal[-(self.h - 10):][::-1]:
+                self.put(row, 2, line[: self.w - 4])
+                row += 1
+            self.put(self.h - 1, 0, "  Esc  В меню (установка продолжится)".ljust(self.w), self.bar)
+            self.screen.refresh()
+            if self.screen.getch() == 27:
+                return
+            if identifier:
+                try:
+                    agent.wait_reply(identifier + ":done", time.monotonic() + 0.01)
+                except ValueError as error:
+                    if "не ответил" not in str(error):
+                        self.dialog("Установка не запущена", str(error).splitlines(), section=section)
+                        return
+
     def images(self) -> None:
         n = self.choose("Образы и копирование", ["Восстановить раздел из образа dno-tool (по сети)",
                                                  "Поблочная копия раздела на другой диск"])
@@ -127,14 +227,8 @@ class ImageMenu(Console):
         """Восстановление раздела из хранилища образов dno-tool: образ, раздел, место, подтверждение, ход."""
         section = "Восстановление из образа"
         if not agent.connected.is_set():
-            answer = self.dialog("Нет связи с dno-tool", [
-                "Образы хранятся на компьютере с dno-tool и передаются по сети, поэтому нужна связь с ним.",
-                "Подключите dno-tool: «Подключить dno-tool» (F3) с IPv4 и портом из журнала dno-tool, "
-                "или на компьютере оператора в окне «Рекавери» выберите этот хост и нажмите «Подключиться по IP».",
-                "Когда связь появится (вверху экрана «dno-tool: ...»), откройте этот пункт снова."],
-                ("Назад", "Подключить dno-tool (F3)"), section=section)
-            if answer == 1:
-                self.pair()
+            self.offline(section, "Образы хранятся на компьютере с dno-tool и передаются по сети, "
+                                  "поэтому нужна связь с ним.")
             return
         catalog = self.core(section, "Запрос списка образов у dno-tool...", "catalog")
         items = catalog.get("items") or []

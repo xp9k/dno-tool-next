@@ -4,6 +4,9 @@
 Ядро само ведёт список: обходит папку (вложенные папки до MAX_DEPTH), читает описание каждого образа
 (кэш по пути, размеру и времени изменения) и отдаёт сведения для окон и для консоли DNO Recovery.
 Файлы образа ссылаются относительным путём внутри папки: консоль хоста не может назвать файл вне неё.
+
+Образы ISO для установки системы с консоли Recovery - параметр `iso_directory` того же раздела, пусто -
+вложенная папка `iso` хранилища образов (`isos`, `resolve_iso`).
 """
 
 from __future__ import annotations
@@ -20,6 +23,8 @@ from core.hosts.clone import images
 log = logging.getLogger(__name__)
 
 SUBDIR = "images"
+ISO_SUBDIR = "iso"
+ISO_EXTENSION = ".iso"
 MAX_DEPTH = 4
 MAX_ITEMS = 1000
 
@@ -38,11 +43,21 @@ class ImageStore:
         path = Path(value).expanduser() if value else self._base / SUBDIR
         return path if path.is_absolute() else self._base / path
 
+    def iso_directory(self) -> Path:
+        section = self._settings().get("images") or {}
+        value = str(section.get("iso_directory") or "").strip() if isinstance(section, dict) else ""
+        if not value:
+            return self.directory() / ISO_SUBDIR
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else self._base / path
+
     def info(self) -> dict[str, Any]:
         folder = self.directory()
-        return {"directory": str(folder), "exists": folder.is_dir()}
+        iso = self.iso_directory()
+        return {"directory": str(folder), "exists": folder.is_dir(), "iso_directory": str(iso),
+                "iso_exists": iso.is_dir()}
 
-    def _files(self, folder: Path) -> list[Path]:
+    def _files(self, folder: Path, extension: str = images.EXTENSION) -> list[Path]:
         found: list[Path] = []
 
         def walk(path: Path, depth: int) -> None:
@@ -59,7 +74,7 @@ class ImageStore:
                     if entry.is_dir(follow_symlinks=False):
                         if depth < MAX_DEPTH:
                             walk(Path(entry.path), depth + 1)
-                    elif entry.is_file() and entry.name.lower().endswith(images.EXTENSION):
+                    elif entry.is_file() and entry.name.lower().endswith(extension):
                         found.append(Path(entry.path))
                 except OSError:
                     continue
@@ -118,7 +133,7 @@ class ImageStore:
         out.sort(key=lambda i: (i["created"] or "", i["rel"]), reverse=True)
         with self._lock:
             known = {i["path"] for i in out}
-            for key in [k for k in self._cache if k not in known]:
+            for key in [k for k in self._cache if k not in known and not k.startswith("iso:")]:
                 del self._cache[key]
         return out
 
@@ -132,4 +147,48 @@ class ImageStore:
             raise Invalid("Образ вне хранилища")
         if not file.is_file():
             raise NotFound("Образа больше нет в хранилище")
+        return file
+
+    def isos(self) -> list[dict[str, Any]]:
+        """Образы ISO папки установки: метка, размер LiveOS и причина, если образ не подходит; новые сверху."""
+        from core.hosts.install import iso as install_iso
+
+        folder = self.iso_directory()
+        out = []
+        for file in self._files(folder, ISO_EXTENSION) if folder.is_dir() else []:
+            try:
+                stat = file.stat()
+            except OSError:
+                continue
+            key = "iso:" + str(file)
+            with self._lock:
+                cached = self._cache.get(key)
+            if cached and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+                data = cached[2]
+            else:
+                try:
+                    info = install_iso.read_iso(str(file), None)
+                    data = {"label": info.label, "live_size": info.live_size, "size": info.size,
+                            "error": info.error or ("" if info.live_size else
+                                                    "Не живой образ (LiveOS): по сети не запускается")}
+                except (install_iso.IsoError, OSError) as error:
+                    data = {"label": "", "live_size": 0, "size": stat.st_size, "error": str(error)}
+                with self._lock:
+                    self._cache[key] = (stat.st_size, stat.st_mtime_ns, data)
+            assert isinstance(data, dict)
+            out.append({"iso": file.relative_to(folder).as_posix(), "name": file.stem, "path": str(file),
+                        "modified": int(stat.st_mtime), **data})
+        out.sort(key=lambda i: (i["modified"], i["iso"]), reverse=True)
+        return out
+
+    def resolve_iso(self, rel: Any) -> Path:
+        """Файл ISO по относительному пути внутри папки установки (запрос консоли хоста)."""
+        if not isinstance(rel, str) or not rel or "\\" in rel or rel.startswith("/"):
+            raise Invalid("Неверное имя образа ISO")
+        folder = self.iso_directory().resolve()
+        file = (folder / rel).resolve()
+        if folder not in file.parents or not file.name.lower().endswith(ISO_EXTENSION):
+            raise Invalid("Образ ISO вне хранилища")
+        if not file.is_file():
+            raise NotFound("Образа ISO больше нет в хранилище")
         return file

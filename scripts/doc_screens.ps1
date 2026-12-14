@@ -243,6 +243,7 @@ try {
         $env:DNO_HOME = $data
         $env:DNO_SSH_DIR = $sshDir
         $env:DNO_NO_NODE_SERVER = "1"
+        $env:DNO_NO_RECOVERY_LISTENER = "1"
         $env:DNO_POLICY_DIR = Join-Path $data "policy"
         $env:DNO_UPDATE_API = "http://127.0.0.1:9"
         $env:DNO_UPDATE_FALLBACK = "http://127.0.0.1:9/fallback"

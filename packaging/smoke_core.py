@@ -67,7 +67,7 @@ def main() -> int:
     base = Path(tempfile.mkdtemp(prefix="dno-smoke-"))
     log_path = base / "stderr.log"
     env = dict(os.environ, DNO_HOME=str(base / "home"), DNO_SSH_DIR=str(base / "ssh"),
-               DNO_NO_NODE_SERVER="1", DNO_POLICY_DIR=str(base / "policy"),
+               DNO_NO_NODE_SERVER="1", DNO_NO_RECOVERY_LISTENER="1", DNO_POLICY_DIR=str(base / "policy"),
                DNO_VEYON_KEYS_DIR=str(base / "veyon-keys"),
                DNO_UPDATE_API="http://127.0.0.1:9", DNO_UPDATE_FALLBACK="http://127.0.0.1:9/fallback")
     env["DNO_SYSTEM_HOME"] = str(base / "home")

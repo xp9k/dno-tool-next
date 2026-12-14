@@ -20,6 +20,9 @@ from streams import finish_image, image_stream, transfer
 from profile_efi import boot_request, load_profile
 
 lock = threading.Lock()
+# Запуск по запросу оператора (BootNext): ядро ведёт хост само. Иначе Recovery загружен вручную и
+# пользуется ядром как хранилищем образов по своей инициативе.
+automatic_boot = False
 status = "Локальный режим"
 active_dev = ""
 address_mode = ""
@@ -28,6 +31,9 @@ connected = threading.Event()
 # Запрос консоли к ядру (хранилище образов): ядро видит его в agent-status и отвечает store-reply.
 request: dict[str, Any] | None = None
 console = False
+# Причина отказа ядра (core-refuse) и время отказа: повтор набора реже.
+refusal = ""
+refused_at = 0.0
 replies: dict[str, dict[str, Any]] = {}
 answered = threading.Condition()
 
@@ -70,6 +76,7 @@ def interfaces() -> dict[str, str]:
 
 
 def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
+    global refusal, refused_at
     command = args[0]
     if command == "lease":
         return host.lease(args[1], int(args[2]))
@@ -84,10 +91,15 @@ def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
         return {"scheduled": True}
     if command == "agent-status":
         return dict(host.agent_status(), screen_tls=True, screen_shared_x=True, image_stream=True, store=True,
-                    request=request, console=console)
+                    request=request, console=console, install=True, manual=not automatic_boot)
     if command in ("inspect", "efi-inspect"):
         return {"inspect": host.inspect, "efi-inspect": host.efi_inspect}[command]()
     params = host.decode_arg(args[1])
+    if command == "core-refuse":
+        refusal = str(params.get("reason") or "Ядро не приняло подключение")[:500]
+        refused_at = time.monotonic()
+        record("dno-tool: " + refusal)
+        return {"ok": True}
     if command == "store-reply":
         if not isinstance(params.get("id"), str):
             raise ValueError("Неверный ответ ядра")
@@ -195,6 +207,13 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
         return
     last = time.monotonic()
     previous: dict[str, Any] = {}
+    # Набор ядра по профилю (ручной запуск, F3): повторяется, пока ядро не ответит. quiet - второй канал
+    # (приём прямого подключения ядра рядом с набором): строку состояния он меняет только на связи.
+    persistent = bool(cfg.get("persistent"))
+    quiet = bool(cfg.get("quiet"))
+    attempts = 0
+    mine = False
+    where = f"{cfg['peer']}:{cfg['port']}"
     while not shutdown.is_set() and not cancel.is_set():
         try:
             deadline = max(last + 1800, time.monotonic() + 1) if automatic else float("inf")
@@ -210,7 +229,12 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                     identifier, args = message["id"], message["args"]
                     # После первого запроса ядро проверяет состояние каждую минуту.
                     sock.settimeout(150)
-                    connected.set()
+                    if not mine and args[0] != "core-refuse":
+                        mine = True
+                        attempts = 0
+                        connected.set()
+                        status = "dno-tool: " + cfg["peer"]
+                        record("Ядро dno-tool на связи: " + where)
                     last = time.monotonic()
                     if previous.get("id") != identifier:
                         previous = {"id": identifier}
@@ -245,23 +269,37 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                             record(str(error))
                         finally:
                             host.step_mark = step_record
-                    status = "dno-tool: " + cfg["peer"]
+                    if mine:
+                        status = "dno-tool: " + cfg["peer"]
                     last = time.monotonic()
                     sock.sendall(json.dumps(previous).encode() + b"\n")
         except (OSError, ValueError, KeyError) as error:
-            connected.clear()
+            if mine:
+                connected.clear()
+                mine = False
             if cancel.is_set():
                 return
-            status = "Нет связи. Повтор или F3"
-            record(status + ": " + str(error))
-            if not automatic and not previous and not cfg.get("listen"):
+            refused = refused_at and time.monotonic() - refused_at < 10
+            attempts += 1
+            delay = 1 if cfg.get("listen") else 30 if refused else 5 if attempts <= 6 else 15
+            if not quiet:
+                if refused:
+                    status = "Ядро не приняло: " + refusal
+                elif persistent:
+                    status = f"Нет связи с ядром {where}, повтор через {delay} с"
+                else:
+                    status = "Нет связи. Повтор или F3"
+            # Повторы набора не засоряют журнал: пишется первая ошибка и каждая двадцатая.
+            if not quiet and (attempts == 1 or attempts % 20 == 0 or refused):
+                record(f"Нет связи с ядром {where}: {error}" if persistent else "Нет связи. Повтор или F3: " + str(error))
+            if not automatic and not previous and not cfg.get("listen") and not persistent:
                 # После ошибки первого ввода можно снова вызвать F3 без перезагрузки.
                 status = "Нет связи. F4 журнал, F3 повтор"
                 return
             if automatic and time.monotonic() - last > 1800 and not lock.locked() and not host.lease_holder():
                 shutdown.set()
                 break
-            cancel.wait(1 if cfg.get("listen") else 4)
+            cancel.wait(delay)
     if shutdown.is_set():
         time.sleep(2)
         os.sync()
@@ -270,8 +308,9 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
 
 def start(cfg: dict[str, Any], automatic: bool = False, *, cancel: threading.Event) -> threading.Thread:
     global status
-    status = ("Ожидание ядра " if cfg.get("listen") else "Подключение к ") + cfg["peer"]
-    connected.clear()
+    if not cfg.get("quiet"):
+        status = ("Ожидание ядра " if cfg.get("listen") else "Подключение к ядру ") + f"{cfg['peer']}:{cfg['port']}"
+        connected.clear()
     worker = threading.Thread(target=connect, args=(cfg, automatic, cancel), daemon=True)
     worker.start()
     return worker
