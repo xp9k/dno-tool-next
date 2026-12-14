@@ -1,4 +1,4 @@
-"""Выбор и восстановление образов в консоли."""
+"""Образы в консоли: сохранение дисков на сервер, восстановление и установка с ISO."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 import agent
+import remote_clone as host
 from console import Back, Console
 from core.hosts.partitions import model
 
@@ -52,6 +53,12 @@ def image_part_text(part: dict[str, Any]) -> str:
     return text + f" (был {part['path']})" if part.get("path") else text
 
 
+def what_short(part: dict[str, Any]) -> str:
+    """Раздел образа коротко: точка подключения или роль и прежнее имя устройства."""
+    name = part.get("mount") or ROLE_TEXT.get(part.get("role") or "") or part.get("label") or "раздел данных"
+    return f"{name} ({short_device(part['path'])})" if part.get("path") else name
+
+
 def image_text(item: dict[str, Any]) -> str:
     """Строка списка образов: дата, компьютер, разделы и объём, имя файла."""
     source = item.get("host") or "компьютер неизвестен"
@@ -81,12 +88,130 @@ def restore_effect(choice: str) -> str:
     return "Внимание: всё содержимое раздела назначения будет удалено и заменено содержимым образа."
 
 
+def short_device(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+def target_part(value: str, disks: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Диск и место на нём по значению варианта плана (replace:, merge:, free:<диск>:<начало>)."""
+    kind, _, ref = value.partition(":")
+    if kind == "free":
+        path, _, origin = ref.rpartition(":")
+        disk = next((d for d in disks if d.get("path") == path), None)
+        region = next((r for r in (disk or {}).get("free") or [] if str(r.get("start")) == origin), None)
+        return disk, region
+    for disk in disks:
+        for part in disk.get("partitions") or []:
+            if part.get("path") == ref:
+                return disk, part
+    return None, None
+
+
+def part_brief(part: dict[str, Any]) -> str:
+    """sda3  ext4  «root»  100 ГиБ."""
+    bits = [short_device(part.get("path") or ""), part.get("fstype") or "без ФС"]
+    if part.get("label"):
+        bits.append(f"«{part['label']}»")
+    bits.append(model.size_text(part.get("size") or 0))
+    return "  ".join(bits)
+
+
+def choice_label(choice: dict[str, Any], disks: list[dict[str, Any]]) -> str:
+    """Строка варианта места: сначала действие, затем место. Без разметки этого компьютера - текст ядра."""
+    value = str(choice.get("value") or "")
+    kind = value.split(":", 1)[0]
+    disk, place = target_part(value, disks)
+    if disk is None or place is None:
+        return str(choice.get("text") or value)
+    if kind == "free":
+        return f"Новый раздел          свободное место на {short_device(disk['path'])}, {model.size_text(place['size'])}"
+    action = "Добавить файлы в     " if kind == "merge" else "Стереть и заменить   "
+    return f"{action} {part_brief(place)}"
+
+
+def target_text(row: dict[str, Any], disks: list[dict[str, Any]]) -> str:
+    """Куда пойдёт раздел образа - коротко, для плана и хода."""
+    value = str(row.get("choice") or "")
+    kind = value.split(":", 1)[0]
+    disk, place = target_part(value, disks)
+    if disk is None or place is None:
+        return next((c["text"] for c in row.get("choices") or [] if c["value"] == value), value)
+    if kind == "free":
+        return f"новый раздел на {short_device(disk['path'])}"
+    return f"{short_device(place['path'])} ({'файлы добавятся' if kind == 'merge' else 'заменить'})"
+
+
 class ImageMenu(Console):
+    def local_disks(self) -> list[dict[str, Any]]:
+        """Разметка этого компьютера для подписей и схемы; не прочиталась - пусто."""
+        self.header("Чтение дисков")
+        self.put(2, 2, "Чтение разметки этого компьютера...", self.bright)
+        self.screen.refresh()
+        try:
+            with agent.lock:
+                return host.inspect().get("disks") or []
+        except (OSError, ValueError, KeyError, host.OpError) as error:
+            agent.record(f"Разметка не прочитана: {error}")
+            return []
+
+    def disk_map(self, row: int, width: int, disk: dict[str, Any], marks: dict[int, str]) -> None:
+        """Схема диска в три строки: название, разделы в масштабе и подписи отмеченных мест.
+
+        marks: начало раздела или свободной области -> знак, которым отмечено это место."""
+        parts = [dict(start=p["start"], size=p["size"], name=short_device(p.get("path") or ""))
+                 for p in disk.get("partitions") or [] if not p.get("extended")]
+        parts += [dict(start=r["start"], size=r["size"], name="свободно", free=True) for r in disk.get("free") or []]
+        parts.sort(key=lambda p: p["start"])
+        if not parts:
+            return
+        self.put(row, 2, f"Диск {disk.get('path')}  {model.size_text(disk.get('size') or 0)}  "
+                         f"{disk.get('model') or ''}", self.accent)
+        room = width - len(parts) - 1
+        total = sum(p["size"] for p in parts) or 1
+        texts = [f"{marks[p['start']]} {p['name']}" if p["start"] in marks else p["name"] for p in parts]
+        # Отмеченное место всегда вмещает свой знак и имя: уже делаются самые широкие прочие.
+        least = [len(text) if p["start"] in marks else 4 for p, text in zip(parts, texts)]
+        widths = [max(low, p["size"] * room // total) for p, low in zip(parts, least)]
+        while sum(widths) > room:
+            spare = [n for n, (cells, low) in enumerate(zip(widths, least)) if cells > low]
+            if not spare:
+                break
+            widths[max(spare, key=widths.__getitem__)] -= 1
+        x = 2
+        self.put(row + 1, x, "│", self.accent)
+        x += 1
+        for part, cells, text in zip(parts, widths, texts):
+            fill = "·" if part.get("free") else " "
+            self.put(row + 1, x, text[:cells].center(cells, fill), self.title if part["start"] in marks else 0, cells)
+            x += cells
+            self.put(row + 1, x, "│", self.accent)
+            x += 1
+
+    def map_preview(self, choice: str, disks: list[dict[str, Any]], others: dict[str, str] | None = None) -> Any:
+        """preview для choose: схема диска с местом choice; others - остальные места плана и их номера."""
+        def draw(row: int, width: int) -> None:
+            disk, place = target_part(choice, disks)
+            if disk is None or place is None:
+                return
+            marks = {}
+            for value, number in (others or {}).items():
+                other, spot = target_part(value, disks)
+                if other is disk and spot is not None:
+                    marks[spot["start"]] = number
+            marks[place["start"]] = (others or {}).get(choice) or ">>"
+            self.disk_map(row, width, disk, marks)
+            caption = {"free": "Остальные разделы не меняются",
+                       "merge": "Файлы добавятся, остальные файлы раздела останутся"}.get(
+                choice.split(":", 1)[0], "Всё содержимое этого раздела будет удалено")
+            self.put(row + 2, 2, caption, self.warn if choice.startswith("replace") else self.good)
+
+        return draw
+
     def core(self, title: str, text: str, kind: str, **data: Any) -> dict[str, Any]:
         """Запрос к ядру с экраном ожидания; Esc отменяет ожидание (Back)."""
         self.header(title)
         self.put(2, 2, text, self.bright)
-        self.put(4, 2, "Ответ готовит dno-tool на компьютере оператора, обычно это несколько секунд.")
+        self.put(4, 2, "Ожидание ответа...")
         self.put(self.h - 1, 0, "  Esc  Отмена".ljust(self.w), self.bar)
         self.screen.refresh()
         self.screen.timeout(0)
@@ -108,21 +233,21 @@ class ImageMenu(Console):
 
     def offline(self, section: str, why: str) -> None:
         """Связи с ядром нет: что делать (Recovery подключается сам, F3 - другой адрес)."""
-        answer = self.dialog("Нет связи с dno-tool", [
+        answer = self.dialog("Нет связи с сервером", [
             why,
-            f"Recovery подключается к ядру сам по адресу из профиля. Сейчас: {agent.status}.",
-            "Проверьте сеть (F2) и что dno-tool запущен. "
-            "Другой адрес ядра можно указать в «Подключить dno-tool» (F3).",
-            "Когда связь появится (вверху экрана «dno-tool: ...»), откройте этот пункт снова."],
-            ("Назад", "Подключить dno-tool (F3)"), section=section)
+            f"Recovery подключается к серверу сам по адресу из профиля. Сейчас: {agent.status}.",
+            "Проверьте сеть (F2) и что сервер включён. "
+            "Другой адрес можно указать в «Подключение к серверу» (F3).",
+            "Когда связь появится (вверху экрана «Сервер на связи»), откройте этот пункт снова."],
+            ("Назад", "Подключиться (F3)"), section=section)
         if answer == 1:
             self.pair()
 
     def install_network(self) -> None:
-        """Установка системы с ISO из хранилища dno-tool: установщик загружается в память по сети."""
-        section = "Установка с dno-tool"
+        """Установка системы с ISO из хранилища сервера: установщик загружается в память по сети."""
+        section = "Установка с сервера"
         if not agent.connected.is_set():
-            self.offline(section, "Образы ISO хранятся на компьютере с dno-tool, установщик передаётся по сети.")
+            self.offline(section, "Образы ISO хранятся на сервере, установщик передаётся по сети.")
             return
         agent.console = True
         try:
@@ -131,13 +256,13 @@ class ImageMenu(Console):
             agent.console = False
 
     def _install_network(self, section: str) -> None:
-        catalog = self.core(section, "Запрос списка образов ISO у dno-tool...", "iso_catalog")
+        catalog = self.core(section, "Запрос списка образов ISO...", "iso_catalog")
         items = catalog.get("items") or []
         if not items:
             self.dialog("Образов ISO нет", [
-                "В папке образов ISO dno-tool нет ни одного файла .iso.",
-                f"Положите образ МОС в папку на компьютере dno-tool: {catalog.get('directory') or 'не задана'}",
-                "(«Настройки ядра» > «Хранение данных» > «Папка образов ISO»)."], section=section)
+                "В папке образов ISO на сервере нет ни одного файла .iso.",
+                f"Положите образ МОС в папку на сервере: {catalog.get('directory') or 'не задана'}",
+                "(на сервере: «Настройки ядра» > «Recovery» > «Образы ISO»)."], section=section)
             return
         try:
             memory = int(open("/proc/meminfo").read().split("MemTotal:")[1].split()[0]) * 1024
@@ -172,7 +297,7 @@ class ImageMenu(Console):
                     f"Образ: {item.get('label') or item.get('name')} ({item.get('iso')})",
                     "Recovery загрузит установщик в память по сети и передаст ему управление (kexec).",
                     "Диски не меняются, пока в установщике не выбрано, куда ставить систему.",
-                    "Экран установщика открывается в dno-tool: окно «Установка с ISO» этого хоста "
+                    "Экран установщика открывается на сервере: окно «Установка с ISO» этого компьютера "
                     "или кнопка экрана в редакторе разделов."],
                     ("Отмена", "Установить"), section=section) != 1:
                 continue
@@ -187,7 +312,7 @@ class ImageMenu(Console):
         self.screen.timeout(1000)
         while True:
             self.header(section)
-            self.put(2, 2, f"Установка {name}: dno-tool передаёт установщик", self.bright)
+            self.put(2, 2, f"Установка {name}: передача установщика", self.bright)
             self.put(4, 2, f"Состояние: {agent.status}")
             self.put(5, 2, f"Прошло: {duration_text(time.monotonic() - start)}")
             row = 7
@@ -207,15 +332,16 @@ class ImageMenu(Console):
                         return
 
     def images(self) -> None:
-        n = self.choose("Образы и копирование", ["Восстановить раздел из образа dno-tool (по сети)",
+        n = self.choose("Образы и копирование", ["Восстановить из образа на сервере",
+                                                 "Сохранить диски или разделы в образ на сервер",
                                                  "Поблочная копия раздела на другой диск"])
-        if n == 0:
+        if n in (0, 1):
             agent.console = True
             try:
-                self.restore()
+                self.restore() if n == 0 else self.save()
             finally:
                 agent.console = False
-        elif n == 1:
+        elif n == 2:
             if not agent.lock.acquire(blocking=False):
                 raise ValueError("Диск занят")
             try:
@@ -223,25 +349,99 @@ class ImageMenu(Console):
             finally:
                 agent.lock.release()
 
+    # ------------------------------------------------------------------ сохранение
+
+    def save(self) -> None:
+        """Образ дисков этого компьютера на сервере: отметки в дереве, имя, подтверждение, ход."""
+        section = "Сохранение в образ"
+        if not agent.connected.is_set():
+            self.offline(section, "Образы сохраняются на сервере и передаются по сети, поэтому нужна связь с ним.")
+            return
+        disks = [d for d in self.local_disks()
+                 if any(not p.get("extended") for p in d.get("partitions") or [])]
+        if not disks:
+            self.dialog("Нечего сохранять", ["Дисков с разделами не найдено."], section=section)
+            return
+        partitions = [[p for p in d["partitions"] if not p.get("extended")] for d in disks]
+        groups = []
+        for disk, parts in zip(disks, partitions):
+            head = f"{disk['path']}   {model.size_text(disk.get('size') or 0)}   {disk.get('model') or ''}".rstrip()
+            items = []
+            for part in parts:
+                text = part_brief(part)
+                used = part.get("used")
+                if isinstance(used, int) and used > 0:
+                    text += f"   занято {model.size_text(used)}"
+                items.append(dict(text=text, enabled=bool(part.get("available") or part.get("swap")),
+                                  reason=part.get("reason") or ""))
+            groups.append((head, items))
+
+        def volume(marked: set[tuple[int, int]]) -> str:
+            bytes_ = sum(int(partitions[g][i].get("used") or 0) for g, i in marked)
+            return f"Отмечено разделов: {len(marked)}, данных {model.size_text(bytes_)}"
+
+        while True:
+            marked = self.tree_checklist("Что сохранить? Пробел на диске отмечает его целиком, на разделе - один "
+                                         "раздел", groups, section=section, total=volume)
+            if marked is None:
+                return
+            whole, keys, items_, lines = [], [], [], []
+            for g, disk in enumerate(disks):
+                chosen = [i for i in range(len(partitions[g])) if (g, i) in marked]
+                if not chosen:
+                    continue
+                full = set(chosen) == {i for i, item in enumerate(groups[g][1]) if item["enabled"]}
+                if full:
+                    whole.append(disk["path"])
+                    lines.append(f"{disk['path']} - диск целиком")
+                for i in chosen:
+                    part = partitions[g][i]
+                    if not full:
+                        keys.append(part["key"])
+                    lines.append(f"    {groups[g][1][i]['text']}")
+                    if part.get("available"):
+                        items_.append(dict(key=part["key"], title=part_brief(part),
+                                           total=int(part.get("used") or part.get("size") or 0)))
+            if not items_:
+                self.dialog("Нечего сохранять", ["Отмечена только подкачка: отметьте раздел с данными."],
+                            section=section)
+                continue
+            try:
+                name = self.ask("Имя образа (пусто - имя компьютера, диски и время)")
+            except Back:
+                continue
+            total = sum(i["total"] for i in items_)
+            lines += ["", f"Данных: {model.size_text(total)}, в образе обычно меньше за счёт сжатия",
+                      "Диски этого компьютера не изменяются. Не выключайте его до конца сохранения."]
+            if self.dialog("Сохранить образ на сервер?", lines, ("Отмена", "Сохранить"), section=section) == 1:
+                break
+        self.start_job("save", section, items_)
+        reply = self.core(section, "Запуск сохранения...", "save", disks=whole, keys=keys, name=name)
+        agent.record(f"Сохранение в образ {reply.get('file')}: {model.size_text(total)}")
+        self.job.update(done=reply["id"] + ":done", name=reply.get("file") or name, total=total)
+        self.job_progress()
+
+    # ------------------------------------------------------------------ восстановление
+
     def restore(self) -> None:
-        """Восстановление раздела из хранилища образов dno-tool: образ, раздел, место, подтверждение, ход."""
+        """Восстановление разделов из хранилища образов: образ, разделы, места, подтверждение, ход."""
         section = "Восстановление из образа"
         if not agent.connected.is_set():
-            self.offline(section, "Образы хранятся на компьютере с dno-tool и передаются по сети, "
-                                  "поэтому нужна связь с ним.")
+            self.offline(section, "Образы хранятся на сервере и передаются по сети, поэтому нужна связь с ним.")
             return
-        catalog = self.core(section, "Запрос списка образов у dno-tool...", "catalog")
+        catalog = self.core(section, "Запрос списка образов...", "catalog")
         items = catalog.get("items") or []
         if not items:
             self.dialog("Образов пока нет", [
-                "В хранилище образов dno-tool нет ни одного образа раздела.",
-                "Образ создаётся в dno-tool: редактор разделов, кнопка «Сохранить в образ» (хост в системе).",
-                f"Папка хранилища на компьютере dno-tool: {catalog.get('directory') or 'не задана'}"],
+                "В хранилище образов на сервере нет ни одного образа раздела.",
+                "Образ создаётся пунктом «Сохранить диски или разделы в образ» этой консоли или на сервере "
+                "в редакторе разделов («Сохранить в образ»).",
+                f"Папка хранилища на сервере: {catalog.get('directory') or 'не задана'}"],
                 section=section)
             return
         own = sum(1 for it in items if it.get("own"))
-        title = ("Выберите образ. Сначала образы этого компьютера, новые сверху" if own else
-                 "Образов этого компьютера нет. Образы других компьютеров, новые сверху")
+        title = ("Шаг 1 из 3. Выберите образ: сначала образы этого компьютера, новые сверху" if own else
+                 "Шаг 1 из 3. Образов этого компьютера нет: образы других компьютеров, новые сверху")
         if catalog.get("more"):
             title += f" (показаны первые {len(items)})"
         while True:
@@ -251,29 +451,33 @@ class ImageMenu(Console):
             item = items[i]
             parts = item["partitions"]
             marked: list[bool] = [True] * len(parts)
+            disks: list[dict[str, Any]] | None = None
             while True:
                 if len(parts) == 1:
                     chosen = parts
                 else:
-                    picked = self.checklist(f"Какие разделы образа {item['name']} восстановить? Пробел - отметить "
+                    picked = self.checklist(f"Шаг 2 из 3. Что восстановить из {item['name']}? Пробел - отметить "
                                             "или снять отметку, Enter - дальше", [image_part_text(p) for p in parts],
                                             marked, section=section, empty="Отметьте хотя бы один раздел")
                     if picked is None:
                         break
                     marked = [n in picked for n in range(len(parts))]
                     chosen = [parts[n] for n in picked]
-                done = self.restore_target(item, chosen[0]) if len(chosen) == 1 else self.restore_many(item, chosen)
+                if disks is None:
+                    disks = self.local_disks()
+                done = (self.restore_target(item, chosen[0], disks) if len(chosen) == 1
+                        else self.restore_many(item, chosen, disks))
                 if done:
                     return
                 if len(parts) == 1:
                     break
 
-    def pick_choice(self, what: str, choices: list[dict[str, Any]], recommended: str,
-                    section: str) -> dict[str, Any] | None:
-        """Куда восстановить раздел: варианты плана, недоступные - с причиной; None - Esc."""
+    def pick_choice(self, what: str, choices: list[dict[str, Any]], recommended: str, section: str,
+                    disks: list[dict[str, Any]], others: dict[str, str] | None = None) -> dict[str, Any] | None:
+        """Куда восстановить раздел: варианты плана со схемой диска, недоступные - с причиной; None - Esc."""
         labels = []
         for c in choices:
-            text = c["text"]
+            text = choice_label(c, disks)
             if not c["enabled"]:
                 text += f"   (недоступно: {c['reason'] or 'нет'})"
             elif c["value"] == recommended:
@@ -282,7 +486,10 @@ class ImageMenu(Console):
         start = next((n for n, c in enumerate(choices) if c["value"] == recommended and c["enabled"]),
                      next(n for n, c in enumerate(choices) if c["enabled"]))
         while True:
-            k = self.choose(f"Куда восстановить {what}?", labels, section=section, start=start)
+            k = self.choose(f"Шаг 3 из 3. Куда восстановить {what}?", labels, section=section, start=start,
+                            preview=lambda n, row, width: self.map_preview(choices[n]["value"], disks,
+                                                                           others)(row, width),
+                            preview_rows=3)
             if k < 0:
                 return None
             start = k
@@ -290,12 +497,11 @@ class ImageMenu(Console):
                 return choices[k]
             self.dialog("Этот вариант недоступен", [choices[k]["reason"] or "Выберите другой вариант"], section=section)
 
-    def restore_target(self, item: dict[str, Any], part: dict[str, Any]) -> bool:
+    def restore_target(self, item: dict[str, Any], part: dict[str, Any], disks: list[dict[str, Any]]) -> bool:
         """Место назначения, подтверждение и запуск; False - вернуться к выбору образа."""
         section = "Восстановление из образа"
         what = image_part_text(part)
-        plan = self.core(section, "Проверка дисков этого компьютера и вариантов...", "plan",
-                         image=item["image"], key=part["key"])
+        plan = self.core(section, "Проверка дисков этого компьютера...", "plan", image=item["image"], key=part["key"])
         choices = plan.get("choices") or []
         if not any(c["enabled"] for c in choices):
             reasons = [f"{c['text']}: {c['reason']}" for c in choices if c.get("reason")]
@@ -303,18 +509,20 @@ class ImageMenu(Console):
                         [plan.get("reason") or "Подходящего раздела или свободного места нет.", *reasons,
                          "Освободите место в «Диски и разделы» или выберите другой раздел образа."], section=section)
             return False
-        choice = self.pick_choice(what, choices, plan.get("choice") or "", section)
+        choice = self.pick_choice(what, choices, plan.get("choice") or "", section, disks)
         if choice is None:
             return False
         if choice["value"] != plan.get("choice") or not plan.get("active"):
-            plan = self.core(section, "Проверка выбранного варианта...", "plan",
+            plan = self.core(section, "Проверка выбранного места...", "plan",
                              image=item["image"], key=part["key"], choice=choice["value"])
             if plan.get("choice") != choice["value"] or not plan.get("active"):
                 raise ValueError(plan.get("reason") or "Выбранный вариант недоступен")
         total = int(plan.get("total") or 0)
-        lines = [f"Образ: {item['name']}, {created_text(item.get('created') or '')}, {item.get('host') or 'компьютер неизвестен'}",
-                 f"Раздел образа: {what}",
-                 f"Куда: {choice['text']}"]
+        where = choice_label(choice, disks)
+        lines = [f"Что:   {what}",
+                 f"Из:    образ {item['name']}, {created_text(item.get('created') or '')}, "
+                 f"{item.get('host') or 'компьютер неизвестен'}",
+                 f"Куда:  {' '.join(where.split())}"]
         if plan.get("mount"):
             lines.append(f"Подключение в системе: {plan['mount']} (строка в /etc/fstab)")
         rows = plan.get("rows") or []
@@ -328,38 +536,48 @@ class ImageMenu(Console):
         if self.dialog("Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
                        section=section) != 1:
             return False
+        target = target_text(dict(choice=choice["value"], choices=choices), disks)
+        self.start_job("restore", section, [dict(key=part["key"], title=f"{what_short(part)}  ->  {target}",
+                                                 total=total)])
         reply = self.core(section, "Запуск восстановления...", "restore", image=item["image"],
                           key=part["key"], choice=choice["value"], plan_hash=plan.get("plan_hash"))
         agent.record(f"Восстановление из образа {item['name']}: {what} -> {choice['text']}")
-        self.restoring = dict(done=reply["id"] + ":done", total=int(reply.get("total") or total), name=item["name"],
-                              what=what, target=choice["text"], started=time.monotonic(), count=1)
-        self.restore_progress()
+        self.job.update(done=reply["id"] + ":done", total=int(reply.get("total") or total), name=item["name"])
+        self.job_progress()
         return True
 
-    def restore_many(self, item: dict[str, Any], parts: list[dict[str, Any]]) -> bool:
+    def restore_many(self, item: dict[str, Any], parts: list[dict[str, Any]], disks: list[dict[str, Any]]) -> bool:
         """Несколько разделов образа: план (место каждого раздела, Enter на строке - выбрать другое),
         подтверждение и запуск одним переносом; False - вернуться к отметкам разделов."""
         section = "Восстановление из образа"
         keys = [p["key"] for p in parts]
         names = {p["key"]: image_part_text(p) for p in parts}
+        brief = {p["key"]: what_short(p) for p in parts}
         pins: dict[str, str] = {}
         start = len(keys)
         while True:
-            plan = self.core(section, "Проверка дисков этого компьютера и вариантов...", "plan",
+            plan = self.core(section, "Проверка дисков этого компьютера...", "plan",
                              image=item["image"], keys=keys, choices=dict(pins))
             rows = plan.get("rows")
             if not isinstance(rows, list) or [r.get("key") for r in rows] != keys:
-                raise ValueError("dno-tool на компьютере оператора восстанавливает только один раздел за раз: "
-                                 "обновите dno-tool или отметьте один раздел")
+                raise ValueError("Программа на сервере восстанавливает только один раздел за раз: "
+                                 "обновите её или отметьте один раздел")
+            width = max(len(brief[k]) for k in keys)
             labels = []
             for row in rows:
-                target = next((c["text"] for c in row["choices"] if c["value"] == row["choice"]), "")
+                target = target_text(row, disks)
                 if not row["active"]:
                     target = "место не выбрано" + (f" ({row['reason']})" if row.get("reason") else "")
-                labels.append(f"{names[row['key']]}   ->   {target}")
-            labels.append("Восстановить отмеченные разделы")
-            k = self.choose("План восстановления. Enter на разделе - выбрать, куда его восстановить", labels,
-                            section=section, start=start)
+                labels.append(f"{brief[row['key']]:<{width}}  ->  {target}")
+            labels.append("Восстановить")
+            numbers = {r["choice"]: str(n) for n, r in enumerate(rows, 1) if r["active"]}
+
+            def preview(n: int, top: int, cells: int, rows_: list = rows, numbers_: dict = numbers) -> None:
+                if n < len(rows_) and rows_[n]["active"]:
+                    self.map_preview(rows_[n]["choice"], disks, numbers_)(top, cells)
+
+            k = self.choose("Шаг 3 из 3. Что куда пойдёт. Enter на разделе - выбрать другое место", labels,
+                            section=section, start=start, preview=preview, preview_rows=3)
             if k < 0:
                 return False
             start = k
@@ -371,7 +589,7 @@ class ImageMenu(Console):
                                 [row.get("reason") or "Подходящего раздела или свободного места нет.", *reasons,
                                  "Снимите отметку раздела или освободите место в «Диски и разделы»."], section=section)
                     continue
-                choice = self.pick_choice(names[row["key"]], row["choices"], row["choice"], section)
+                choice = self.pick_choice(names[row["key"]], row["choices"], row["choice"], section, disks, numbers)
                 if choice is not None:
                     pins[row["key"]] = choice["value"]
                 continue
@@ -384,35 +602,37 @@ class ImageMenu(Console):
             if choices != pins:
                 # Закрепить и выбор плана: восстановление проверяет план со всеми закреплёнными местами.
                 pins = dict(choices)
-                checked = self.core(section, "Проверка выбранных вариантов...", "plan",
+                checked = self.core(section, "Проверка выбранных мест...", "plan",
                                     image=item["image"], keys=keys, choices=dict(pins))
                 if {r["key"]: r["choice"] for r in checked.get("rows") or []} != choices or not checked.get("active"):
                     self.dialog("План изменился", [checked.get("reason") or "Проверьте места разделов ещё раз."],
                                 section=section)
                     continue
                 plan, rows = checked, checked["rows"]
-            if self.confirm_many(item, rows, names, int(plan.get("total") or 0)):
+            if self.confirm_many(item, rows, names, int(plan.get("total") or 0), disks):
                 break
+        self.start_job("restore", section, [dict(key=r["key"], title=f"{brief[r['key']]}  ->  {target_text(r, disks)}",
+                                                 total=int(r.get("total") or 0)) for r in rows])
         reply = self.core(section, "Запуск восстановления...", "restore", image=item["image"], keys=keys,
                           choices=choices, plan_hash=plan.get("plan_hash"))
         targets = [next((c["text"] for c in r["choices"] if c["value"] == r["choice"]), r["choice"]) for r in rows]
         what = plural(len(keys), "раздел", "раздела", "разделов")
         agent.record(f"Восстановление из образа {item['name']}: {what} -> {'; '.join(targets)}")
-        self.restoring = dict(done=reply["id"] + ":done", total=int(reply.get("total") or plan.get("total") or 0),
-                              name=item["name"], what=what, target="; ".join(targets), started=time.monotonic(),
-                              count=len(keys))
-        self.restore_progress()
+        self.job.update(done=reply["id"] + ":done", total=int(reply.get("total") or plan.get("total") or 0),
+                        name=item["name"])
+        self.job_progress()
         return True
 
-    def confirm_many(self, item: dict[str, Any], rows: list[dict[str, Any]], names: dict[str, str], total: int) -> bool:
+    def confirm_many(self, item: dict[str, Any], rows: list[dict[str, Any]], names: dict[str, str], total: int,
+                     disks: list[dict[str, Any]]) -> bool:
         section = "Восстановление из образа"
-        lines = [f"Образ: {item['name']}, {created_text(item.get('created') or '')}, "
+        lines = [f"Из: образ {item['name']}, {created_text(item.get('created') or '')}, "
                  f"{item.get('host') or 'компьютер неизвестен'}", ""]
         effects = []
-        for row in rows:
-            target = next((c["text"] for c in row["choices"] if c["value"] == row["choice"]), row["choice"])
-            lines.append(f"{names[row['key']]}")
-            lines.append(f"    куда: {target}; {uuid_text(row)}")
+        for number, row in enumerate(rows, 1):
+            choice = next((c for c in row["choices"] if c["value"] == row["choice"]), {"value": row["choice"]})
+            lines.append(f"[{number}] {names[row['key']]}")
+            lines.append(f"    куда: {' '.join(choice_label(choice, disks).split())}; {uuid_text(row)}")
             if row.get("mount"):
                 lines.append(f"    подключение в системе: {row['mount']} (строка в /etc/fstab)")
             lines += [f"Внимание: {w}" for w in row.get("warnings") or []]
@@ -428,64 +648,121 @@ class ImageMenu(Console):
         return self.dialog("Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
                            section=section) == 1
 
-    def restore_progress(self) -> None:
-        """Ход восстановления до итога ядра; Esc возвращает в меню, восстановление продолжается."""
-        job = self.restoring
-        if job is None:
+    # ------------------------------------------------------------------ ход
+
+    def start_job(self, kind: str, section: str, items: list[dict[str, Any]]) -> None:
+        """Ход новой операции с образом; сбрасывается до запроса, чтобы не потерять первые этапы."""
+        agent.operation.update(stage="", key="", finished=[])
+        agent.transfer.update(done=0, active=False, part_done=0, part_total=0)
+        self.job = dict(kind=kind, section=section, items=items, started=time.monotonic(), sending=0.0, done="",
+                        name="", total=0)
+
+    def job_state(self) -> tuple[int, list[str], int]:
+        """Этап (номер в списке этапов), состояния разделов и переданный объём."""
+        job = self.job
+        saving = job["kind"] == "save"
+        finished = agent.operation["finished"]
+        current = agent.operation["key"] if agent.transfer["active"] else ""
+        states, done = [], 0
+        for item in job["items"]:
+            if item["key"] in finished:
+                states.append("готово")
+                done += item["total"]
+            elif item["key"] == current:
+                if saving:
+                    part, whole = agent.transfer["part_done"], agent.transfer["part_total"]
+                    share = part / whole if whole else 0.0
+                else:
+                    share = agent.transfer["done"] / item["total"] if item["total"] else 0.0
+                share = min(1.0, share)
+                states.append(f"{int(share * 100):3}%")
+                done += int(item["total"] * share)
+            else:
+                states.append("ожидает")
+        order = ("check", "transfer", "finalize") if saving else ("check", "prepare", "transfer", "finalize")
+        name = agent.operation["stage"] or "check"
+        stage = order.index(name) if name in order else 0
+        if all(s == "готово" for s in states):
+            stage = len(order) - 1
+        return stage, states, done
+
+    def job_progress(self) -> None:
+        """Этапы, разделы и объём операции с образом до итога; Esc возвращает в меню, операция продолжается."""
+        job = self.job
+        if job is None or not job["done"]:
             return
-        total = job["total"]
-        received = 0
-        sending = 0.0
+        saving = job["kind"] == "save"
+        stages = (("Проверка", "Передача", "Завершение") if saving
+                  else ("Проверка", "Подготовка", "Передача", "Завершение"))
+        total = sum(i["total"] for i in job["items"]) or job["total"]
         self.screen.timeout(1000)
         while True:
             with agent.answered:
                 result = agent.replies.pop(job["done"], None)
             if result is not None:
                 break
+            stage, states, done = self.job_state()
             if agent.transfer["active"]:
-                received = agent.transfer["done"]
-                sending = sending or time.monotonic()
-            self.header("Восстановление из образа")
+                job["sending"] = job["sending"] or time.monotonic()
+            self.header(job["section"])
             self.put(2, 2, job["name"], self.accent)
-            self.put(3, 2, f"{job['what']}  ->  {job['target']}")
-            self.put(5, 2, agent.status, self.bright)
-            if not agent.connected.is_set():
-                self.put(6, 2, "Нет связи с dno-tool. Проверьте сеть и программу на компьютере оператора.", self.warn)
-            if received:
-                percent = min(100, received * 100 // total) if total else 0
-                width = max(10, self.w - 12)
-                filled = width * percent // 100
-                self.put(8, 2, "[" + "#" * filled + "." * (width - filled) + f"] {percent:3}%", self.good)
-                line = f"Принято {model.size_text(received)} из {model.size_text(total)}"
-                rate = received / max(1.0, time.monotonic() - sending)
+            x = 2
+            for n, name in enumerate(stages):
+                label = f"[{'+' if n < stage else '>' if n == stage else ' '}] {name}"
+                self.put(3, x, label, self.good if n < stage else self.title if n == stage else 0)
+                x += len(label) + 3
+            rows = max(1, self.h - 15)
+            shown = next((n for n, s in enumerate(states) if s.endswith("%")), 0)
+            first = min(max(0, shown - rows + 1), max(0, len(states) - rows))
+            y = 5
+            for item, state in list(zip(job["items"], states))[first:first + rows]:
+                style = self.good if state == "готово" else self.bright if state.endswith("%") else 0
+                self.put(y, 2, f"{state:>8}   {item['title']}", style)
+                y += 1
+            percent = min(100, done * 100 // total) if total else 0
+            width = max(10, self.w - 12)
+            filled = width * percent // 100
+            y += 1
+            self.put(y, 2, "[" + "#" * filled + "." * (width - filled) + f"] {percent:3}%", self.good)
+            line = f"{'Передано' if saving else 'Принято'} {model.size_text(done)} из {model.size_text(total)}"
+            if job["sending"] and done:
+                rate = done / max(1.0, time.monotonic() - job["sending"])
                 line += f"   {model.size_text(int(rate))}/с"
-                if rate and total > received:
-                    line += f"   осталось около {duration_text((total - received) / rate)}"
-                self.put(9, 2, line)
-            else:
-                self.put(8, 2, "Подготовка: dno-tool проверяет разметку и готовит раздел, затем начнётся передача.")
-            self.put(11, 2, f"Прошло {duration_text(time.monotonic() - job['started'])}")
-            self.put(13, 2, "Не выключайте питание. Ход виден и в окне dno-tool.", self.warn)
-            self.put(self.h - 1, 0, "  Esc  В меню (восстановление продолжится, вернуться - «Образы и копирование»)"
+                if total > done:
+                    line += f"   осталось около {duration_text((total - done) / rate)}"
+            self.put(y + 1, 2, line)
+            self.put(y + 2, 2, f"Прошло {duration_text(time.monotonic() - job['started'])}")
+            if not agent.connected.is_set():
+                self.put(y + 3, 2, "Нет связи с сервером. Проверьте сеть.", self.warn)
+            elif not job["sending"]:
+                self.put(y + 3, 2, "Ожидание начала передачи...")
+            self.put(y + 4, 2, "Не выключайте питание.", self.warn)
+            self.put(self.h - 1, 0, "  Esc  В меню (операция продолжится, вернуться - «Образы и копирование»)"
                      .ljust(self.w), self.bar)
             self.screen.refresh()
             if self.screen.getch() == 27:
                 return
-        self.restoring = None
+        self.job = None
         notes = [f"Внимание: {w}" for w in result.get("warnings") or []]
         took = duration_text(time.monotonic() - job["started"])
-        if result.get("ok"):
-            agent.record(f"Восстановление из образа {job['name']} завершено за {took}")
-            done = "Разделы восстановлены" if job.get("count", 1) > 1 else "Раздел восстановлен"
-            answer = self.dialog("Восстановление завершено", [
-                f"{done} из образа {job['name']} за {took}.", f"Куда: {job['target']}", *notes,
-                "", "Чтобы загрузить систему, перезагрузите компьютер."],
-                ("В меню", "Перезагрузить компьютер"), section="Восстановление из образа")
-            if answer == 1:
-                self.reboot()
-        else:
+        action = "Сохранение в образ" if saving else "Восстановление из образа"
+        section = job["section"]
+        if not result.get("ok"):
             error = result.get("error") or "Ошибка"
-            agent.record(f"Восстановление из образа {job['name']}: {error}")
-            self.dialog("Ошибка восстановления", [error, *notes, "",
-                                                  "Подробности - в журнале (F4) и в окне dno-tool."],
-                        section="Восстановление из образа")
+            agent.record(f"{action} {job['name']}: {error}")
+            self.dialog("Ошибка сохранения" if saving else "Ошибка восстановления",
+                        [error, *notes, "", "Подробности - в журнале (F4)."], section=section)
+            return
+        agent.record(f"{action} {job['name']} завершено за {took}")
+        if saving:
+            size = f", {model.size_text(result['bytes'])}" if result.get("bytes") else ""
+            self.dialog("Образ сохранён", [f"Образ {job['name']}{size} записан на сервер за {took}.",
+                                           *[i["title"] for i in job["items"]], *notes], section=section)
+            return
+        done_text = "Разделы восстановлены" if len(job["items"]) > 1 else "Раздел восстановлен"
+        answer = self.dialog("Восстановление завершено", [
+            f"{done_text} из образа {job['name']} за {took}.", *[i["title"] for i in job["items"]], *notes,
+            "", "Чтобы загрузить систему, перезагрузите компьютер."],
+            ("В меню", "Перезагрузить компьютер"), section=section)
+        if answer == 1:
+            self.reboot()

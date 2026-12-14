@@ -17,6 +17,9 @@
 - install {iso, lang} - установка системы с ISO хранилища через этот сеанс Recovery (установщик в памяти,
   как способ «DNO Recovery по сети» окна установки); сразу ответ `accepted`, при сбое до запуска установщика -
   ответ `<id>:done` с ошибкой (после запуска Recovery уже заменён установщиком).
+- save {keys, disks, name} - образ дисков этого хоста в хранилище: `disks` - диски целиком, `keys` - отдельные
+  разделы других дисков, `name` - имя файла без расширения (пусто - имя хоста, диски и время); ответы как у
+  restore (`accepted` с объёмом данных и именем файла, затем `<id>:done`).
 Прежняя консоль присылает один раздел (`key`, `choice`) и читает поля первой строки плана в корне ответа.
 Ход восстановления виден окнам в фазе сеанса (событие partitions.agent).
 """
@@ -39,7 +42,7 @@ from protocol.recovery import IMAGE_MODE
 
 log = logging.getLogger(__name__)
 
-KINDS = ("catalog", "plan", "restore", "iso_catalog", "install")
+KINDS = ("catalog", "plan", "restore", "save", "iso_catalog", "install")
 # Запросы без хранилища образов .dnoimg и клонирования.
 ISO_KINDS = ("iso_catalog", "install")
 CATALOG_MAX = 300
@@ -89,7 +92,7 @@ class ConsoleRequests:
                 # Запуск занимает канал Recovery надолго: ответ уходит до запуска.
                 self._install(session, request)
                 return
-            reply.update({"catalog": self._catalog, "plan": self._plan, "restore": self._restore,
+            reply.update({"catalog": self._catalog, "plan": self._plan, "restore": self._restore, "save": self._save,
                           "iso_catalog": self._iso_catalog}[kind](session, request))
         except Exception as error:  # noqa: BLE001 - ошибка уходит в консоль хоста
             if not isinstance(error, (CoreError, RemoteError, ValueError)):
@@ -219,24 +222,56 @@ class ConsoleRequests:
                 raise Invalid(row.get("reason") or "Выбранный вариант недоступен")
         if plan["plan_hash"] != request.get("plan_hash"):
             raise Invalid("Разметка или образ изменились. Выберите разделы заново")
-        with self._lock:
-            if iid in self._restoring:
-                raise Busy("Восстановление уже идёт")
-            self._restoring.add(iid)
-        run_id = uuid.uuid4().hex
-        watch = _Progress(self, session, str(request["id"]), summary["name"])
-        body = {"run_id": run_id, "action": "clone", "source": summary["id"], "partitions": [{"key": k} for k in keys],
-                "targets": [iid], "pins": {iid: {k: choices[k] for k in keys}}, "allow_reboot": False, IMAGE_MODE: True,
+        body = {"action": "clone", "source": summary["id"], "partitions": [{"key": k} for k in keys],
+                "targets": [iid], "pins": {iid: {k: choices[k] for k in keys}}, "allow_reboot": False,
                 "options": {"transport": "relay", "parallel": 1, "compression": "auto", "screen": False,
                             "confirm": True, "plan_hash": plan["plan_hash"]}}
+        run_id = self._start(session, request, body, _Progress(self, session, str(request["id"]), summary["name"]))
+        return {"accepted": True, "run_id": run_id, "total": sum(sizes.values())}
+
+    def _start(self, session: Any, request: dict[str, Any], body: dict[str, Any], watch: _Progress) -> str:
+        """Запуск переноса в сеансе Recovery: один на хост, итог уходит консоли через watch."""
+        iid = session.iid
+        with self._lock:
+            if iid in self._restoring:
+                raise Busy("Операция с образом уже идёт")
+            self._restoring.add(iid)
+        run_id = uuid.uuid4().hex
         try:
-            self._service.clone.start(f"recovery:{iid}", body, None, watch.event)
+            self._service.clone.start(f"recovery:{iid}", {**body, "run_id": run_id, IMAGE_MODE: True}, None,
+                                      watch.event)
         except Exception:
             with self._lock:
                 self._restoring.discard(iid)
             raise
-        self._service.agents.update(session, phase=f"Восстановление из образа {summary['name']}")
-        return {"accepted": True, "run_id": run_id, "total": sum(sizes.values())}
+        self._service.agents.update(session, phase=f"{watch.title} {watch.name}")
+        return run_id
+
+    def _save(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
+        keys, disks = request.get("keys") or [], request.get("disks") or []
+        for items in (keys, disks):
+            if not isinstance(items, list) or not all(isinstance(i, str) and i for i in items):
+                raise Invalid("Неверный список разделов")
+        if not keys and not disks:
+            raise Invalid("Не выбраны разделы")
+        data = session.link.inspect(session.boot_id)
+        self._service.remember(session.iid, data)
+        self._service.inspected(session.iid, data)
+        name = str(request.get("name") or "").strip()
+        if not name:
+            host = self._own(session.iid)[0] or str(data.get("hostname") or "") or "recovery"
+            devices = "-".join(str(d).rsplit("/", 1)[-1] for d in [*disks, *keys][:4])
+            name = f"{host}_{devices}_{time.strftime('%Y-%m-%d_%H-%M')}"
+        file = self._service.image_store.new_file(name)
+        selected = set(keys)
+        total = sum(int(part.get("used") or 0) for disk in data.get("disks") or []
+                    for part in disk.get("partitions") or []
+                    if disk.get("path") in disks or part.get("key") in selected)
+        body = {"action": "save_image", "source": session.iid, "partitions": [{"key": k} for k in keys],
+                "disk": list(disks) or None, "image": {"path": str(file)}, "options": {"compression": "auto"}}
+        watch = _Progress(self, session, str(request["id"]), file.stem, saving=True, file=file)
+        run_id = self._start(session, request, body, watch)
+        return {"accepted": True, "run_id": run_id, "total": total, "file": file.name}
 
     def _iso_catalog(self, _session: Any, _request: dict[str, Any]) -> dict[str, Any]:
         store = self._service.image_store
@@ -265,24 +300,34 @@ class ConsoleRequests:
         self.reply(session, {"id": identifier, "accepted": True, "run_id": run_id, "name": file.name})
         self._service.release_deferred(run_id)
 
-    def _finished(self, session: Any, request_id: str, ok: bool, error: str, warnings: list[str]) -> None:
+    def _finished(self, watch: _Progress, ok: bool, error: str, warnings: list[str]) -> None:
+        session = watch.session
         with self._lock:
             self._restoring.discard(session.iid)
-        text = "Восстановление из образа завершено" if ok else f"Восстановление из образа: {error or 'ошибка'}"
+        text = f"{watch.title}: завершено" if ok else f"{watch.title}: {error or 'ошибка'}"
         if not session.link.closed:
             self._service.agents.update(session, phase=text)
-            self.reply(session, {"id": request_id + ":done", "done": True, "ok": ok, "error": error,
-                                 "warnings": warnings})
+            reply = {"id": watch.request_id + ":done", "done": True, "ok": ok, "error": error, "warnings": warnings,
+                     "title": watch.title}
+            if ok and watch.file is not None:
+                try:
+                    reply["bytes"] = watch.file.stat().st_size
+                except OSError:
+                    pass
+            self.reply(session, reply)
 
 
 class _Progress:
     """Наблюдатель запуска клонирования: фаза сеанса для окон и итог для консоли хоста."""
 
-    def __init__(self, owner: ConsoleRequests, session: Any, request_id: str, name: str) -> None:
+    def __init__(self, owner: ConsoleRequests, session: Any, request_id: str, name: str, *,
+                 saving: bool = False, file: Any = None) -> None:
         self.owner = owner
         self.session = session
         self.request_id = request_id
         self.name = name
+        self.title = "Сохранение в образ" if saving else "Восстановление из образа"
+        self.file = file
         self.state: dict[str, Any] = {}
         self.shown = 0.0
 
@@ -296,7 +341,7 @@ class _Progress:
                 self.shown = now
                 phase = str(self.state.get("phase") or "")
                 percent = self.state.get("percent")
-                text = f"Восстановление из образа {self.name}: {phase}"
+                text = f"{self.title} {self.name}: {phase}"
                 if isinstance(percent, (int, float)):
                     text += f", {int(percent)}%"
                 # Публикация события - короткое действие, наблюдатель вызывается под замком запуска.
@@ -305,5 +350,5 @@ class _Progress:
             ok = self.state.get("state") == "done" and not data.get("aborted")
             error = str(self.state.get("error") or ("Отменено" if data.get("aborted") else ""))
             warnings = [str(w) for w in self.state.get("warnings") or []]
-            CtxThread(target=self.owner._finished, args=(self.session, self.request_id, ok, error, warnings),
+            CtxThread(target=self.owner._finished, args=(self, ok, error, warnings),
                       name="recovery-console", daemon=True).start()

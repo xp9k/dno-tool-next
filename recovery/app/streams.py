@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -12,8 +13,13 @@ from typing import Any
 
 import remote_clone as host
 
-# Приём потока образа: байты текущего потока (консоль показывает ход по объёму из ответа ядра).
-transfer = {"done": 0, "active": False}
+# Поток образа: байты текущего раздела по сети; при передаче на сервер part_done и part_total - объём
+# прочитанных данных раздела (по отметкам хода скрипта).
+transfer = {"done": 0, "active": False, "sending": False, "part_done": 0, "part_total": 0}
+# Ход операции с образом для консоли: этап, раздел образа и уже переданные разделы.
+operation: dict[str, Any] = {"stage": "", "key": "", "finished": []}
+STAGES = {"lease": "check", "prepare": "prepare", "receive": "transfer", "send": "transfer", "finalize": "finalize"}
+PROGRESS = re.compile(rb"DNOCLONE-PROGRESS\|(\d+)\|(\d+)\n")
 
 
 def system_roots(cfg: dict[str, Any], params: dict[str, Any]) -> list[dict[str, Any] | None]:
@@ -93,6 +99,8 @@ def image_stream(args: list[str], sock: ssl.SSLSocket, reader: Any) -> dict[str,
     if host.lease_holder() != host.check_op(params["op"]):
         raise ValueError("Операция не владеет блокировкой")
     sending = args[0] == "send"
+    operation["key"] = str(params.get("key") or "")
+    transfer.update(done=0, active=True, sending=sending, part_done=0, part_total=0)
     with tempfile.TemporaryFile() as log, subprocess.Popen(
             ["/usr/bin/python3", "/remote_clone.py", *args], stdin=subprocess.PIPE if not sending else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=log) as proc:
@@ -100,14 +108,19 @@ def image_stream(args: list[str], sock: ssl.SSLSocket, reader: Any) -> dict[str,
             sock.sendall(b'{"stream":true}\n')
             if sending:
                 position = 0
+                tail = b""
                 while data := proc.stdout.read(256 * 1024):
                     # pread сохраняет позицию дочернего процесса в журнале.
                     marks = os.pread(log.fileno(), 65536, position)
                     position += len(marks)
                     sock.sendall(len(data).to_bytes(4, "big") + len(marks).to_bytes(4, "big") + marks + data)
+                    transfer["done"] += len(data)
+                    # Отметка может разорваться между чтениями: хвост прежней порции остаётся в разборе.
+                    for done, total in PROGRESS.findall(tail + marks)[-1:]:
+                        transfer.update(part_done=int(done), part_total=int(total))
+                    tail = (tail + marks)[-80:]
                 sock.sendall(bytes(4))
             else:
-                transfer.update(done=0, active=True)
                 while True:
                     header = reader.read(4)
                     if len(header) != 4 or int.from_bytes(header, "big") > 1048576:
@@ -120,12 +133,14 @@ def image_stream(args: list[str], sock: ssl.SSLSocket, reader: Any) -> dict[str,
                         raise ConnectionError("Неполный блок образа")
                     proc.stdin.write(data)
                     transfer["done"] += size
-                transfer["active"] = False
                 proc.stdin.close()
                 position = 0
             output = proc.stdout.read(1048576)
             code = proc.wait(timeout=600)
             log.seek(position)
+            transfer["active"] = False
+            if code == 0:
+                operation["finished"].append(operation["key"])
             return {"code": code, "out": output.decode(errors="replace"),
                     "err": log.read(1048576).decode(errors="replace")}
         except BaseException:

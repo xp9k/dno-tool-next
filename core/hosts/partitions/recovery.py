@@ -210,6 +210,14 @@ class RecoveryLink:
             self.sock.close()
         self.sock = None
 
+    def core_address(self) -> str:
+        """Адрес этой машины в соединении с хостом: на нём хост может открыть другие службы ядра."""
+        sock = self.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                return str(sock.getsockname()[0])
+        return str(self.request["peer"])
+
     def peer_address(self) -> str:
         """Адрес хоста, с которого ждём соединение (адрес из списка хостов на момент создания)."""
         return self._expected

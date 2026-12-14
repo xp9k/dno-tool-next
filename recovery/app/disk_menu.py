@@ -204,4 +204,4 @@ class DiskMenu(Console):
         device = parts[i - len(media)]["path"]
         return device, self.browse(device, ".iso")
 
-    # ------------------------------------------------------------------ хранилище образов dno-tool
+    

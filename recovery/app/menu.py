@@ -37,8 +37,8 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         self.cancel = threading.Event()
         # Загрузка по запросу оператора (BootNext): на экране только общие сведения и журнал.
         self.operator = False
-        # Восстановление из образа, начатое с этой консоли: номер итога, объём, образ, место, начало.
-        self.restoring: dict[str, Any] | None = None
+        # Восстановление или сохранение образа, начатое с этой консоли: номер итога, разделы, объём, начало.
+        self.job: dict[str, Any] | None = None
 
     def reboot(self) -> None:
         if agent.lock.locked() or host.lease_holder():
@@ -70,7 +70,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
 
     def pair(self) -> None:
         if not self.profile.get("public_key_cert"):
-            raise ValueError("Нет ключа ядра: нет EFI/DNO/recovery.conf на разделе загрузки (причина - в журнале, F4).")
+            raise ValueError("Нет ключа сервера: нет EFI/DNO/recovery.conf на разделе загрузки (причина - в журнале, F4).")
         self.next_refresh = 0
         self.refresh_info()
         address = self.net[0].split("/")[0]
@@ -78,40 +78,40 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
             raise ValueError("Нет подключения. Нажмите F2 и настройте Ethernet.")
         if self.worker and self.worker.is_alive():
             if agent.connected.is_set():
-                raise ValueError("Ядро dno-tool уже подключено")
-            if self.choose("Recovery сам подключается к ядру по профилю. Указать другой адрес ядра?",
+                raise ValueError("Сервер уже подключён")
+            if self.choose("Recovery сам подключается к серверу по профилю. Указать другой адрес?",
                            ["Продолжить подключение", "Другой адрес"]) != 1:
                 return
             if agent.connected.is_set():
-                raise ValueError("Связь с dno-tool восстановлена")
+                raise ValueError("Связь с сервером восстановлена")
             self.stop_workers()
         agent.status = "Локальный режим"
         self.cancel = threading.Event()
         hints = (
-            "Ядро dno-tool принимает подключения Recovery само, в окне программы ничего делать не нужно.",
-            "Адрес - IPv4 компьютера с dno-tool, порт по умолчанию 8810.",
+            "Сервер принимает подключения Recovery сам, на нём ничего делать не нужно.",
+            "Адрес - IPv4 сервера, порт по умолчанию 8810.",
             f"IP этой машины: {address}.",
         )
         peer = self.profile["peer"]
         error = ""
         while True:
-            peer = self.ask("1 / 2    IPv4 компьютера оператора (ядра)", hints, error, peer)
+            peer = self.ask("1 / 2    IPv4 сервера", hints, error, peer)
             try:
                 ip = ipaddress.IPv4Address(peer)
                 if not (ip.is_loopback or ip.is_unspecified or ip.is_multicast):
                     break
             except ValueError:
                 pass
-            error = "Укажите IPv4 ядра, например 192.168.1.20"
+            error = "Укажите IPv4 сервера, например 192.168.1.20"
         port = str(self.profile["port"])
         error = ""
         while True:
-            port = self.ask("2 / 2    Порт ядра", hints, error, port)
+            port = self.ask("2 / 2    Порт сервера", hints, error, port)
             if re.fullmatch("[0-9]{1,5}", port) and 1 <= int(port) <= 65535:
                 break
             error = "Порт должен быть числом от 1 до 65535"
-        if self.choose(f"Разрешить ядру {peer}:{port} управление дисками и установку ОС?",
-                       ["Отмена", "Подключить dno-tool"]) == 1:
+        if self.choose(f"Разрешить серверу {peer}:{port} управление дисками и установку ОС?",
+                       ["Отмена", "Подключиться"]) == 1:
             self.start_workers(dict(peer=peer, port=int(port), public_key_cert=self.profile["public_key_cert"]))
 
     def start_workers(self, cfg: dict[str, Any]) -> None:
@@ -180,17 +180,17 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                 if i == 5:
                     self.choose("Журнал", agent.journal[::-1] or ["Пусто"])
                     continue
-                if i == 6 and self.restoring:
-                    self.restore_progress()
+                if i == 6 and self.job and self.job["done"]:
+                    self.job_progress()
                     continue
                 if agent.lock.locked() or host.lease_holder():
-                    raise ValueError("Диск занят: идёт операция dno-tool. Дождитесь её окончания, ход - в журнале (F4)")
+                    raise ValueError("Диск занят: идёт операция с сервера. Дождитесь её окончания, ход - в журнале (F4)")
                 if i == 6:
                     # Запросы к ядру выполняет поток агента под тем же замком: держать его нельзя.
                     self.images()
                     continue
                 if i == 4:
-                    where = self.choose("Установка МОС", ["С компьютера dno-tool (по сети)",
+                    where = self.choose("Установка МОС", ["С сервера (по сети)",
                                                           "С DVD, USB или файла ISO на этом компьютере"])
                     if where < 0:
                         continue

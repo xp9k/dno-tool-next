@@ -17,11 +17,11 @@ TOOLS = (
     ("Загрузка UEFI", "Порядок загрузки, создание, правка и удаление записей UEFI с обзором файлов ESP, "
                       "следующая загрузка, восстановление записей по файлам EFI."),
     ("Настройки сети", "Выберите Ethernet и получите адрес по DHCP или задайте IPv4 вручную."),
-    ("Подключить dno-tool", "Recovery подключается к ядру сам по профилю; здесь можно указать другой адрес ядра."),
-    ("Установка МОС", "Запуск установщика из памяти: образ ISO с компьютера dno-tool по сети, DVD, USB "
+    ("Подключение к серверу", "Recovery подключается к серверу сам по профилю; здесь можно указать другой адрес."),
+    ("Установка МОС", "Запуск установщика из памяти: образ ISO с сервера по сети, DVD, USB "
                       "с записанным ISO или файл ISO на разделе."),
     ("Журнал операций", "События текущего сеанса, этапы операций и ошибки. Новые записи сверху."),
-    ("Образы и копирование", "Восстановление раздела из образа dno-tool по сети и поблочная копия на другой диск."),
+    ("Образы и копирование", "Сохранение дисков в образ на сервер, восстановление из образа и поблочная копия."),
     ("Диагностика SMART", "Состояние накопителя, показатели здоровья и журнал ошибок."),
     ("Перезагрузка", "Завершить Recovery и перезагрузить компьютер по настройкам UEFI."),
     ("Выключение", "Завершить Recovery и отключить питание компьютера."),
@@ -65,6 +65,12 @@ def hardware() -> tuple[str, list[str]]:
         if sectors.isdecimal() and int(sectors):
             disks.append(f"{disk.name:<11} {size_text(int(sectors) * 512)}")
     return ram, disks
+
+
+def transfer_text() -> str:
+    """Объём текущего потока образа для строки состояния."""
+    way = "передано" if agent.transfer.get("sending") else "принято"
+    return f"{way} {size_text(agent.transfer['done'])}"
 
 
 def clean(text: str) -> str:
@@ -142,7 +148,7 @@ class Console:
         y = 4 + pad
         status = agent.status
         if agent.transfer["active"]:
-            status += f"   принято {size_text(agent.transfer['done'])}"
+            status += "   " + transfer_text()
         self.put(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
                  split - 3 if wide else self.w - 4)
         if wide:
@@ -150,8 +156,8 @@ class Console:
             self.put(y, 2, "ИНСТРУМЕНТЫ", self.accent)
             for row in range(y, self.h - 5):
                 self.put(row, split, "│", self.accent)
-            self.side_panel(y, split + 3, "F4  Журнал сеанса" if agent.status.startswith("dno-tool:")
-                            else "F3  Связь с оператором")
+            self.side_panel(y, split + 3, "F4  Журнал сеанса" if agent.connected.is_set()
+                            else "F3  Подключение к серверу")
             y += 1
         else:
             self.put(3, 2, ip or error, self.accent)
@@ -167,7 +173,7 @@ class Console:
         self.put(self.h - 4, 1, "─" * (self.w - 2), self.accent)
         for i, line in enumerate(textwrap.wrap(TOOLS[index][1], max(1, self.w - 4))[:2]):
             self.put(self.h - 3 + i, 2, line, self.warn if index >= 8 else self.bright)
-        self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    F2  Сеть    F3  Оператор    F4  Журнал".ljust(self.w), self.bar)
+        self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    F2  Сеть    F3  Сервер    F4  Журнал".ljust(self.w), self.bar)
 
     def side_panel(self, y: int, x: int, tip: str) -> None:
         """Общие сведения справа: сеть, свободная память и накопители."""
@@ -200,14 +206,14 @@ class Console:
             split = self.w // 2 if wide else self.w
             status = agent.status
             if agent.transfer["active"]:
-                status += f"   принято {size_text(agent.transfer['done'])}"
+                status += "   " + transfer_text()
             self.put(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
                      split - 3 if wide else self.w - 4)
             if wide:
                 self.put(2, split + 3, "IPv4  " + (ip or "нет адреса"), self.good if ip and not error else self.warn)
                 for row in range(4, self.h - 3):
                     self.put(row, split, "│", self.accent)
-                self.side_panel(4, split + 3, "Управляет оператор dno-tool")
+                self.side_panel(4, split + 3, "Управляет оператор")
                 top = 4
             else:
                 self.put(3, 2, ip or error, self.accent)
@@ -228,14 +234,18 @@ class Console:
             if key == curses.KEY_F10:
                 return 2
 
-    def choose(self, title: str, options: list[str], main: bool = False, section: str = "", start: int = 0) -> int:
+    def choose(self, title: str, options: list[str], main: bool = False, section: str = "", start: int = 0,
+               preview: Any = None, preview_rows: int = 0) -> int:
+        """Список с выбором. preview(index, row, width) рисует пояснение выбранной строки в preview_rows
+        строках под списком."""
         index = self.selection if main else min(max(0, start), max(0, len(options) - 1))
         self.screen.timeout(1000)
         while True:
             self.header("Обслуживание" if main else section or TOOLS[self.selection][0])
             lines = textwrap.wrap(clean(title), max(1, self.w - 5))
             start = 3 + min(3, len(lines))
-            capacity = max(1, self.h - start - 3)
+            rows = preview_rows if preview is not None and self.h - start - 3 - preview_rows >= 3 else 0
+            capacity = max(1, self.h - start - 3 - rows)
             if main:
                 self.dashboard(index)
             else:
@@ -250,6 +260,8 @@ class Console:
                     if len(options[index]) <= self.w - 9:
                         details = f"Выбрано   {index + 1} из {len(options)}"
                     self.put(self.h - 2, 2, details, self.bright)
+                    if rows:
+                        preview(index, self.h - 2 - rows, self.w - 4)
                 else:
                     self.put(start, 2, "Нет доступных записей. Нажмите Esc.", self.warn)
                 self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    Esc  Назад    PgUp / PgDn  Страница".ljust(self.w), self.bar)
@@ -309,6 +321,72 @@ class Console:
             elif options and key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
                 index = min(len(options) - 1, max(0, index + (capacity if key == curses.KEY_NPAGE else -capacity)))
 
+    def tree_checklist(self, title: str, groups: list[tuple[str, list[dict[str, Any]]]], section: str = "",
+                       total: Any = None) -> set[tuple[int, int]] | None:
+        """Дерево с отметками: заголовок группы (диск) и её строки (разделы).
+
+        Строка - {text, enabled, reason}. Пробел на диске отмечает или снимает все его доступные разделы,
+        на разделе - только его; Enter - дальше, Esc - None. Возвращает пары (номер группы, номер строки);
+        total(отмеченные) - подпись внизу."""
+        rows: list[tuple[int, int]] = []
+        for g, (_, items) in enumerate(groups):
+            rows.append((g, -1))
+            rows += [(g, i) for i in range(len(items))]
+        marked: set[tuple[int, int]] = set()
+        index, error = 0, ""
+        self.screen.timeout(1000)
+        while True:
+            self.header(section or TOOLS[self.selection][0])
+            lines = textwrap.wrap(clean(title), max(1, self.w - 5))
+            for i, line in enumerate(lines[:3]):
+                self.put(2 + i, 2, line, self.accent)
+            top = 3 + len(lines[:3])
+            capacity = max(1, self.h - top - 4)
+            offset = max(0, index - capacity + 1)
+            for position, (g, i) in enumerate(rows[offset:offset + capacity], offset):
+                head, items = groups[g]
+                if i < 0:
+                    usable = {(g, n) for n, item in enumerate(items) if item["enabled"]}
+                    mark = "x" if usable and usable <= marked else "-" if usable & marked else " " if usable else "!"
+                    label, style = f" [{mark}]  {head}", self.accent
+                else:
+                    item = items[i]
+                    mark = ("x" if (g, i) in marked else " ") if item["enabled"] else "!"
+                    branch = "└─" if i == len(items) - 1 else "├─"
+                    label, style = f"  {branch} [{mark}]  {item['text']}", 0
+                width = self.w - 4
+                self.put(top + position - offset, 2, label.ljust(width), self.title if position == index else style, width)
+            g, i = rows[index]
+            note = error
+            if not note and i >= 0 and not groups[g][1][i]["enabled"]:
+                note = "Недоступно: " + (groups[g][1][i]["reason"] or "раздел нельзя прочитать")
+            if not note:
+                note = total(marked) if total else f"Отмечено: {len(marked)}"
+            self.put(self.h - 2, 2, note, self.warn if error or note.startswith("Недоступно") else self.bright)
+            self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Пробел  Отметить    Enter  Далее    Esc  Назад".ljust(self.w), self.bar)
+            key = self.screen.getch()
+            if key == 27:
+                return None
+            if key in (10, 13, curses.KEY_ENTER):
+                if marked:
+                    return marked
+                error = "Отметьте диск или раздел (Пробел)"
+                continue
+            error = ""
+            if key in (32, curses.KEY_IC):
+                usable = {(g, n) for n, item in enumerate(groups[g][1]) if item["enabled"]}
+                chosen = usable if i < 0 else usable & {(g, i)}
+                if not chosen:
+                    error = "Здесь нечего отметить"
+                elif chosen <= marked:
+                    marked -= chosen
+                else:
+                    marked |= chosen
+            elif key in (curses.KEY_UP, curses.KEY_DOWN):
+                index = (index + (1 if key == curses.KEY_DOWN else -1)) % len(rows)
+            elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+                index = min(len(rows) - 1, max(0, index + (capacity if key == curses.KEY_NPAGE else -capacity)))
+
     def dialog(self, title: str, lines: list[str] | tuple[str, ...], buttons: tuple[str, ...] = ("OK",),
                default: int = 0, section: str = "") -> int:
         """Сообщение с кнопками внизу: текст не выбирается, ← → (↑ ↓, Tab) выбирают кнопку, Enter нажимает её.
@@ -356,7 +434,7 @@ class Console:
         value = initial
         self.screen.timeout(-1)
         while True:
-            self.header("Связь с оператором" if hints else "Ввод параметров")
+            self.header("Подключение к серверу" if hints else "Ввод параметров")
             row = 2
             for n, hint in enumerate(hints):
                 for part in textwrap.wrap(hint, max(1, self.w - 4)):

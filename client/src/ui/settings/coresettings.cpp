@@ -7,6 +7,7 @@
 #include "ui/hosts/sshkeysdialog.h"
 #include "ui/hosts/deviceeditdialog.h"
 #include "ui/settings/configwidgets.h"
+#include "ui/settings/recoverytab.h"
 #include "ui/settings/storagetabs.h"
 
 #include <QCheckBox>
@@ -140,12 +141,13 @@ CoreSettingsDialog::CoreSettingsDialog(CoreData *data, QWidget *parent) : QDialo
                                       settings.value(QStringLiteral("log")).toObject()),
                    QStringLiteral("Сеть и ресурсы"));
     m_tabs->addTab(buildServersPage(), QStringLiteral("Серверы и интеграции"));
+    m_tabs->addTab(new RecoveryTab(data->connection()), QStringLiteral("Recovery"));
 
     auto *buttons = new QDialogButtonBox;
     m_saveButton = buttons->addButton(QStringLiteral("Сохранить"), QDialogButtonBox::AcceptRole);
     buttons->addButton(QStringLiteral("Отмена"), QDialogButtonBox::RejectRole);
-    m_saveButton->setToolTip(QStringLiteral("Сохраняет поля вкладок «SSH» и «Сеть и ресурсы». Кнопки вкладок «Состояние»\n"
-                                            "и «Хранение данных» действуют сразу."));
+    m_saveButton->setToolTip(QStringLiteral("Сохраняет поля вкладок «SSH» и «Сеть и ресурсы». Кнопки вкладок «Состояние»,\n"
+                                            "«Хранение данных» и «Recovery» действуют сразу."));
     // Окно могли открыть до подключения к ядру: настройки и ресурсы подтягиваются, когда связь появилась, а
     // «Сохранить» недоступна, пока настоящих значений нет (иначе записались бы значения по умолчанию).
     m_settingsApplied = data->loaded();
@@ -370,7 +372,7 @@ void CoreSettingsDialog::updateSaveEnabled()
     const bool ready = m_settingsApplied && m_data->connection()->isConnected();
     m_saveButton->setEnabled(ready);
     m_saveButton->setToolTip(ready ? QStringLiteral("Сохраняет поля вкладок «SSH» и «Сеть и ресурсы». Кнопки вкладок "
-                                                    "«Состояние» и «Хранение данных» действуют сразу.")
+                                                    "«Состояние», «Хранение данных» и «Recovery» действуют сразу.")
                                    : QStringLiteral("Сохранение доступно после подключения к ядру: настройки ещё не получены."));
 }
 

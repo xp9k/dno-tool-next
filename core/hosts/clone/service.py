@@ -179,7 +179,7 @@ class _Run:
     # Восстановление диска целиком из образа: сведения plan_disk (новая таблица, разделы образа).
     disk: dict[str, Any] | None = None
     # Сохранение диска целиком: путь диска источника (описание образа хранит все его разделы).
-    whole_disk: str = ""
+    whole_disks: frozenset[str] = frozenset()
 
 
 class CloneService:
@@ -459,12 +459,21 @@ class CloneService:
         whole = body.get("disk")
         if not isinstance(source_iid, str) or not source_iid or source_iid.startswith("image:"):
             raise Invalid("Источник образа - хост")
-        if whole is not None and (not isinstance(whole, str) or not whole):
-            raise Invalid("disk - путь диска источника")
+        disks = [whole] if isinstance(whole, str) else whole
+        if disks is not None and (not isinstance(disks, list) or not disks
+                                  or not all(isinstance(d, str) and d for d in disks)):
+            raise Invalid("disk - путь диска источника или список путей")
+        if partitions is not None and (not isinstance(partitions, list) or any(
+                not isinstance(p, dict) or not isinstance(p.get("key"), str) for p in partitions)):
+            raise Invalid("Не выбраны разделы")
         # Копия: раздел загрузчика BIOS помечается сохраняемым только для этого запуска.
-        source_inspect = copy.deepcopy(self.inspection(source_iid)) if whole else None
-        if whole:
-            partitions = self._whole_selection(source_inspect, whole)
+        source_inspect = copy.deepcopy(self.inspection(source_iid)) if disks else None
+        if disks:
+            # Диски целиком и отдельные разделы других дисков - в одном образе.
+            selected = {p["key"]: p for p in partitions or []}
+            for disk in disks:
+                selected.update({p["key"]: p for p in self._whole_selection(source_inspect, disk)})
+            partitions = list(selected.values())
         if not isinstance(partitions, list) or not partitions or any(
                 not isinstance(p, dict) or not isinstance(p.get("key"), str) for p in partitions):
             raise Invalid("Не выбраны разделы")
@@ -486,7 +495,7 @@ class CloneService:
         path = images.image_path(target.get("path"))
         image = {"path": path, "owner": owner}
         run = _Run(client_id, run_id, "save_image", [source_host], options, source=source_host, sources=sources,
-                   image=image, whole_disk=whole or "")
+                   image=image, whole_disks=frozenset(disks or ()))
         run.op = uuid.uuid4().hex[:16]
         return run
 
@@ -879,7 +888,7 @@ class CloneService:
         disks = []
         for disk in inspect.get("disks") or []:
             parts = []
-            whole = bool(run.whole_disk) and disk.get("path") == run.whole_disk
+            whole = disk.get("path") in run.whole_disks
             for part in disk.get("partitions") or []:
                 # Образ диска целиком хранит все его разделы (без данных - только место и тип).
                 if not whole and part["key"] not in written and not part.get("swap"):

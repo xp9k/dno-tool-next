@@ -122,7 +122,7 @@ with patch.object(menu.host, "lsblk_nodes", return_value=nodes), \
         browse.assert_called_once_with("/dev/sdb1", ".iso")
     assert console(80, 25, [curses.KEY_DOWN, curses.KEY_DOWN, 10]).iso_source() == ("/dev/sr0", "")
 
-# Восстановление из хранилища dno-tool: образ, раздел, вариант, подтверждение, итог ядра.
+# Восстановление из хранилища сервера: образ, раздел, вариант, подтверждение, итог ядра.
 part = dict(key="sda2", path="/dev/sda2", fstype="ext4", label="home", mount="/home", size=4 << 30)
 answers = {
     "catalog": dict(id="c", directory="/data/images", items=[dict(image="pc1.dnoimg", name="pc1", created="",
@@ -144,12 +144,24 @@ def ask(kind, data, **_kwargs):
     return answer(data) if callable(answer) else answer
 
 
-with patch.object(menu.agent, "ask_core", side_effect=ask):
+GIB_ = 1 << 30
+local = [dict(path="/dev/vda", size=100 * GIB_, model="QEMU", free=[dict(start=1, size=10 * GIB_)], partitions=[
+    dict(key="/dev/vda1", path="/dev/vda1", fstype="vfat", label="EFI", start=1 << 20, size=512 << 20,
+         used=30 << 20, available=True, swap=False, reason="", extended=False),
+    dict(key="/dev/vda2", path="/dev/vda2", fstype="ext4", label="", start=20 * GIB_, size=40 * GIB_,
+         used=GIB_, available=True, swap=False, reason="", extended=False),
+    dict(key="/dev/vda3", path="/dev/vda3", fstype="swap", label="", start=60 * GIB_, size=GIB_,
+         used=None, available=False, swap=True, reason="Раздел подкачки", extended=False),
+    dict(key="/dev/vda4", path="/dev/vda4", fstype="crypto_LUKS", label="", start=61 * GIB_, size=GIB_,
+         used=None, available=False, swap=False, reason="Шифрованный раздел", extended=False)])]
+
+with patch.object(menu.agent, "ask_core", side_effect=ask), \
+        patch.object(image_menu.host, "inspect", return_value=dict(disks=local)):
     # Без связи с ядром - пояснение вместо запроса, Esc - назад.
     menu.agent.connected.clear()
     ui = console(80, 25, [27])
     ui.restore()
-    assert not calls and "Нет связи с dno-tool" in "\n".join(ui.screen.rows)
+    assert not calls and "Нет связи с сервером" in "\n".join(ui.screen.rows)
     menu.agent.connected.set()
     menu.agent.replies["r:done"] = dict(id="r:done", done=True, ok=True, warnings=[])
     # Один раздел в образе выбирается сам; курсор стоит на рекомендуемом варианте.
@@ -158,19 +170,19 @@ with patch.object(menu.agent, "ask_core", side_effect=ask):
     ui.restore()
     assert [kind for kind, _ in calls] == ["catalog", "plan", "restore"]
     assert calls[2][1] == dict(image="pc1.dnoimg", key="sda2", choice="replace:/dev/vda2", plan_hash="h")
-    assert "r:done" not in menu.agent.replies and ui.restoring is None
+    assert "r:done" not in menu.agent.replies and ui.job is None
     assert "Восстановление завершено" in "\n".join(ui.screen.rows)
     # Esc на экране хода: восстановление продолжается, пункт меню возвращает к нему, итог - когда придёт.
     calls.clear()
     ui = console(80, 25, [10, 10, curses.KEY_RIGHT, 10, 27])
     ui.restore()
-    assert ui.restoring and ui.restoring["done"] == "r:done"
+    assert ui.job and ui.job["done"] == "r:done"
     page = "\n".join(ui.screen.rows)
     assert "Подготовка" in page and "home" in page
     menu.agent.replies["r:done"] = dict(id="r:done", done=True, ok=False, error="Сеть оборвалась", warnings=[])
     ui.screen.keys = iter([10])
-    ui.restore_progress()
-    assert ui.restoring is None and "Сеть оборвалась" in "\n".join(ui.screen.rows)
+    ui.job_progress()
+    assert ui.job is None and "Сеть оборвалась" in "\n".join(ui.screen.rows)
     # Несколько разделов: отметки (Пробел), план по строкам с выбором места, подтверждение, один запуск.
     efi = dict(key="sda1", path="/dev/sda1", fstype="vfat", label="", mount="/boot/efi", role="efi", size=512 << 20)
     answers["catalog"] = dict(id="c", directory="/data/images", items=[dict(
@@ -205,21 +217,74 @@ with patch.object(menu.agent, "ask_core", side_effect=ask):
     assert calls[2][1]["choices"] == {"sda2": "replace:/dev/vda2"}
     final = {"sda1": "replace:/dev/vda1", "sda2": "replace:/dev/vda2"}
     assert calls[4][1] == dict(image="pc1.dnoimg", keys=["sda1", "sda2"], choices=final, plan_hash="h2")
-    assert "Разделы восстановлены" in "\n".join(ui.screen.rows) and ui.restoring is None
-    # Прежний dno-tool отвечает на план без строк: восстановление нескольких разделов не начинается.
+    assert "Разделы восстановлены" in "\n".join(ui.screen.rows) and ui.job is None
+    # Прежняя программа на сервере отвечает на план без строк: восстановление нескольких разделов не начинается.
     answers["plan"] = dict(id="p", choices=[], choice="", active=True, plan_hash="h")
     calls.clear()
     try:
         console(80, 25, [10, 10]).restore()
         raise AssertionError("план без строк принят")
     except ValueError as error:
-        assert "обновите dno-tool" in str(error)
+        assert "обновите её" in str(error)
     assert [kind for kind, _ in calls] == ["catalog", "plan"]
     # Пустое хранилище - пояснение, как создать образ.
     answers["catalog"] = dict(id="c", directory="/data/images", items=[])
     ui = console(80, 25, [10])
     ui.restore()
     assert "Образов пока нет" in "\n".join(ui.screen.rows)
+    menu.agent.connected.clear()
+
+# Схема диска и подписи мест назначения.
+assert image_menu.choice_label(dict(value="replace:/dev/vda2", text="x"), local) == \
+    "Стереть и заменить    vda2  ext4  40,0 ГиБ"
+assert image_menu.choice_label(dict(value="free:/dev/vda:1", text="x"), local).startswith("Новый раздел")
+assert image_menu.choice_label(dict(value="replace:/dev/zzz", text="Заменить"), local) == "Заменить"
+for w, h in ((60, 20), (80, 25), (160, 50)):
+    ui = console(w, h, [10])
+    assert ui.choose("Куда?", ["a"], preview=lambda n, row, cells: ui.map_preview("replace:/dev/vda2", local)(row, cells),
+                     preview_rows=3) == 0
+    page = "\n".join(ui.screen.rows)
+    assert ">> vda2" in page or w < 80, page
+    assert "Диск /dev/vda" in page and "будет удалено" in page or "остальные" in page, page
+
+# Сохранение: дерево дисков, диск целиком, имя, подтверждение, запрос save, ход по разделам, итог.
+saved = []
+
+
+def ask_save(kind, data, **_kwargs):
+    saved.append((kind, data))
+    menu.agent.operation.update(stage="transfer", finished=[])
+    return dict(id="s", accepted=True, total=1 << 30, file="pc.dnoimg")
+
+
+with patch.object(menu.agent, "ask_core", side_effect=ask_save), \
+        patch.object(image_menu.host, "inspect", return_value=dict(disks=local)):
+    menu.agent.connected.set()
+    D = curses.KEY_DOWN
+    # Пробел на диске отмечает все доступные разделы (и подкачку) - диск целиком.
+    menu.agent.replies["s:done"] = dict(id="s:done", done=True, ok=True, warnings=[], bytes=1 << 20)
+    ui = console(80, 25, [32, 10, "p", "c", "\n", curses.KEY_RIGHT, 10, 10])
+    ui.save()
+    assert saved[-1] == ("save", dict(disks=["/dev/vda"], keys=[], name="pc")), saved
+    assert "Образ сохранён" in "\n".join(ui.screen.rows) and ui.job is None
+    # Один раздел; недоступный раздел не отмечается; Esc на ходе оставляет операцию идти.
+    saved.clear()
+    ui = console(80, 25, [D, D, D, D, 32, 10,          # LUKS не отмечается, Enter без отметок не проходит
+                          curses.KEY_UP, curses.KEY_UP, 32, 10, "\n", curses.KEY_RIGHT, 10, 27])
+    ui.save()
+    assert saved[-1] == ("save", dict(disks=[], keys=["/dev/vda2"], name="")), saved
+    page = "\n".join(ui.screen.rows)
+    assert ui.job and "Передача" in page and "ожидает" in page, page
+    menu.agent.operation.update(key="/dev/vda2")
+    menu.agent.transfer.update(active=True, sending=True, part_done=1, part_total=2, done=10)
+    assert ui.job_state()[1] == [" 50%"]
+    menu.agent.operation["finished"].append("/dev/vda2")
+    menu.agent.transfer["active"] = False
+    assert ui.job_state()[1] == ["готово"]
+    menu.agent.replies["s:done"] = dict(id="s:done", done=True, ok=False, error="Нет места", warnings=[])
+    ui.screen.keys = iter([10])
+    ui.job_progress()
+    assert ui.job is None and "Нет места" in "\n".join(ui.screen.rows)
     menu.agent.connected.clear()
 
 assert image_menu.created_text("2026-12-09T15:03:00+0300") == "09.12.2026 15:03"
@@ -384,7 +449,7 @@ with patch.object(menu.host, "efi_inspect", side_effect=lambda: copy.deepcopy(bo
 assert [t.split(" ")[0] for t in titles] == ["Записи", "Boot0001", "Загрузчик", "Boot0001", "Записи"], titles
 
 
-# Установка с ISO хранилища dno-tool: каталог, язык, подтверждение, запрос install, ошибка запуска.
+# Установка с ISO хранилища сервера: каталог, язык, подтверждение, запрос install, ошибка запуска.
 answers = [{"directory": "/data/iso", "items": [
     {"iso": "mos.iso", "name": "mos", "label": "MOS 13", "size": 4 << 30, "live_size": 1 << 30, "error": ""}]},
     {"id": "r2", "accepted": True}]

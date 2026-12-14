@@ -897,7 +897,8 @@ class PartitionService:
             self._manual_hosts[iid] = {"iid": iid, "name": f"Recovery {peer}", "host": peer}
         session = AgentSession(iid, uuid.uuid4().hex, "recovery", state="rebooting", manual=True,
                                phase="Recovery загружен вручную и подключился к ядру")
-        link = RecoveryLink(peer, session.op, host=peer, shared=listener)
+        # peer соединения - адрес этой машины для хоста: по нему Recovery берёт установщик с ядра.
+        link = RecoveryLink(sock.getsockname()[0], session.op, host=peer, shared=listener)
         session.link = link
         session.boot_id = str(status.get("boot_id") or "")
         link.offer(sock, reader, peer)
@@ -1055,7 +1056,7 @@ class PartitionService:
             self._state(run, "rebooting" if connection.closed else "preparing", phase,
                         done * 100 // total, done, total)
 
-        with handle, LiveSource(connection.request["peer"], handle, info, progress, meter) as source:
+        with handle, LiveSource(connection.core_address(), handle, info, progress, meter) as source:
             thread = CtxThread(target=source.serve_forever, name="recovery-iso", daemon=True)
             thread.start()
             try:

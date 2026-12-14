@@ -16,7 +16,7 @@ from typing import Any
 
 import remote_clone as host
 from journal import journal, record, step_record
-from streams import finish_image, image_stream, transfer
+from streams import STAGES, finish_image, image_stream, operation, transfer
 from profile_efi import boot_request, load_profile
 
 lock = threading.Lock()
@@ -96,15 +96,16 @@ def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
         return {"inspect": host.inspect, "efi-inspect": host.efi_inspect}[command]()
     params = host.decode_arg(args[1])
     if command == "core-refuse":
-        refusal = str(params.get("reason") or "Ядро не приняло подключение")[:500]
+        refusal = str(params.get("reason") or "Сервер не принял подключение")[:500]
         refused_at = time.monotonic()
-        record("dno-tool: " + refusal)
+        record("Сервер: " + refusal)
         return {"ok": True}
     if command == "store-reply":
         if not isinstance(params.get("id"), str):
-            raise ValueError("Неверный ответ ядра")
+            raise ValueError("Неверный ответ сервера")
         if params.get("done"):
-            record("Восстановление из образа: " + ("готово" if params.get("ok") else params.get("error") or "ошибка"))
+            title = str(params.get("title") or "Операция с образом")
+            record(f"{title}: " + ("готово" if params.get("ok") else params.get("error") or "ошибка"))
         with answered:
             replies[params["id"]] = params
             del_keys = list(replies)[:-20]
@@ -136,7 +137,7 @@ def ask_core(kind: str, data: dict[str, Any], timeout: float = 120, cancel: Any 
     """Запрос консоли к ядру. Ответ приходит командой store-reply с тем же номером."""
     global request
     if not connected.is_set():
-        raise ValueError("Нет связи с dno-tool. Подключите ядро (F3) и повторите")
+        raise ValueError("Нет связи с сервером. Подключитесь (F3) и повторите")
     identifier = os.urandom(8).hex()
     with answered:
         request = dict(data, id=identifier, kind=kind)
@@ -154,7 +155,7 @@ def wait_reply(identifier: str, deadline: float, cancel: Any = None) -> dict[str
         while identifier not in replies:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise ValueError("dno-tool не ответил. Проверьте связь с ядром")
+                raise ValueError("Сервер не ответил. Проверьте связь")
             if cancel is not None and cancel():
                 raise ValueError("Отменено")
             answered.wait(min(left, 0.5))
@@ -233,8 +234,8 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                         mine = True
                         attempts = 0
                         connected.set()
-                        status = "dno-tool: " + cfg["peer"]
-                        record("Ядро dno-tool на связи: " + where)
+                        status = "Сервер на связи: " + cfg["peer"]
+                        record("Сервер на связи: " + where)
                     last = time.monotonic()
                     if previous.get("id") != identifier:
                         previous = {"id": identifier}
@@ -244,8 +245,10 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                                   "live": "Запуск установщика", "agent-leave": "Перезагрузка",
                                   "prepare": "Подготовка разделов", "receive": "Приём образа",
                                   "send": "Передача образа", "finalize": "Завершение операции"}.get(args[0])
+                        if args[0] in STAGES:
+                            operation["stage"] = STAGES[args[0]]
                         if action:
-                            status = "dno-tool: " + action
+                            status = "Сервер: " + action
                             record(status)
 
                         def step(index: int, state: str, text: str = "") -> None:
@@ -270,7 +273,7 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                         finally:
                             host.step_mark = step_record
                     if mine:
-                        status = "dno-tool: " + cfg["peer"]
+                        status = "Сервер на связи: " + cfg["peer"]
                     last = time.monotonic()
                     sock.sendall(json.dumps(previous).encode() + b"\n")
         except (OSError, ValueError, KeyError) as error:
@@ -284,14 +287,14 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
             delay = 1 if cfg.get("listen") else 30 if refused else 5 if attempts <= 6 else 15
             if not quiet:
                 if refused:
-                    status = "Ядро не приняло: " + refusal
+                    status = "Сервер не принял: " + refusal
                 elif persistent:
-                    status = f"Нет связи с ядром {where}, повтор через {delay} с"
+                    status = f"Нет связи с сервером {where}, повтор через {delay} с"
                 else:
                     status = "Нет связи. Повтор или F3"
             # Повторы набора не засоряют журнал: пишется первая ошибка и каждая двадцатая.
             if not quiet and (attempts == 1 or attempts % 20 == 0 or refused):
-                record(f"Нет связи с ядром {where}: {error}" if persistent else "Нет связи. Повтор или F3: " + str(error))
+                record(f"Нет связи с сервером {where}: {error}" if persistent else "Нет связи. Повтор или F3: " + str(error))
             if not automatic and not previous and not cfg.get("listen") and not persistent:
                 # После ошибки первого ввода можно снова вызвать F3 без перезагрузки.
                 status = "Нет связи. F4 журнал, F3 повтор"
@@ -309,7 +312,7 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
 def start(cfg: dict[str, Any], automatic: bool = False, *, cancel: threading.Event) -> threading.Thread:
     global status
     if not cfg.get("quiet"):
-        status = ("Ожидание ядра " if cfg.get("listen") else "Подключение к ядру ") + f"{cfg['peer']}:{cfg['port']}"
+        status = ("Ожидание сервера " if cfg.get("listen") else "Подключение к серверу ") + f"{cfg['peer']}:{cfg['port']}"
         connected.clear()
     worker = threading.Thread(target=connect, args=(cfg, automatic, cancel), daemon=True)
     worker.start()

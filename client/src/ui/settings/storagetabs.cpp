@@ -26,7 +26,6 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSaveFile>
-#include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -47,6 +46,16 @@ QString sizeText(qint64 bytes)
 QLabel *note(const QString &text)
 {
     return new HintLabel(text);
+}
+
+// Кнопки действий группы - всегда справа внизу.
+QHBoxLayout *buttonRow(std::initializer_list<QPushButton *> buttons)
+{
+    auto *row = new QHBoxLayout;
+    row->addStretch(1);
+    for (QPushButton *button : buttons)
+        row->addWidget(button);
+    return row;
 }
 
 QString reportText(const QJsonObject &object)
@@ -111,7 +120,10 @@ StorageTab::StorageTab(CoreConnection *connection, QWidget *parent) : QWidget(pa
     m_current = new QLabel(QStringLiteral("Загрузка…"));
     m_current->setWordWrap(true);
     m_current->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    layout->addWidget(m_current);
+    auto *current = new QGroupBox(QStringLiteral("Текущие данные"));
+    auto *currentLayout = new QVBoxLayout(current);
+    currentLayout->addWidget(m_current);
+    layout->addWidget(current);
 
     auto *group = new QGroupBox(QStringLiteral("Место хранения"));
     auto *groupLayout = new QVBoxLayout(group);
@@ -121,98 +133,23 @@ StorageTab::StorageTab(CoreConnection *connection, QWidget *parent) : QWidget(pa
     groupLayout->addWidget(m_user);
     groupLayout->addWidget(m_system);
     groupLayout->addWidget(m_rights);
+    groupLayout->addWidget(note(QStringLiteral("Ключи SSH пользователя всегда остаются в ~/.ssh. Веб-сервер и ноды "
+                                               "работают с данными своего ядра (с пользовательскими - пока открыта "
+                                               "программа). Системные данные доступны только при запуске от имени "
+                                               "администратора; при смене места хранения программа перезапускается.")));
     m_apply = new QPushButton(QStringLiteral("Переключить…"));
-    auto *row = new QHBoxLayout;
-    row->addStretch(1);
-    row->addWidget(m_apply);
-    groupLayout->addLayout(row);
+    groupLayout->addLayout(buttonRow({m_apply}));
     layout->addWidget(group);
-    QLabel *storageNote = note(QStringLiteral("Ключи SSH пользователя всегда остаются в ~/.ssh. Веб-сервер и ноды "
-                                              "работают с данными своего ядра (с пользовательскими - пока открыта "
-                                              "программа). Системные данные доступны "
-                                              "только при запуске от имени администратора; при смене места "
-                                              "хранения программа перезапускается."));
-    layout->addWidget(storageNote);
     // Переносная сборка: данные всегда в папке программы, выбирать нечего.
     group->setVisible(!paths::isPortable());
-    storageNote->setVisible(!paths::isPortable());
-
-    // Хранилище образов разделов: туда по умолчанию сохраняются образы, его список видит консоль DNO Recovery.
-    auto *images = new QGroupBox(QStringLiteral("Хранилище образов разделов"));
-    auto *imagesLayout = new QVBoxLayout(images);
-    auto *imagesRow = new QHBoxLayout;
-    m_imageDir = new QLineEdit;
-    m_imageDir->setObjectName(QStringLiteral("imageStoreDir"));
-    auto *imagesBrowse = new QPushButton(QStringLiteral("Обзор…"));
-    m_imageSave = new QPushButton(QStringLiteral("Сохранить"));
-    imagesRow->addWidget(m_imageDir, 1);
-    imagesRow->addWidget(imagesBrowse);
-    imagesRow->addWidget(m_imageSave);
-    imagesLayout->addLayout(imagesRow);
-    m_imageNote = note(QString());
-    imagesLayout->addWidget(m_imageNote);
-    // Образы ISO для установки системы с консоли DNO Recovery (по сети).
-    auto *isoRow = new QHBoxLayout;
-    isoRow->addWidget(new QLabel(QStringLiteral("Папка образов ISO:")));
-    m_isoDir = new QLineEdit;
-    m_isoDir->setObjectName(QStringLiteral("isoStoreDir"));
-    auto *isoBrowse = new QPushButton(QStringLiteral("Обзор…"));
-    isoRow->addWidget(m_isoDir, 1);
-    isoRow->addWidget(isoBrowse);
-    imagesLayout->addLayout(isoRow);
-    layout->addWidget(images);
-    connect(isoBrowse, &QPushButton::clicked, this, [this] {
-        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Папка образов ISO"),
-                                                              m_isoDir->text().isEmpty() ? m_isoDir->placeholderText()
-                                                                                         : m_isoDir->text());
-        if (!dir.isEmpty())
-            m_isoDir->setText(QDir::toNativeSeparators(dir));
-    });
-    isoBrowse->setEnabled(m_connection->canManageMachine());
-    m_isoDir->setReadOnly(!m_connection->canManageMachine());
-
-    // Приём подключений DNO Recovery: хост, загруженный в Recovery вручную, сам подключается к ядру.
-    auto *recovery = new QGroupBox(QStringLiteral("Подключения DNO Recovery"));
-    auto *recoveryLayout = new QVBoxLayout(recovery);
-    auto *recoveryRow = new QHBoxLayout;
-    m_recoveryListen = new QCheckBox(QStringLiteral("Принимать подключения на порту"));
-    m_recoveryListen->setObjectName(QStringLiteral("recoveryListen"));
-    m_recoveryPort = new QSpinBox;
-    m_recoveryPort->setObjectName(QStringLiteral("recoveryPort"));
-    m_recoveryPort->setRange(1, 65535);
-    m_recoveryPort->setValue(8810);
-    m_recoverySave = new QPushButton(QStringLiteral("Сохранить"));
-    recoveryRow->addWidget(m_recoveryListen);
-    recoveryRow->addWidget(m_recoveryPort);
-    recoveryRow->addStretch(1);
-    recoveryRow->addWidget(m_recoverySave);
-    recoveryLayout->addLayout(recoveryRow);
-    m_recoveryNote = note(QString());
-    recoveryLayout->addWidget(m_recoveryNote);
-    layout->addWidget(recovery);
-    connect(m_recoverySave, &QPushButton::clicked, this, &StorageTab::saveRecoveryListener);
-    m_recoveryListen->setEnabled(m_connection->canManageMachine());
-    m_recoveryPort->setEnabled(m_connection->canManageMachine());
-    m_recoverySave->setEnabled(m_connection->canManageMachine());
-    connect(imagesBrowse, &QPushButton::clicked, this, [this] {
-        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Папка хранилища образов"),
-                                                              m_imageDir->text().isEmpty() ? m_imageDir->placeholderText()
-                                                                                           : m_imageDir->text());
-        if (!dir.isEmpty())
-            m_imageDir->setText(QDir::toNativeSeparators(dir));
-    });
-    connect(m_imageSave, &QPushButton::clicked, this, &StorageTab::saveImageDir);
-    imagesBrowse->setEnabled(m_connection->canManageMachine());
-    m_imageDir->setReadOnly(!m_connection->canManageMachine());
-    m_imageSave->setEnabled(m_connection->canManageMachine());
 
     auto *transfer = new QGroupBox(QStringLiteral("Экспорт и импорт"));
-    auto *transferLayout = new QHBoxLayout(transfer);
+    auto *transferLayout = new QVBoxLayout(transfer);
+    transferLayout->addWidget(note(QStringLiteral("Все данные программы одним архивом (.dnodata): резервная копия "
+                                                  "или перенос на другой компьютер.")));
     auto *exportButton = new QPushButton(QStringLiteral("Экспорт…"));
     auto *importButton = new QPushButton(QStringLiteral("Импорт…"));
-    transferLayout->addWidget(exportButton);
-    transferLayout->addWidget(importButton);
-    transferLayout->addStretch(1);
+    transferLayout->addLayout(buttonRow({exportButton, importButton}));
     layout->addWidget(transfer);
     m_status = new QLabel;
     m_status->setWordWrap(true);
@@ -233,101 +170,8 @@ StorageTab::StorageTab(CoreConnection *connection, QWidget *parent) : QWidget(pa
     reload();
 }
 
-void StorageTab::reloadImageDir()
-{
-    m_connection->get(QStringLiteral("/settings"), this, [this](const ApiResult &result) {
-        if (result.ok) {
-            const QJsonObject images = result.object().value(QStringLiteral("images")).toObject();
-            m_imageDir->setText(images.value(QStringLiteral("directory")).toString());
-            m_isoDir->setText(images.value(QStringLiteral("iso_directory")).toString());
-        }
-    });
-    m_connection->get(QStringLiteral("/partitions/agents"), this, [this](const ApiResult &result) {
-        if (result.ok)
-            showRecoveryListener(result.object().value(QStringLiteral("listener")).toObject());
-    });
-    m_connection->request("GET", QStringLiteral("/clone/images/store"), QJsonValue(),
-                          {{QStringLiteral("items"), QStringLiteral("false")}}, this, [this](const ApiResult &result) {
-        if (!result.ok)
-            return;
-        const QString dir = QDir::toNativeSeparators(result.object().value(QStringLiteral("directory")).toString());
-        if (m_imageDir->text().isEmpty())
-            m_imageDir->setPlaceholderText(dir);
-        m_isoDir->setPlaceholderText(
-            QDir::toNativeSeparators(result.object().value(QStringLiteral("iso_directory")).toString()));
-        m_imageNote->setText(QStringLiteral("Сейчас: %1. Пустое поле - папка images в каталоге данных ядра. Окна "
-                                            "сохраняют образы сюда по умолчанию, консоль DNO Recovery на хосте "
-                                            "показывает образы этой папки и вложенных папок. Файлы .iso из папки "
-                                            "образов ISO (пусто - вложенная папка iso) консоль предлагает для "
-                                            "установки системы по сети.%2")
-                                 .arg(dir, m_connection->canManageMachine()
-                                               ? QString()
-                                               : QStringLiteral(" Менять папку может только администратор.")));
-    });
-}
-
-void StorageTab::saveImageDir()
-{
-    const QJsonObject body{{QStringLiteral("images"),
-                            QJsonObject{{QStringLiteral("directory"), m_imageDir->text().trimmed()},
-                                        {QStringLiteral("iso_directory"), m_isoDir->text().trimmed()}}}};
-    m_connection->request("PATCH", QStringLiteral("/settings"), body, {}, this, [this](const ApiResult &result) {
-        showStatus(result.ok ? QStringLiteral("Папка хранилища образов сохранена") : result.message, !result.ok);
-        if (result.ok)
-            reloadImageDir();
-    });
-}
-
-void StorageTab::showRecoveryListener(const QJsonObject &listener)
-{
-    if (listener.isEmpty()) {
-        m_recoveryNote->setText(QStringLiteral("Ядро не сообщило состояние приёма подключений."));
-        return;
-    }
-    m_recoveryListen->setChecked(listener.value(QStringLiteral("enabled")).toBool(true));
-    m_recoveryPort->setValue(listener.value(QStringLiteral("listen_port")).toInt(8810));
-    QString state;
-    if (listener.value(QStringLiteral("running")).toBool())
-        state = QStringLiteral("Принимает подключения на порту %1.").arg(listener.value(QStringLiteral("port")).toInt());
-    else if (!listener.value(QStringLiteral("error")).toString().isEmpty())
-        state = listener.value(QStringLiteral("error")).toString();
-    else
-        state = QStringLiteral("Не принимает подключения.");
-    const int suggested = listener.value(QStringLiteral("suggested_port")).toInt();
-    if (suggested > 0)
-        state += QStringLiteral(" Свободен порт %1.").arg(suggested);
-    m_recoveryNote->setText(state + QStringLiteral(
-        " Recovery, загруженный на хосте вручную, сам подключается к ядру по адресу и порту из профиля на ESP "
-        "и с консоли берёт образы разделов и ISO из хранилища. Удалённой работой с хостом по-прежнему "
-        "руководит оператор в окне «Рекавери». Порт должен совпадать с портом в профиле Recovery "
-        "(после смены порта обновите профиль массовой установкой).%1")
-                                .arg(m_connection->canManageMachine()
-                                         ? QString()
-                                         : QStringLiteral(" Менять приём может только администратор.")));
-}
-
-void StorageTab::saveRecoveryListener()
-{
-    const QJsonObject body{{QStringLiteral("recovery"),
-                            QJsonObject{{QStringLiteral("listen_enabled"), m_recoveryListen->isChecked()},
-                                        {QStringLiteral("listen_port"), m_recoveryPort->value()}}}};
-    m_connection->request("PATCH", QStringLiteral("/settings"), body, {}, this, [this](const ApiResult &result) {
-        showStatus(result.ok ? QStringLiteral("Приём подключений DNO Recovery сохранён") : result.message, !result.ok);
-        if (!result.ok)
-            return;
-        // Слушатель перезапускается в фоне: состояние читается чуть позже.
-        QTimer::singleShot(1500, this, [this] {
-            m_connection->get(QStringLiteral("/partitions/agents"), this, [this](const ApiResult &state) {
-                if (state.ok)
-                    showRecoveryListener(state.object().value(QStringLiteral("listener")).toObject());
-            });
-        });
-    });
-}
-
 void StorageTab::reload()
 {
-    reloadImageDir();
     m_connection->get(QStringLiteral("/storage"), this, [this](const ApiResult &result) {
         if (!result.ok) {
             showStatus(result.message, true);

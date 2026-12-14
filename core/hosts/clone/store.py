@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Callable
@@ -136,6 +137,25 @@ class ImageStore:
             for key in [k for k in self._cache if k not in known and not k.startswith("iso:")]:
                 del self._cache[key]
         return out
+
+    def new_file(self, name: str) -> Path:
+        """Путь нового образа в папке хранилища по имени от консоли хоста: без каталогов и служебных
+        символов, прежний файл не заменяется (к имени добавляется номер)."""
+        stem = str(name or "").strip()
+        if stem.lower().endswith(images.EXTENSION):
+            stem = stem[: -len(images.EXTENSION)]
+        stem = re.sub(r"[^\w.-]+", "_", stem).strip("._")[:100] or "image"
+        folder = self.directory()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise Invalid(f"Папка хранилища образов недоступна: {folder} ({error.strerror or error})") from error
+        file = folder / (stem + images.EXTENSION)
+        number = 2
+        while file.exists():
+            file = folder / f"{stem}_{number}{images.EXTENSION}"
+            number += 1
+        return file
 
     def resolve(self, rel: Any) -> Path:
         """Файл образа по относительному пути внутри папки хранилища (запрос консоли хоста)."""

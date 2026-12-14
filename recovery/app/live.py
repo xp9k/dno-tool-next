@@ -163,7 +163,7 @@ def append_archive(files: dict[str, bytes]) -> None:
 def prepare(params: dict[str, Any], public_cert: str) -> None:
     """При смене ядра LiveOS скачивает сам dracut, до обращения к целевым дискам."""
     if params.get("screen_tls") is not True or not public_cert:
-        raise ValueError("Для защищённого экрана обновите ядро dno-tool")
+        raise ValueError("Для защищённого экрана обновите программу на сервере")
     progress("Проверка памяти и сети для МОС")
     check_memory(params["size"])
     url = params["url"]

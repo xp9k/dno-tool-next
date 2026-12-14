@@ -127,6 +127,7 @@ add_library(dnoclient STATIC
     # Настройки
     src/ui/settings/configdialog.h src/ui/settings/configdialog.cpp
     src/ui/settings/storagetabs.h src/ui/settings/storagetabs.cpp
+    src/ui/settings/recoverytab.h src/ui/settings/recoverytab.cpp
     src/ui/settings/migrationdialog.h src/ui/settings/migrationdialog.cpp
     src/ui/main/localrunner.h src/ui/main/localrunner.cpp
     src/ui/settings/configwidgets.h src/ui/settings/configwidgets.cpp
