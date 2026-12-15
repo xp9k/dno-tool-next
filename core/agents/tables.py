@@ -5,7 +5,7 @@
 хоста очищает ссылку: агент снова ждёт одобрения), состояние (`pending` - ждёт одобрения,
 `approved`, `rejected`), признаки машины (`machine_id`, `product_uuid`) для распознавания
 копий и повторной установки, имя машины и версия агента, `update_host` - отметка хоста «агент
-обновляет адрес и MAC» (по умолчанию выключена, сбрасывается при новой привязке). `agent_interfaces` - сетевые
+обновляет адрес и MAC» (по умолчанию выключена, сбрасывается при новой привязке), `allow_jobs` - отметка «агент выполняет задачи» (так же выключена и сбрасывается; задания - `core/agents/jobs.py`). `agent_interfaces` - сетевые
 интерфейсы агента (MAC и адреса) для подсказок привязки и правки записи хоста.
 
 Время последней связи и адрес отправителя держит память ядра и пишет сюда пачками
@@ -21,6 +21,62 @@ if TYPE_CHECKING:
     from core.storage.db import Database
 
 STATES = ("pending", "approved", "rejected")
+
+# Задания агентов: запуск (run) - одна задача на несколько агентов, job - выполнение на одном агенте.
+# Шаги запуска - текст команд после подстановки параметров, общий для всех хостов запуска. Вывод - порции
+# с номером (агент присылает по порядку, повтор отбрасывается). Запись остаётся и после удаления агента или
+# хоста (имя хоста хранится в задании), старые запуски убирает очистка порциями.
+JOB_TABLES_SQL = (
+    """
+    CREATE TABLE IF NOT EXISTS agent_runs (
+        run_id TEXT PRIMARY KEY,
+        task_iid TEXT NOT NULL DEFAULT '',
+        task_name TEXT NOT NULL,
+        timeout REAL NOT NULL,
+        author TEXT NOT NULL DEFAULT '',
+        created REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_run_steps (
+        run_id TEXT NOT NULL REFERENCES agent_runs(run_id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        PRIMARY KEY (run_id, position)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_jobs (
+        job_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES agent_runs(run_id) ON DELETE CASCADE,
+        agent_id TEXT REFERENCES agents(agent_id) ON DELETE SET NULL,
+        host_iid TEXT,
+        host_name TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('queued', 'sent', 'running', 'done', 'failed', 'error',
+                                               'cancelled', 'expired')),
+        exit_code INTEGER,
+        error TEXT NOT NULL DEFAULT '',
+        expires REAL NOT NULL,
+        created REAL NOT NULL,
+        started REAL NOT NULL DEFAULT 0,
+        finished REAL NOT NULL DEFAULT 0,
+        updated REAL NOT NULL DEFAULT 0,
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        output_size INTEGER NOT NULL DEFAULT 0,
+        truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1))
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS agent_jobs_run ON agent_jobs(run_id)",
+    "CREATE INDEX IF NOT EXISTS agent_jobs_agent ON agent_jobs(agent_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS agent_job_output (
+        job_id TEXT NOT NULL REFERENCES agent_jobs(job_id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        PRIMARY KEY (job_id, seq)
+    )
+    """,
+)
 
 TABLES_SQL = (
     """
@@ -39,6 +95,7 @@ TABLES_SQL = (
         address TEXT NOT NULL DEFAULT '',
         note TEXT NOT NULL DEFAULT '',
         update_host INTEGER NOT NULL DEFAULT 0 CHECK (update_host IN (0, 1)),
+        allow_jobs INTEGER NOT NULL DEFAULT 0 CHECK (allow_jobs IN (0, 1)),
         last_seen REAL NOT NULL DEFAULT 0
     )
     """,
@@ -55,19 +112,24 @@ TABLES_SQL = (
 )
 
 FIELDS = ("agent_id", "host_iid", "state", "token_hash", "origin", "machine_id", "product_uuid", "hostname",
-          "version", "script_hash", "route_mac", "address", "note", "update_host", "last_seen")
-_NUMBERS = {"update_host": 0, "last_seen": 0}
+          "version", "script_hash", "route_mac", "address", "note", "update_host", "allow_jobs", "last_seen")
+_NUMBERS = {"update_host": 0, "allow_jobs": 0, "last_seen": 0}
+# Логические столбцы (в базе 0 и 1).
+BOOLS = ("update_host", "allow_jobs")
 # Описание машины из отчёта: меняется только при изменении.
 DESCRIPTION = ("machine_id", "product_uuid", "hostname", "version", "script_hash", "route_mac")
 
 
 # Столбцы, появившиеся после создания таблицы в уже существующих базах (шаг 1 правится на месте и
 # повторяется при открытии базы, но CREATE TABLE IF NOT EXISTS столбцы не добавляет).
-ADDED_COLUMNS = {"update_host": "INTEGER NOT NULL DEFAULT 0 CHECK (update_host IN (0, 1))"}
+ADDED_COLUMNS = {"update_host": "INTEGER NOT NULL DEFAULT 0 CHECK (update_host IN (0, 1))",
+                 "allow_jobs": "INTEGER NOT NULL DEFAULT 0 CHECK (allow_jobs IN (0, 1))"}
 
 
 def create_tables(conn: sqlite3.Connection) -> None:
     for statement in TABLES_SQL:
+        conn.execute(statement)
+    for statement in JOB_TABLES_SQL:
         conn.execute(statement)
     present = {row[1] for row in conn.execute("PRAGMA table_info(agents)")}
     for name, definition in ADDED_COLUMNS.items():
@@ -95,7 +157,8 @@ def _interfaces(source: "Database | sqlite3.Connection", agent_id: str | None = 
 
 def _row(values: tuple, interfaces: dict[str, list[dict]]) -> dict[str, Any]:
     row = dict(zip(FIELDS, values))
-    row["update_host"] = bool(row["update_host"])
+    for name in BOOLS:
+        row[name] = bool(row[name])
     row["interfaces"] = interfaces.get(row["agent_id"], [])
     return row
 
@@ -119,7 +182,7 @@ def find(source: "Database | sqlite3.Connection", where: str, params: tuple) -> 
 
 def insert_row(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
     conn.execute(f"INSERT INTO agents({', '.join(FIELDS)}) VALUES({', '.join('?' * len(FIELDS))})",
-                 tuple(int(row.get(name) or 0) if name == "update_host" else row.get(name, _NUMBERS.get(name, ""))
+                 tuple(int(row.get(name) or 0) if name in BOOLS else row.get(name, _NUMBERS.get(name, ""))
                        for name in FIELDS))
     write_interfaces(conn, row["agent_id"], row.get("interfaces") or [])
 
@@ -128,7 +191,7 @@ def update_row(conn: sqlite3.Connection, agent_id: str, values: dict[str, Any]) 
     columns = [name for name in values if name in FIELDS and name != "agent_id"]
     if columns:
         conn.execute(f"UPDATE agents SET {', '.join(f'{name}=?' for name in columns)} WHERE agent_id=?",
-                     (*[int(values[name]) if name == "update_host" else values[name] for name in columns], agent_id))
+                     (*[int(values[name]) if name in BOOLS else values[name] for name in columns], agent_id))
     if "interfaces" in values:
         write_interfaces(conn, agent_id, values["interfaces"])
 
@@ -173,7 +236,7 @@ def write_file_data(conn: sqlite3.Connection, rows: list[Any] | None, report: li
         for name in FIELDS:
             if name == "last_seen":
                 row[name] = raw.get(name) if isinstance(raw.get(name), (int, float)) else 0
-            elif name == "update_host":
+            elif name in BOOLS:
                 row[name] = raw.get(name) is True
             elif name != "host_iid" and not isinstance(row[name], str):
                 row[name] = ""

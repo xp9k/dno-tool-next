@@ -115,6 +115,13 @@ HostAgentTab::HostAgentTab(CoreConnection *connection, const QString &iid, QWidg
         "Применяется сразу."));
     connect(m_updateHost, &QCheckBox::clicked, this, &HostAgentTab::setUpdateHost);
     details->addWidget(m_updateHost);
+    m_allowJobs = new QCheckBox(QStringLiteral("Агент выполняет задачи"));
+    m_allowJobs->setToolTip(QStringLiteral(
+        "Агент получает от ядра задачи, подписанные ключом ядра, и выполняет их шаги SSH от root. Включайте только "
+        "для хостов, которыми управляет оператор. Задачи запускаются в окне «Агенты хостов», вкладка «Задачи».\n"
+        "Применяется сразу."));
+    connect(m_allowJobs, &QCheckBox::clicked, this, &HostAgentTab::setAllowJobs);
+    details->addWidget(m_allowJobs);
     layout->addWidget(m_details);
     layout->addStretch(1);
 
@@ -195,11 +202,13 @@ void HostAgentTab::applyDocument(const QJsonObject &document)
         m_interfaces->setText(interfaces.join(QLatin1Char('\n')));
         m_seen->setText(timeText(m_agent.value(QStringLiteral("last_seen")).toDouble()));
         m_updateHost->setChecked(m_agent.value(QStringLiteral("update_host")).toBool());
+        m_allowJobs->setChecked(m_agent.value(QStringLiteral("allow_jobs")).toBool());
     } else {
         m_state->setText(QStringLiteral("К хосту не привязан агент. Привяжите агента из списка ниже или "
                                         "установите его мастером настройки (сервис «Агент»)."));
         m_state->setStyleSheet(QStringLiteral("font-weight: bold;"));
         m_updateHost->setChecked(false);
+        m_allowJobs->setChecked(false);
     }
     m_details->setVisible(bound);
 
@@ -222,6 +231,7 @@ void HostAgentTab::updateButtons()
     m_bind->setText(bound ? QStringLiteral("Заменить") : QStringLiteral("Привязать"));
     m_unbind->setEnabled(manage && bound);
     m_updateHost->setEnabled(manage && bound);
+    m_allowJobs->setEnabled(manage && bound);
     if (!manage)
         m_bind->setToolTip(QStringLiteral("Нужны права администратора машины"));
 }
@@ -253,6 +263,16 @@ void HostAgentTab::setUpdateHost(bool enabled)
         return;
     m_updateHost->setEnabled(false);
     m_connection->request("PATCH", QStringLiteral("/agents/%1").arg(id), QJsonObject{{QStringLiteral("update_host"), enabled}},
+                          {}, this, [this](const ApiResult &result) { finish(result); });
+}
+
+void HostAgentTab::setAllowJobs(bool enabled)
+{
+    const QString id = agentId();
+    if (id.isEmpty())
+        return;
+    m_allowJobs->setEnabled(false);
+    m_connection->request("PATCH", QStringLiteral("/agents/%1").arg(id), QJsonObject{{QStringLiteral("allow_jobs"), enabled}},
                           {}, this, [this](const ApiResult &result) { finish(result); });
 }
 

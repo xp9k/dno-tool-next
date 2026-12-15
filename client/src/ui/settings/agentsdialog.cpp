@@ -3,6 +3,7 @@
 #include "core/sessionuser.h"
 #include "ui/common/hintlabel.h"
 #include "ui/common/machinelock.h"
+#include "ui/settings/agenttasks.h"
 
 #include <QApplication>
 #include <QButtonGroup>
@@ -39,17 +40,16 @@ QList<HostChoice> flattenHosts(const QJsonArray &tree, const QStringList &folder
 {
     QList<HostChoice> result;
     for (const QJsonValue &value : tree) {
-        const QJsonObject object = value.toObject();
-        if (object.contains(QStringLiteral("host")) || object.contains(QStringLiteral("iid"))) {
-            result.append({object.value(QStringLiteral("iid")).toString(), object.value(QStringLiteral("name")).toString(),
-                           object.value(QStringLiteral("host")).toString(), folder});
+        const QJsonObject node = value.toObject();
+        if (node.value(QStringLiteral("kind")).toString() == QLatin1String("folder")) {
+            result.append(flattenHosts(node.value(QStringLiteral("children")).toArray(),
+                                       QStringList(folder) << node.value(QStringLiteral("name")).toString()));
             continue;
         }
-        // Папка - объект с одним ключом: имя и список содержимого.
-        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
-            if (it.value().isArray())
-                result.append(flattenHosts(it.value().toArray(), QStringList(folder) << it.key()));
-        }
+        const QJsonObject host = node.value(QStringLiteral("host")).toObject();
+        const QString iid = host.value(QStringLiteral("iid")).toString();
+        if (!iid.isEmpty())
+            result.append({iid, host.value(QStringLiteral("name")).toString(), host.value(QStringLiteral("host")).toString(), folder});
     }
     return result;
 }
@@ -115,6 +115,8 @@ AgentsDialog::AgentsDialog(CoreConnection *connection, QWidget *parent)
     m_error->hide();
     layout->addWidget(m_error);
     m_tabs = new QTabWidget;
+    m_tasks = new AgentTasksWidget(connection);
+    m_tabs->addTab(m_tasks, QStringLiteral("Задачи"));
     m_tabs->addTab(buildAgentsTab(), QStringLiteral("Агенты"));
     m_tabs->addTab(buildServerTab(), QStringLiteral("Сервер"));
     layout->addWidget(m_tabs, 1);
@@ -128,9 +130,11 @@ AgentsDialog::AgentsDialog(CoreConnection *connection, QWidget *parent)
     buttons->addWidget(m_close);
     layout->addLayout(buttons);
     reload();
+    m_tasks->reload();
     // Пользователь службы без прав администратора: агентами и сервером управляет администратор.
     if (connection && !connection->canManageMachine()) {
         setWindowTitle(windowTitle() + QStringLiteral(" (только просмотр)"));
+        m_tasks->setManageEnabled(false);
         auto lock = [this] { lockForViewing(this, {m_close, m_pendingOnly}); };
         connect(this, &AgentsDialog::loaded, this, lock);
         lock();
@@ -317,6 +321,7 @@ void AgentsDialog::reload()
 void AgentsDialog::applyDocument(const QJsonObject &document)
 {
     m_items = document.value(QStringLiteral("items")).toArray();
+    m_tasks->setAgents(m_items);
     m_now = document.value(QStringLiteral("now")).toDouble(double(QDateTime::currentSecsSinceEpoch()));
     const QString loadError = document.value(QStringLiteral("load_error")).toString();
     m_error->setText(loadError);
@@ -447,7 +452,11 @@ void AgentsDialog::updateServer(const QJsonObject &status)
 
 void AgentsDialog::handleEvent(const QString &type, const QJsonObject &data)
 {
-    if (type == QLatin1String("agents.server"))
+    if (type == QLatin1String("hosts.changed"))
+        m_tasks->handleEvent(type, data);
+    if (type == QLatin1String("agents.jobs"))
+        m_tasks->handleEvent(type, data);
+    else if (type == QLatin1String("agents.server"))
         updateServer(data);
     else if (type == QLatin1String("agents.changed") || type == QLatin1String("hosts.changed"))
         reload();

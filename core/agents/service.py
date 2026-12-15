@@ -54,6 +54,8 @@ log = logging.getLogger(__name__)
 CHANGED_EVENT = "agents.changed"
 TICKET_TTL_SEC = 15 * 60
 FLUSH_SEC = 30
+# Агент с разрешением на задачи опрашивает ядро чаще: задание приходит в ответе на отчёт.
+JOBS_POLL_SEC = 10
 # Связь потеряна после стольких пропущенных отчётов.
 OFFLINE_FACTOR = 3
 ENROLL_KEY_PREFIX = "dnoagent1."
@@ -234,6 +236,9 @@ class AgentService:
         self._thread: threading.Thread | None = None
         # Сервер агентов (его состояние идёт в документ окна): задаёт runtime.
         self.server_status: Callable[[], dict[str, Any]] = lambda: {}
+        from core.agents.jobs import AgentJobs
+
+        self.jobs = AgentJobs(self)
 
     # --- Параметры --------------------------------------------------------------------
 
@@ -465,7 +470,7 @@ class AgentService:
             live = self._live.get(row["agent_id"])
             if live is not None and live.seq and seq <= live.seq:
                 raise AgentRefused("Отчёт уже принят", 409)
-            gap = max(5, config.interval_sec // 2)
+            gap = max(5, (min(config.interval_sec, JOBS_POLL_SEC) if row["allow_jobs"] else config.interval_sec) // 2)
             if live is not None and live.seq and now - live.last_seen < gap:
                 raise AgentRefused("Отчёты слишком часто", 429, int(gap - (now - live.last_seen)) + 1)
         ident = parse_identity(body.get("identity"))
@@ -492,7 +497,13 @@ class AgentService:
         with self._lock:
             self._reports[row["host_iid"] or ""] = now
             self._reported.notify_all()
-        return {**response, "state": "approved" if bound else "pending", **self.agent_config()}
+        answer = {**response, "state": "approved" if bound else "pending", **self.agent_config()}
+        if bound and row["allow_jobs"]:
+            answer["interval_sec"] = min(answer["interval_sec"], JOBS_POLL_SEC)
+            jobs = self.jobs.dispatch(row)
+            if jobs:
+                answer["jobs"] = jobs
+        return answer
 
     def _split_clone(self, row: dict[str, Any], ident: Identity, now: float) -> tuple[dict[str, Any], dict]:
         token = secrets.random_token(32)
@@ -591,6 +602,7 @@ class AgentService:
             "host_iid": row["host_iid"] if host is not None else None,
             "host_name": host.get("name") if host else "", "host_address": host.get("host") if host else "",
             "hostname": row["hostname"], "version": row["version"], "update_host": row["update_host"],
+            "allow_jobs": row["allow_jobs"],
             "outdated": bool(row["script_hash"]) and row["script_hash"] != self._script_hash(),
             "address": address, "route_mac": row["route_mac"], "interfaces": row["interfaces"],
             "last_seen": last_seen,
@@ -700,10 +712,11 @@ class AgentService:
             for other in others:
                 tables.update_row(conn, other["agent_id"], {"host_iid": None, "state": "pending",
                                                             "note": "Хост передан другому агенту",
-                                                            "update_host": False})
+                                                            "update_host": False, "allow_jobs": False})
                 self._changed.add(other["agent_id"])
             tables.update_row(conn, agent_id, {"host_iid": host_iid, "state": "approved", "note": "",
-                                               "update_host": row["update_host"] and row["host_iid"] == host_iid})
+                                               "update_host": row["update_host"] and row["host_iid"] == host_iid,
+                                               "allow_jobs": row["allow_jobs"] and row["host_iid"] == host_iid})
         self._mark(agent_id)
         self.flush_events()
         return {"agent_id": agent_id, "host_iid": host_iid}
@@ -720,19 +733,32 @@ class AgentService:
         self._mark(agent_id)
         self.flush_events()
 
+    def set_allow_jobs(self, agent_id: str, enabled: Any) -> None:
+        """Отметка привязки: агент выполняет задачи оператора (выключена по умолчанию)."""
+        if not isinstance(enabled, bool):
+            raise Invalid("allow_jobs - логическое значение")
+        row = self._row(agent_id)
+        if enabled and not (row["state"] == "approved" and row["host_iid"]):
+            raise Invalid("Агент не привязан к хосту")
+        with self._lock, self._db.transaction() as conn:
+            tables.update_row(conn, agent_id, {"allow_jobs": enabled})
+        self._mark(agent_id)
+        self.flush_events()
+
     def unbind(self, agent_id: str) -> None:
         """Отвязать агента от хоста: агент ждёт одобрения, его отчёты хост не меняют."""
         self._row(agent_id)
         with self._lock, self._db.transaction() as conn:
             tables.update_row(conn, agent_id, {"host_iid": None, "state": "pending", "note": "Отвязан от хоста",
-                                               "update_host": False})
+                                               "update_host": False, "allow_jobs": False})
         self._mark(agent_id)
         self.flush_events()
 
     def reject(self, agent_id: str) -> None:
         self._row(agent_id)
         with self._lock, self._db.transaction() as conn:
-            tables.update_row(conn, agent_id, {"state": "rejected", "host_iid": None, "update_host": False})
+            tables.update_row(conn, agent_id, {"state": "rejected", "host_iid": None, "update_host": False,
+                                               "allow_jobs": False})
         self._mark(agent_id)
         self.flush_events()
 
@@ -791,6 +817,10 @@ class AgentService:
     def _tick(self) -> None:
         interval = self.config().interval_sec
         now = time.time()
+        try:
+            self.jobs.tick()
+        except Exception:  # noqa: BLE001
+            log.exception("Агенты: ошибка такта заданий")
         with self._lock:
             for agent_id, live in self._live.items():
                 if live.online and now - live.last_seen > interval * OFFLINE_FACTOR:
@@ -799,6 +829,7 @@ class AgentService:
         if time.monotonic() - self._last_flush >= FLUSH_SEC:
             self.flush_seen()
         self.flush_events()
+        self.jobs.flush_events()
 
     def flush_events(self) -> None:
         with self._lock:

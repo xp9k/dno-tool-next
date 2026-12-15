@@ -49,6 +49,7 @@ public:
     void bind(const QString &agentId, bool replace = false);
     void unbind();
     void setUpdateHost(bool enabled);
+    void setAllowJobs(bool enabled);
 
     QString agentId() const { return m_agent.value(QStringLiteral("agent_id")).toString(); }
     QLabel *stateLabel() const { return m_state; }
@@ -56,6 +57,7 @@ public:
     QPushButton *bindButton() const { return m_bind; }
     QPushButton *unbindButton() const { return m_unbind; }
     QCheckBox *updateHostCheck() const { return m_updateHost; }
+    QCheckBox *allowJobsCheck() const { return m_allowJobs; }
     QLabel *errorLabel() const { return m_error; }
     // Без окон вопросов (тесты): замена агента хоста подтверждается сама.
     void setQuiet(bool quiet) { m_quiet = quiet; }
@@ -81,6 +83,7 @@ private:
     QLabel *m_seen = nullptr;
     QWidget *m_details = nullptr;
     QCheckBox *m_updateHost = nullptr;
+    QCheckBox *m_allowJobs = nullptr;
     QComboBox *m_choices = nullptr;
     QPushButton *m_bind = nullptr;
     QPushButton *m_unbind = nullptr;

@@ -107,6 +107,51 @@ def register_agent_routes(app: FastAPI, runtime, auth: list) -> None:
         return {"ticket": ticket, "expires_in": TICKET_TTL_SEC, "command": command, "addresses": addresses,
                 "port": config.listen_port, "fingerprint": service.fingerprint()}
 
+    @app.get(f"{API_PREFIX}/agents/runs", dependencies=auth)
+    def agents_runs() -> dict:
+        return {"items": agents().jobs.runs()}
+
+    @app.post(f"{API_PREFIX}/agents/runs", dependencies=auth)
+    def agents_run_start(body: dict) -> dict:
+        """Запуск задачи на агентах: {task_iid, agent_ids, params?}; значения всех параметров задачи обязательны."""
+        task_iid, agent_ids = body.get("task_iid"), body.get("agent_ids")
+        if not isinstance(task_iid, str) or not isinstance(agent_ids, list) \
+                or not all(isinstance(item, str) for item in agent_ids):
+            raise Invalid("Нужны task_iid и список agent_ids")
+        task = runtime.commands.find(task_iid)
+        if task is None:
+            raise NotFound("Задача не найдена")
+        return agents().jobs.start_run(task, body.get("params"), agent_ids)
+
+    @app.get(f"{API_PREFIX}/agents/runs/{{run_id}}", dependencies=auth)
+    def agents_run(run_id: str) -> dict:
+        return agents().jobs.run(run_id)
+
+    @app.patch(f"{API_PREFIX}/agents/runs/{{run_id}}/hosts", dependencies=auth)
+    def agents_run_hosts(run_id: str, body: dict) -> dict:
+        """Хосты запуска: {add?: [agent_id], remove?: [job_id]}."""
+        unknown = set(body) - {"add", "remove"}
+        if unknown:
+            raise Invalid(f"Поле {sorted(unknown)[0]} не поддерживается")
+        return agents().jobs.change_hosts(run_id, body.get("add"), body.get("remove"))
+
+    @app.post(f"{API_PREFIX}/agents/runs/{{run_id}}/cancel", dependencies=auth)
+    def agents_run_cancel(run_id: str) -> dict:
+        return {"cancelled": agents().jobs.cancel(run_id)}
+
+    @app.post(f"{API_PREFIX}/agents/runs/{{run_id}}/retry", dependencies=auth)
+    def agents_run_retry(run_id: str, body: dict | None = None) -> dict:
+        return agents().jobs.retry(run_id, (body or {}).get("only_failed", True) is not False)
+
+    @app.delete(f"{API_PREFIX}/agents/runs/{{run_id}}", dependencies=auth)
+    def agents_run_delete(run_id: str) -> dict:
+        agents().jobs.delete(run_id)
+        return {"ok": True}
+
+    @app.get(f"{API_PREFIX}/agents/jobs/{{job_id}}/output", dependencies=auth)
+    def agents_job_output(job_id: str, since: int = 0) -> dict:
+        return agents().jobs.output(job_id, since)
+
     @app.post(f"{API_PREFIX}/agents/{{agent_id}}/approve", dependencies=auth)
     def agents_approve(agent_id: str, body: dict) -> dict:
         return agents().approve(agent_id, body)
@@ -114,11 +159,13 @@ def register_agent_routes(app: FastAPI, runtime, auth: list) -> None:
     @app.patch(f"{API_PREFIX}/agents/{{agent_id}}", dependencies=auth)
     def agents_patch(agent_id: str, body: dict) -> dict:
         """Отметка привязки: агент обновляет адрес и MAC записи хоста (вкладка «Агент» свойств хоста)."""
-        unknown = set(body) - {"update_host"}
+        unknown = set(body) - {"update_host", "allow_jobs"}
         if unknown:
             raise Invalid(f"Поле {sorted(unknown)[0]} не поддерживается")
         if "update_host" in body:
             agents().set_update_host(agent_id, body["update_host"])
+        if "allow_jobs" in body:
+            agents().set_allow_jobs(agent_id, body["allow_jobs"])
         return {"ok": True}
 
     @app.post(f"{API_PREFIX}/agents/{{agent_id}}/unbind", dependencies=auth)

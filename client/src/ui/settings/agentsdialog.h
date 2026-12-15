@@ -2,7 +2,8 @@
 
 // «Агенты хостов»: агенты, которые сами присылают ядру сведения о хостах (core/agents/), и сервер,
 // который их принимает. Вкладка «Агенты» - список, одобрение с привязкой к хосту или созданием хоста,
-// отклонение, «Забыть», удаление с хоста; вкладка «Сервер» - приём, порт, такт отчётов, адрес ядра,
+// отклонение, «Забыть», удаление с хоста; вкладка «Задачи» - запуск задач на агентах и их результаты
+// (`ui/settings/agenttasks.*`); вкладка «Сервер» - приём, порт, такт отчётов, адрес ядра,
 // ключ ручной установки и пакет dno-agent. Данные - `GET /agents`, затем события
 // `agents.changed`, `agents.server`, `hosts.changed` и перечитывание.
 
@@ -23,6 +24,7 @@ class QTableWidget;
 
 namespace dno {
 
+class AgentTasksWidget;
 class CoreConnection;
 
 namespace agents {
@@ -33,7 +35,7 @@ struct HostChoice {
     QString host;
     QStringList folder;
 };
-// Хосты дерева `GET /hosts` (папки - объекты {"Имя": [...]}) списком, с путём папки.
+// Хосты дерева `GET /hosts` (узлы {kind: folder, name, children} и {kind: host, host}) списком, с путём папки.
 QList<HostChoice> flattenHosts(const QJsonArray &tree, const QStringList &folder = {});
 // Состояние агента строкой: «Ожидает одобрения», «На связи», «Нет связи 5 мин» и т. п.
 QString stateText(const QJsonObject &item, double now);
@@ -56,6 +58,7 @@ public:
     bool isLoaded() const { return m_loaded; }
     QTabWidget *tabs() const { return m_tabs; }
     QTableWidget *table() const { return m_table; }
+    AgentTasksWidget *tasksTab() const { return m_tasks; }
     QCheckBox *pendingOnly() const { return m_pendingOnly; }
     QLabel *errorLabel() const { return m_error; }
     QLabel *serverStatus() const { return m_serverStatus; }
@@ -68,6 +71,7 @@ public:
     QPushButton *saveButton() const { return m_save; }
     QPushButton *approveButton() const { return m_approveButton; }
     QJsonArray items() const { return m_items; }
+    QList<agents::HostChoice> hostChoices() const { return m_hosts; }
 
     // Действия над агентом (тесты и кнопки). approve: host_iid или пустой и createName - создать хост.
     void approve(const QString &agentId, const QString &hostIid, const QString &createName = QString(),
@@ -110,6 +114,7 @@ private:
     QList<agents::HostChoice> m_hosts;
 
     QTabWidget *m_tabs = nullptr;
+    AgentTasksWidget *m_tasks = nullptr;
     QLabel *m_error = nullptr;
     QTableWidget *m_table = nullptr;
     QCheckBox *m_pendingOnly = nullptr;
