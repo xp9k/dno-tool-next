@@ -28,4 +28,5 @@ nav_external_links: []
 exclude:
   - API.md
   - BUILD.md
+  - RECOVERY.md
   - TOOLS.md
