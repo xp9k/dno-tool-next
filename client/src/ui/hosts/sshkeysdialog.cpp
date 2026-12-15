@@ -9,6 +9,7 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QGuiApplication>
+#include <QBuffer>
 #include <QSaveFile>
 #include <QtCore/private/qzipreader_p.h>
 #include <QtCore/private/qzipwriter_p.h>
@@ -77,13 +78,14 @@ bool writeKeyFile(const QString &path, const QByteArray &data, bool privateKey, 
         *error = file.errorString();
         return false;
     }
+    // Права ставятся на временный файл до переименования: ключ не появляется на месте с правами по umask.
+    file.setPermissions(privateKey ? (QFile::ReadOwner | QFile::WriteOwner)
+                                   : (QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::ReadOther));
     file.write(data);
     if (!file.commit()) {
         *error = file.errorString();
         return false;
     }
-    QFile::setPermissions(path, privateKey ? (QFile::ReadOwner | QFile::WriteOwner)
-                                           : (QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::ReadOther));
     return true;
 }
 
@@ -289,6 +291,15 @@ QJsonArray SshKeysWidget::scanUserKeys() const
     for (const QString &name : std::as_const(names)) {
         const bool priv = QFileInfo(userKeyPath(name)).isFile();
         const bool pub = QFileInfo(userKeyPath(name) + QStringLiteral(".pub")).isFile();
+#ifndef Q_OS_WIN
+        // Закрытый ключ с правами для группы или остальных OpenSSH отвергает: приводим к 0600.
+        if (priv) {
+            const QFileDevice::Permissions loose = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                                                   | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+            if (QFile::permissions(userKeyPath(name)) & loose)
+                QFile::setPermissions(userKeyPath(name), QFile::ReadOwner | QFile::WriteOwner);
+        }
+#endif
         QString fingerprint = pub ? publicFingerprint(userKeyPath(name) + QStringLiteral(".pub")) : QString();
         if (fingerprint.isEmpty())
             fingerprint = m_privateFingerprints.value(name);  // из закрытого ключа, когда .pub нет
@@ -615,15 +626,20 @@ void SshKeysWidget::exportPair()
         return;
     if (m_coreStore && key->value(QStringLiteral("user")).toBool(true)) {
         // Ключ пользователя: архив собирает клиент из его файлов.
-        QZipWriter zip(path);
+        // Архив собирается в памяти и пишется файлом 0600 (в нём закрытый ключ).
+        QBuffer archive;
+        archive.open(QIODevice::WriteOnly);
+        QZipWriter zip(&archive);
         for (const QString &file : {name, name + QStringLiteral(".pub")}) {
             QFile source(userKeyPath(file));
             if (source.open(QIODevice::ReadOnly))
                 zip.addFile(file, source.readAll());
         }
         zip.close();
-        if (zip.status() != QZipWriter::NoError) {
-            QMessageBox::critical(this, QStringLiteral("Экспорт"), QStringLiteral("Ошибка экспорта ключей"));
+        QString writeError;
+        if (zip.status() != QZipWriter::NoError || !writeKeyFile(path, archive.data(), true, &writeError)) {
+            QMessageBox::critical(this, QStringLiteral("Экспорт"),
+                                  QStringLiteral("Ошибка экспорта ключей") + (writeError.isEmpty() ? QString() : QStringLiteral(":\n") + writeError));
             return;
         }
         QMessageBox::information(this, QStringLiteral("Экспорт"),
@@ -639,17 +655,12 @@ void SshKeysWidget::exportPair()
                                       QStringLiteral("Ошибка экспорта ключей:\n%1").arg(result.message));
                 return;
             }
-            QSaveFile file(path);
-            if (!file.open(QIODevice::WriteOnly)) {
-                QMessageBox::critical(this, QStringLiteral("Экспорт"), file.errorString());
+            QString writeError;
+            if (!writeKeyFile(path, QByteArray::fromBase64(result.object().value(QStringLiteral("data")).toString().toLatin1()),
+                              true, &writeError)) {
+                QMessageBox::critical(this, QStringLiteral("Экспорт"), writeError);
                 return;
             }
-            file.write(QByteArray::fromBase64(result.object().value(QStringLiteral("data")).toString().toLatin1()));
-            if (!file.commit()) {
-                QMessageBox::critical(this, QStringLiteral("Экспорт"), file.errorString());
-                return;
-            }
-            QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
             QMessageBox::information(this, QStringLiteral("Экспорт"),
                                      QStringLiteral("Ключ '%1' экспортирован в:\n%2").arg(name, QDir::toNativeSeparators(path)));
         });

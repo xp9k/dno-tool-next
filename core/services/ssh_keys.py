@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import os
-import shutil
 import struct
+import time
 import zipfile
 from pathlib import Path
 from collections.abc import Callable
@@ -25,6 +26,8 @@ from typing import Any
 
 from core import context
 from core.errors import CoreError, Invalid, NotFound
+
+log = logging.getLogger(__name__)
 
 KEY_TYPE_NAMES = {
     "id_ed25519": "ssh-ed25519",
@@ -170,6 +173,77 @@ def _own(path: Path) -> None:
             pass
 
 
+MAX_KEY_BYTES = 1024 * 1024
+
+
+def _write_secure(path: Path, data: bytes, mode: int) -> None:
+    """Записать файл сразу с нужными правами (без окна с правами по umask): временный файл O_EXCL, rename."""
+    tmp = path.with_name(f".{path.name}.dno-tmp")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _key_mode(path: Path) -> int:
+    """0600 для закрытого ключа, 0644 для .pub."""
+    return 0o644 if path.name.endswith(".pub") else 0o600
+
+
+def _zip_entry(name: str) -> zipfile.ZipInfo:
+    """Запись архива с правами файла (закрытый ключ - 0600 при распаковке unzip)."""
+    info = zipfile.ZipInfo(name, date_time=time.localtime()[:6])
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = (0o100000 | _key_mode(Path(name))) << 16
+    return info
+
+
+def _write_zip(target: str, fill) -> None:
+    """Архив с закрытым ключом: файл создаётся с правами 0600, существующий заменяется."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        fill(archive)
+    path = Path(target)
+    _write_secure(path, buffer.getvalue(), 0o600)
+
+
+def tighten_private(path: Path) -> str:
+    """Закрытый ключ, доступный группе или остальным, - привести к 0600 (как требует OpenSSH).
+
+    Возвращает "fixed" (исправлено), "unsafe" (права небезопасны и исправить не удалось: чужой файл)
+    или "" (права в порядке или проверка не применима: Windows, нет файла)."""
+    if os.name == "nt":
+        return ""
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        return ""
+    if not mode & 0o077:
+        return ""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        log.warning("Закрытый ключ %s доступен другим пользователям (%o), исправить права не удалось", path, mode)
+        return "unsafe"
+    log.warning("Права закрытого ключа %s были %o, исправлены на 600", path, mode)
+    return "fixed"
+
+
 def _safe_name(name: str) -> str:
     base = os.path.basename(name)
     if not base or base != name or base in (".", ".."):
@@ -213,12 +287,14 @@ def scan_keys() -> list[dict[str, Any]]:
         seen.add(name)
         priv, pub = directory / name, directory / (name + ".pub")
         has_priv, has_pub = priv.is_file(), pub.is_file()
+        perms = tighten_private(priv) if has_priv else ""
         keys.append(
             {
                 "name": name,
                 "type": type_name,
                 "has_priv": has_priv,
                 "has_pub": has_pub,
+                "perms": perms,
                 "pair_match": has_priv and has_pub and _pair_match(priv, pub),
                 "is_default": has_priv and os.path.normpath(str(priv)) == default,
                 "fingerprint": key_fingerprint(priv if has_priv else None, pub if has_pub else None),
@@ -308,17 +384,21 @@ def export_key(name: str, target: str) -> str:
         private = _state().core_store.private_text(name) if row else ""
         if not private:
             raise NotFound("Нет ключа для экспорта.")
-        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr(name, private if private.endswith("\n") else private + "\n")
+        def fill(archive):
+            archive.writestr(_zip_entry(name), private if private.endswith("\n") else private + "\n")
             if row["public_key"]:
-                archive.writestr(name + ".pub", row["public_key"] + "\n")
+                archive.writestr(_zip_entry(name + ".pub"), row["public_key"] + "\n")
+
+        _write_zip(target, fill)
         return target
     files = [p for p in (ssh_dir() / name, ssh_dir() / (name + ".pub")) if p.is_file()]
     if not files:
         raise NotFound("Нет файлов ключей для экспорта.")
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+    def fill(archive):
         for path in files:
-            archive.write(path, path.name)
+            archive.writestr(_zip_entry(path.name), path.read_bytes())
+
+    _write_zip(target, fill)
     return target
 
 
@@ -332,15 +412,15 @@ def export_bytes(name: str) -> tuple[str, bytes]:
             private = _state().core_store.private_text(name) if row else ""
             if not private:
                 raise NotFound("Нет ключа для экспорта.")
-            archive.writestr(name, private if private.endswith("\n") else private + "\n")
+            archive.writestr(_zip_entry(name), private if private.endswith("\n") else private + "\n")
             if row["public_key"]:
-                archive.writestr(name + ".pub", row["public_key"] + "\n")
+                archive.writestr(_zip_entry(name + ".pub"), row["public_key"] + "\n")
         else:
             files = [p for p in (ssh_dir() / name, ssh_dir() / (name + ".pub")) if p.is_file()]
             if not files:
                 raise NotFound("Нет файлов ключей для экспорта.")
             for path in files:
-                archive.write(path, path.name)
+                archive.writestr(_zip_entry(path.name), path.read_bytes())
     return name + ".zip", buffer.getvalue()
 
 
@@ -403,9 +483,9 @@ def import_key(source: str, name: str | None = None) -> str:
                 raise Invalid("В архиве не найдено файлов известных SSH-ключей (id_ed25519, id_rsa, id_ecdsa).")
             for entry in privs + pubs:
                 target = directory / os.path.basename(entry)
-                with archive.open(entry) as fsrc, open(target, "wb") as fdst:
-                    shutil.copyfileobj(fsrc, fdst)
-                _own(target)
+                if archive.getinfo(entry).file_size > MAX_KEY_BYTES:
+                    raise Invalid(f"Файл «{entry}» в архиве слишком велик для ключа")
+                _write_secure(target, archive.read(entry), _key_mode(target))
             return os.path.basename(privs[0]) if privs else os.path.basename(pubs[0])[:-4]
     filename = src.name
     if filename.endswith(".pub"):
@@ -415,8 +495,7 @@ def import_key(source: str, name: str | None = None) -> str:
                 raise NeedName(_need_name_text(filename), "imported")
             base = _safe_name(name)
         target = directory / (base + ".pub")
-        shutil.copy2(src, target)
-        _own(target)
+        _write_secure(target, src.read_bytes(), 0o644)
         return base
     base = filename if filename in KEY_TYPE_NAMES else None
     if base is None:
@@ -425,8 +504,7 @@ def import_key(source: str, name: str | None = None) -> str:
             raise NeedName(_need_name_text(filename), default)
         base = _safe_name(name)
     target = directory / base
-    shutil.copy2(src, target)
-    _own(target)
+    _write_secure(target, src.read_bytes(), 0o600)
     pub = directory / (base + ".pub")
     if not pub.exists():
         try:
@@ -635,14 +713,7 @@ def store_private(name: str, private: str) -> dict[str, Any]:
     priv, pub = directory / name, directory / (name + ".pub")
     if priv.exists() and key_fingerprint(priv, None) != fingerprint:
         raise Invalid(f"В хранилище ядра уже есть другой ключ «{name}»")
-    tmp = priv.with_name(f".{name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        os.write(fd, private.encode("utf-8") if private.endswith("\n") else (private + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp, priv)
-    _own(priv)
+    _write_secure(priv, (private if private.endswith("\n") else private + "\n").encode("utf-8"), 0o600)
     pub.write_text(f"{key.get_name()} {key.get_base64()} dno-tool-core-key\n", encoding="utf-8")
     _own(pub)
     return {"name": name, "fingerprint": fingerprint, "type": key.get_name()}
