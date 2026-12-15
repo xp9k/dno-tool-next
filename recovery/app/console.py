@@ -13,18 +13,21 @@ import remote_clone as host
 from core.hosts.partitions.model import size_text
 
 TOOLS = (
+    ("Установка МОС", "Запуск установщика из памяти: образ ISO с сервера по сети, DVD, USB "
+                      "с записанным ISO или файл ISO на разделе."),
+    ("Образы и копирование", "Сохранение дисков в образ на сервер, восстановление из образа и поблочная копия."),
     ("Диски и разделы", "Просмотр разметки, проверка и изменение файловых систем."),
     ("Загрузка UEFI", "Порядок загрузки, создание, правка и удаление записей UEFI с обзором файлов ESP, "
                       "следующая загрузка, восстановление записей по файлам EFI."),
-    ("Настройки сети", "Выберите Ethernet и получите адрес по DHCP или задайте IPv4 вручную."),
-    ("Установка МОС", "Запуск установщика из памяти: образ ISO с сервера по сети, DVD, USB "
-                      "с записанным ISO или файл ISO на разделе."),
-    ("Журнал операций", "События текущего сеанса, этапы операций и ошибки. Новые записи сверху."),
-    ("Образы и копирование", "Сохранение дисков в образ на сервер, восстановление из образа и поблочная копия."),
     ("Диагностика SMART", "Состояние накопителя, показатели здоровья и журнал ошибок."),
+    ("Журнал операций", "События текущего сеанса, этапы операций и ошибки. Новые записи сверху."),
+    ("Настройки сети", "Выберите Ethernet и получите адрес по DHCP или задайте IPv4 вручную."),
     ("Перезагрузка", "Завершить Recovery и перезагрузить компьютер по настройкам UEFI."),
     ("Выключение", "Завершить Recovery и отключить питание компьютера."),
 )
+# Номера пунктов TOOLS. Разделители рисуются перед пунктами из SEPARATED.
+TOOL_INSTALL, TOOL_IMAGES, TOOL_DISKS, TOOL_EFI, TOOL_SMART, TOOL_JOURNAL, TOOL_NETWORK, TOOL_REBOOT, TOOL_POWEROFF = range(9)
+SEPARATED = (3, 5, 7)
 
 
 class Back(Exception):
@@ -126,8 +129,7 @@ class Console:
         self.put(0, 0, " DNO ", self.title)
         self.put(0, 5, ("  Recovery    /    " + title).ljust(self.w - 5), self.bar)
         if self.w >= 62:
-            seconds = int(time.monotonic())
-            self.put(0, self.w - 19, f" UEFI   {seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02} ", self.bar)
+            self.put(0, self.w - 19, f" UEFI   {time.strftime('%H:%M:%S')} ", self.bar)
 
     def refresh_info(self) -> None:
         if time.monotonic() >= self.next_refresh:
@@ -162,7 +164,7 @@ class Console:
         capacity = max(1, self.h - y - 4)
         offset = 0 if wide else max(0, index - capacity + 1)
         for i, (name, _) in enumerate(TOOLS):
-            row = y + i - offset + (int(i >= 3) + int(i >= 7) if wide else 0)
+            row = y + i - offset + (sum(i >= s for s in SEPARATED) if wide else 0)
             if row < y or row >= self.h - 4:
                 continue
             width = (split if wide else self.w) - 4
@@ -170,7 +172,7 @@ class Console:
             self.put(row, 2, label.ljust(width), self.title if i == index else 0, width)
         self.put(self.h - 4, 1, "─" * (self.w - 2), self.accent)
         for i, line in enumerate(textwrap.wrap(TOOLS[index][1], max(1, self.w - 4))[:2]):
-            self.put(self.h - 3 + i, 2, line, self.warn if index >= 7 else self.bright)
+            self.put(self.h - 3 + i, 2, line, self.warn if index >= TOOL_REBOOT else self.bright)
         self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    F2  Сеть    F4  Журнал".ljust(self.w), self.bar)
 
     def side_panel(self, y: int, x: int, tip: str) -> None:
@@ -267,7 +269,7 @@ class Console:
             if key == 27 and not main:
                 return -1
             if main and key in (curses.KEY_F2, curses.KEY_F4):
-                index = {curses.KEY_F2: 2, curses.KEY_F4: 4}[key]
+                index = {curses.KEY_F2: TOOL_NETWORK, curses.KEY_F4: TOOL_JOURNAL}[key]
                 key = 10
             if key in (10, 13, curses.KEY_ENTER) and options:
                 if main:

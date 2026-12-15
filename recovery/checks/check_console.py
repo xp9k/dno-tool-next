@@ -60,7 +60,7 @@ for w, h in ((60, 20), (72, 22), (80, 25), (106, 33), (160, 50)):
         if w >= 72:
             assert "192.168.1.1" in page and "Статический IPv4" in page
 
-for key, index in ((curses.KEY_F2, 2), (curses.KEY_F4, 4)):
+for key, index in ((curses.KEY_F2, 6), (curses.KEY_F4, 5)):
     assert console(80, 25, [key]).choose("Меню", list(TOOLS), True) == index
 
 ui = console(80, 25, ["\x1b"])
@@ -79,7 +79,7 @@ with patch.object(menu.agent, "start") as start:
     assert start.call_args_list[1].args[0] == dict(ui.profile, listen=True, quiet=True)
 assert not hasattr(menu.Menu, "pair")
 for key in (curses.KEY_F3, ord("0")):
-    assert console(80, 25, [key, curses.KEY_F4]).choose("Меню", list(TOOLS), True) == 4
+    assert console(80, 25, [key, curses.KEY_F4]).choose("Меню", list(TOOLS), True) == 5
 
 # Обзор папок раздела: Enter - в папку, «..» - выше, Esc в корне - отмена.
 import tempfile

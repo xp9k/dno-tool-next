@@ -13,7 +13,8 @@ import agent
 from boot_menu import BootMenu
 from image_menu import ImageMenu
 from disk_menu import DiskMenu
-from console import Back, TOOLS
+from console import (Back, TOOLS, TOOL_DISKS, TOOL_EFI, TOOL_IMAGES, TOOL_INSTALL, TOOL_JOURNAL, TOOL_NETWORK,
+                     TOOL_POWEROFF, TOOL_SMART)
 import remote_clone as host
 
 
@@ -121,19 +122,19 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                 continue
             i = self.choose("Обслуживание", [title for title, _ in TOOLS], True)
             try:
-                if i == 4:
+                if i == TOOL_JOURNAL:
                     self.choose("Журнал", agent.journal[::-1] or ["Пусто"])
                     continue
-                if i == 5 and self.job and self.job["done"]:
+                if i == TOOL_IMAGES and self.job and self.job["done"]:
                     self.job_progress()
                     continue
                 if agent.lock.locked() or host.lease_holder():
                     raise ValueError("Диск занят: идёт операция с сервера. Дождитесь её окончания, ход - в журнале (F4)")
-                if i == 5:
+                if i == TOOL_IMAGES:
                     # Запросы к ядру выполняет поток агента под тем же замком: держать его нельзя.
                     self.images()
                     continue
-                if i == 3:
+                if i == TOOL_INSTALL:
                     where = self.choose("Установка МОС", ["С сервера (по сети)",
                                                           "С DVD, USB или файла ISO на этом компьютере"])
                     if where < 0:
@@ -143,21 +144,21 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                         self.install_network()
                         continue
                 with agent.lock:
-                    if i < 3:
-                        [self.disks, self.firmware, self.configure][i]()
-                    elif i == 3:
+                    if i in (TOOL_DISKS, TOOL_EFI, TOOL_NETWORK):
+                        {TOOL_DISKS: self.disks, TOOL_EFI: self.firmware, TOOL_NETWORK: self.configure}[i]()
+                    elif i == TOOL_INSTALL:
                         import live
                         device, file = self.iso_source()
                         where = f"{device}:/{file}" if file else device
                         if self.choose(where, ["Отмена", "Запустить МОС из RAM"]) == 1:
                             live.local(device, file)
-                    elif i == 6:
+                    elif i == TOOL_SMART:
                         self.diagnostics()
-                    elif self.dialog("Выключить компьютер?" if i == 8 else "Перезагрузить компьютер?",
+                    elif self.dialog("Выключить компьютер?" if i == TOOL_POWEROFF else "Перезагрузить компьютер?",
                                      ["Recovery завершится, несохранённые изменения UEFI будут потеряны."],
-                                     ("Отмена", "Выключить" if i == 8 else "Перезагрузить")) == 1:
+                                     ("Отмена", "Выключить" if i == TOOL_POWEROFF else "Перезагрузить")) == 1:
                         os.sync()
-                        subprocess.run(["poweroff" if i == 8 else "reboot", "-f"], check=True)
+                        subprocess.run(["poweroff" if i == TOOL_POWEROFF else "reboot", "-f"], check=True)
             except Back:
                 continue
             except Exception as error:
