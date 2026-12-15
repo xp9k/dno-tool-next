@@ -842,22 +842,34 @@ def _disk_busy(disk: dict[str, Any]) -> str:
             "разделами (например, загрузив хост в DNO Recovery)")
 
 
+# Что делать с местом, если диск цели больше диска образа: оставить как есть (свободное место в конце),
+# растянуть последний раздел или распределить место между разделами данных пропорционально их размеру.
+ALIGN_MODES = ("keep", "last", "spread")
+
+
 def plan_disk(sources: list[dict[str, Any]], image: dict[str, Any], target: dict[str, Any], image_disk: str,
-              target_disk: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+              target_disk: str, align: str = "keep") -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Диск образа целиком на диск цели: новая таблица того же вида, разделы на прежних местах с прежними
     номерами, типами, именами, PARTUUID и UUID ФС (их проверяет загрузка восстановленной системы).
 
     Ответ - строки плана (действие free, выбор "disk:<диск цели>") и сведения о диске для разметки и окна:
-    {image, target, table, label_id, size, end, layout: [раздел образа: номер, место, тип, ключ или пусто у
+    {image, target, table, label_id, size, end, align, layout: [раздел образа: номер, место, тип, ключ или пусто у
     раздела без данных], remove: [разделы цели], reason, warnings}. Причина - восстановить нельзя.
+
+    align - как распорядиться местом, если диск цели больше нужного (ALIGN_MODES). Растягиваются только
+    разделы, у которых ФС создаётся заново (файловое копирование): образы разделов, EFI, /boot и подкачка
+    остаются как в образе.
     """
+    if align not in ALIGN_MODES:
+        raise ValueError("Неизвестный способ выравнивания: " + str(align))
     src = next((d for d in image.get("disks") or [] if d.get("path") == image_disk), None) or {}
     disk = next((d for d in target.get("disks") or [] if d.get("path") == target_disk), None)
     info: dict[str, Any] = {"image": image_disk, "target": target_disk, "table": src.get("table") or "",
                             "label_id": "", "size": int((disk or {}).get("size") or 0), "end": 0, "layout": [],
                             "remove": [p["path"] for p in (disk or {}).get("partitions") or []],
-                            "reason": "", "warnings": []}
+                            "reason": "", "warnings": [], "align": align}
     rows = [_new_row(source) for source in sources]
+    growable: set[str] = set()
     by_key = {row["key"]: row for row in rows}
     parts = sorted(src.get("partitions") or [], key=lambda p: (int(p.get("start") or 0), int(p.get("number") or 0)))
     table = info["table"]
@@ -933,7 +945,12 @@ def plan_disk(sources: list[dict[str, Any]], image: dict[str, Any], target: dict
                              "text": f"Раздел {entry['number']} диска {target_disk}"}])
         entry.update(key=key, image=bool(source.get("image")), fs_uuid=uuid,
                      fstype="" if row["swap"] else source["fstype"] or "", label=source["label"] or "")
+        if (not source.get("image") and not row["swap"] and (source["fstype"] or "") in MKFS_TOOL
+                and (part.get("role") or "") not in ("efi", "boot")
+                and str(part.get("parttype") or "").lower() != ESP_GUID):
+            growable.add(key)
         info["layout"].append(entry)
+    _align_disk(info, rows, growable, align, int(disk.get("size") or 0), sector)
     if info["remove"]:
         info["warnings"].append(f"Все разделы диска {target_disk} будут удалены вместе с данными: "
                                 + ", ".join(info["remove"]))
@@ -948,10 +965,51 @@ def plan_disk(sources: list[dict[str, Any]], image: dict[str, Any], target: dict
     if not any(p.get("role") == "efi" or str(p.get("parttype") or "").lower() == ESP_GUID for p in parts):
         info["warnings"].append("В образе нет раздела EFI: при загрузке в режиме BIOS загрузчик в начале диска "
                                 "не восстанавливается, его нужно установить заново")
-    free_tail = int(disk.get("size") or 0) - need
+    free_tail = int(disk.get("size") or 0) - (info["end"] + (34 * sector if table == "gpt" else 0))
     if free_tail >= 64 * MIB:
         info["warnings"].append(f"После последнего раздела останется свободным {size_text(free_tail)}")
     return rows, info
+
+
+def _align_disk(info: dict[str, Any], rows: list[dict[str, Any]], growable: set[str], align: str, disk_size: int,
+                sector: int) -> None:
+    """Раздать лишнее место диска цели по способу align: меняет место и размер разделов в layout и строках."""
+    if align == "keep" or not info["layout"]:
+        return
+    tail = 34 * sector if info["table"] == "gpt" else 0
+    extra = mib_down(disk_size - tail - info["end"])
+    if extra < MIB:
+        return
+    layout = sorted(info["layout"], key=lambda e: e["start"])
+    grow = [e for e in layout if e["key"] in growable]
+    if align == "last":
+        # Растягивается только физически последний раздел: остальные остаются на своих местах.
+        if layout[-1] not in grow:
+            info["warnings"].append("Последний раздел образа нельзя растянуть (образ раздела, EFI, /boot или "
+                                    "подкачка): место в конце диска останется свободным")
+            return
+        shares = {layout[-1]["key"]: extra}
+    else:
+        if not grow:
+            info["warnings"].append("Нет разделов, которые можно растянуть: место останется свободным")
+            return
+        total = sum(e["size"] for e in grow)
+        shares = {e["key"]: mib_down(extra * e["size"] // total) for e in grow}
+        # Остаток от округления - последнему из растягиваемых.
+        shares[grow[-1]["key"]] += extra - sum(shares.values())
+    shift = 0
+    by_key = {row["key"]: row for row in rows}
+    for entry in layout:
+        entry["start"] += shift
+        entry["size"] += shares.get(entry["key"], 0)
+        shift += shares.get(entry["key"], 0)
+        row = by_key.get(entry["key"])
+        if row is not None and entry["key"]:
+            row["start"], row["size"] = entry["start"], entry["size"]
+    info["end"] = max(e["start"] + e["size"] for e in layout)
+    info["warnings"].append("Разделы растянуты на %s: " % size_text(extra)
+                            + ", ".join(f"{e['number']} (+{size_text(shares[e['key']])})" for e in layout
+                                        if shares.get(e["key"])))
 
 
 def disk_steps(info: dict[str, Any]) -> list[dict[str, Any]]:

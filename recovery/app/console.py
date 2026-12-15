@@ -17,7 +17,6 @@ TOOLS = (
     ("Загрузка UEFI", "Порядок загрузки, создание, правка и удаление записей UEFI с обзором файлов ESP, "
                       "следующая загрузка, восстановление записей по файлам EFI."),
     ("Настройки сети", "Выберите Ethernet и получите адрес по DHCP или задайте IPv4 вручную."),
-    ("Подключение к серверу", "Recovery подключается к серверу сам по профилю; здесь можно указать другой адрес."),
     ("Установка МОС", "Запуск установщика из памяти: образ ISO с сервера по сети, DVD, USB "
                       "с записанным ISO или файл ISO на разделе."),
     ("Журнал операций", "События текущего сеанса, этапы операций и ошибки. Новые записи сверху."),
@@ -156,15 +155,14 @@ class Console:
             self.put(y, 2, "ИНСТРУМЕНТЫ", self.accent)
             for row in range(y, self.h - 5):
                 self.put(row, split, "│", self.accent)
-            self.side_panel(y, split + 3, "F4  Журнал сеанса" if agent.connected.is_set()
-                            else "F3  Подключение к серверу")
+            self.side_panel(y, split + 3, "F4  Журнал сеанса")
             y += 1
         else:
             self.put(3, 2, ip or error, self.accent)
         capacity = max(1, self.h - y - 4)
         offset = 0 if wide else max(0, index - capacity + 1)
         for i, (name, _) in enumerate(TOOLS):
-            row = y + i - offset + (int(i >= 4) + int(i >= 8) if wide else 0)
+            row = y + i - offset + (int(i >= 3) + int(i >= 7) if wide else 0)
             if row < y or row >= self.h - 4:
                 continue
             width = (split if wide else self.w) - 4
@@ -172,8 +170,8 @@ class Console:
             self.put(row, 2, label.ljust(width), self.title if i == index else 0, width)
         self.put(self.h - 4, 1, "─" * (self.w - 2), self.accent)
         for i, line in enumerate(textwrap.wrap(TOOLS[index][1], max(1, self.w - 4))[:2]):
-            self.put(self.h - 3 + i, 2, line, self.warn if index >= 8 else self.bright)
-        self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    F2  Сеть    F3  Сервер    F4  Журнал".ljust(self.w), self.bar)
+            self.put(self.h - 3 + i, 2, line, self.warn if index >= 7 else self.bright)
+        self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    F2  Сеть    F4  Журнал".ljust(self.w), self.bar)
 
     def side_panel(self, y: int, x: int, tip: str) -> None:
         """Общие сведения справа: сеть, свободная память и накопители."""
@@ -268,14 +266,14 @@ class Console:
             key = self.screen.getch()
             if key == 27 and not main:
                 return -1
-            if main and key in (curses.KEY_F2, curses.KEY_F3, curses.KEY_F4):
-                index = {curses.KEY_F2: 2, curses.KEY_F3: 3, curses.KEY_F4: 5}[key]
+            if main and key in (curses.KEY_F2, curses.KEY_F4):
+                index = {curses.KEY_F2: 2, curses.KEY_F4: 4}[key]
                 key = 10
             if key in (10, 13, curses.KEY_ENTER) and options:
                 if main:
                     self.selection = index
                 return index
-            if main and ord("0") <= key <= ord("9"):
+            if main and ord("0") <= key <= ord("9") and (key - ord("1")) % 10 < len(options):
                 index = (key - ord("1")) % 10
             if options and key in (curses.KEY_UP, curses.KEY_DOWN):
                 index = (index + (1 if key == curses.KEY_DOWN else -1)) % len(options)

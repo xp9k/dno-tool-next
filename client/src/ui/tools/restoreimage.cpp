@@ -98,6 +98,14 @@ RestoreImageDialog::RestoreImageDialog(CoreConnection *connection, const Target 
     m_method = new QComboBox;
     m_method->setEnabled(false);
     form->addRow(QStringLiteral("Способ:"), m_method);
+    m_align = new QComboBox;
+    m_align->addItem(QStringLiteral("Оставить свободным (разделы как в образе)"), QStringLiteral("keep"));
+    m_align->addItem(QStringLiteral("Растянуть последний раздел до конца диска"), QStringLiteral("last"));
+    m_align->addItem(QStringLiteral("Распределить между разделами данных пропорционально"), QStringLiteral("spread"));
+    m_align->setToolTip(QStringLiteral(
+        "Действует, если диск назначения больше диска образа. Растягиваются только разделы, у которых файловая "
+        "система создаётся заново; EFI, /boot, подкачка и образы разделов остаются как в образе."));
+    form->addRow(QStringLiteral("Лишнее место:"), m_align);
     m_reboot = new QCheckBox(QStringLiteral("Разрешить перезагрузку хоста"));
     m_reboot->setToolTip(QStringLiteral("Занятый раздел, который нельзя отключить на работающей системе (например /var), "
                                         "заменяется с перезагрузкой хоста"));
@@ -141,6 +149,7 @@ RestoreImageDialog::RestoreImageDialog(CoreConnection *connection, const Target 
         requestPlan();
     });
     connect(m_reboot, &QCheckBox::toggled, this, [this] { requestPlan(); });
+    connect(m_align, &QComboBox::currentIndexChanged, this, [this] { requestPlan(); });
     connect(m_mode, &QComboBox::currentIndexChanged, this, [this] {
         if (!m_syncing)
             setWholeDisk(m_mode->currentData().toString() == QLatin1String("disk"));
@@ -160,6 +169,7 @@ void RestoreImageDialog::setWholeDisk(bool whole)
                                 : QStringLiteral("%1: %2").arg(m_target.host, m_target.text));
     m_form->setRowVisible(m_method, !whole);
     m_form->setRowVisible(m_reboot, !whole);
+    m_form->setRowVisible(m_align, whole);
     m_choice.clear();
     m_disk = {};
     m_plan = {};
@@ -419,7 +429,8 @@ void RestoreImageDialog::requestPlan()
         const QJsonObject body{{QStringLiteral("source"), m_imageId},
                                {QStringLiteral("targets"), QJsonArray{m_target.iid}},
                                {QStringLiteral("disk"), QJsonObject{{QStringLiteral("image"), key},
-                                                                   {QStringLiteral("target"), m_target.disk}}}};
+                                                                   {QStringLiteral("target"), m_target.disk},
+                                                                   {QStringLiteral("align"), m_align->currentData().toString()}}}};
         m_hint->setText(QStringLiteral("Проверка…"));
         m_connection->request("POST", QStringLiteral("/clone/plan"), body, {}, this, [this, seq](const ApiResult &result) {
             if (seq != m_planSeq)
@@ -572,7 +583,9 @@ QJsonObject RestoreImageDialog::runBody() const
         return {{QStringLiteral("action"), QStringLiteral("clone")},
                 {QStringLiteral("source"), m_imageId},
                 {QStringLiteral("targets"), QJsonArray{m_target.iid}},
-                {QStringLiteral("disk"), QJsonObject{{QStringLiteral("image"), key}, {QStringLiteral("target"), m_target.disk}}},
+                {QStringLiteral("disk"), QJsonObject{{QStringLiteral("image"), key},
+                                                     {QStringLiteral("target"), m_target.disk},
+                                                     {QStringLiteral("align"), m_align->currentData().toString()}}},
                 {QStringLiteral("options"), QJsonObject{{QStringLiteral("transport"), QStringLiteral("relay")},
                                                         {QStringLiteral("parallel"), 1},
                                                         {QStringLiteral("compression"), QStringLiteral("auto")},
@@ -599,6 +612,8 @@ QString RestoreImageDialog::confirmText() const
     if (m_wholeDisk) {
         QString text = QStringLiteral("Восстановить на хосте %1 диск образа «%2»:\n%3\n\nна диск %4 целиком.")
                            .arg(m_target.host, m_imageName, m_partition->currentText(), m_target.disk);
+        if (m_align->currentData().toString() != QLatin1String("keep"))
+            text += QStringLiteral("\nЛишнее место: %1.").arg(m_align->currentText().toLower());
         const QStringList warnings = m_disk.value(QStringLiteral("warnings")).toVariant().toStringList();
         if (!warnings.isEmpty())
             text += QStringLiteral("\n\nВнимание:\n") + warnings.join(QLatin1Char('\n'));

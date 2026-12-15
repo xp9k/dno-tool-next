@@ -504,7 +504,7 @@ QWidget *PartitionEditorDialog::buildRight()
     auto *direct = recoveryItem(recovery::Connect, QStringLiteral("Подключиться по IP"), "info_connected");
     direct->setToolTip(QStringLiteral("Подключиться к уже загруженному Recovery без перезагрузки хоста"));
     m_recoveryMenu = group(QStringLiteral("DNO Recovery"), "recovery",
-          {direct, recoveryItem(recovery::Pair, QStringLiteral("Обратное подключение (F3)…"), "info_connected"),
+          {direct,
            recoveryItem(recovery::Boot, QStringLiteral("Перезагрузить в DNO Recovery…"), "veyon_reboot"),
            recoveryItem(recovery::Iso, QStringLiteral("Запустить установку МОС из ISO по сети…"), "info_disk"),
            nullptr,
@@ -520,7 +520,7 @@ QWidget *PartitionEditorDialog::buildRight()
         auto *buttons = new QHBoxLayout(m_recoveryEntry);
         buttons->setContentsMargins(0, 0, 0, 0);
         for (auto *item : m_recoveryMenu->actions()) {
-            if (item != direct && item->data().toInt() != recovery::Pair && item->data().toInt() != recovery::Boot)
+            if (item != direct && item->data().toInt() != recovery::Boot)
                 continue;
             auto *button = new QToolButton;
             button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -1209,8 +1209,8 @@ void PartitionEditorDialog::updateActions()
         if (!item->isSeparator()) {
             const auto command = item->data().toInt();
             item->setEnabled((idle && (command == recovery::Iso ? ready
-                                      : agent.isEmpty() || (waiting && command == recovery::Pair)))
-                             || (rejoin && (command == recovery::Connect || command == recovery::Pair)));
+                                      : agent.isEmpty()))
+                             || (rejoin && command == recovery::Connect));
         }
     }
     set(UndoAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
@@ -1740,9 +1740,8 @@ void PartitionEditorDialog::handleEvent(const QString &type, const QJsonObject &
                 }
             }
             m_status->setText(phase + QStringLiteral("…"));
-            // Подключение и ожидание F3 уже попадают в журнал через partitions.agent.
-            const bool joining = m_runAction == recovery::commands.at(recovery::Connect)
-                              || m_runAction == recovery::commands.at(recovery::Pair);
+            // Подключение уже попадает в журнал через partitions.agent.
+            const bool joining = m_runAction == recovery::commands.at(recovery::Connect);
             const auto state = str(data, "state");
             if (joining && (state == QLatin1String("connecting") || state == QLatin1String("rebooting")))
                 return;
@@ -2108,7 +2107,6 @@ void PartitionEditorDialog::applyAgent(const QJsonObject &data)
                                                                 : str(data, "note");
             // Для своего запуска причину отказа покажет partitions.finished.
             const bool ownEntry = m_runAction == recovery::commands.at(recovery::Connect)
-                               || m_runAction == recovery::commands.at(recovery::Pair)
                                || m_runAction == QLatin1String("agent_enter");
             if (!text.isEmpty() && !(ownEntry && state == QLatin1String("failed")))
                 appendLog(text);
@@ -2156,11 +2154,11 @@ void PartitionEditorDialog::updateAgentBar()
                               "Без связи с ядром он сам вернётся в систему через 30 минут.")
                    .arg(since.toString(QStringLiteral("HH:mm")));
     } else if (state == recovery::waiting) {
-        text = QStringLiteral("Связь с Recovery потеряна. Дождитесь восстановления связи или нажмите F3 на хосте "
-                              "и подключитесь повторно.");
+        text = QStringLiteral("Связь с Recovery потеряна. Recovery подключается к ядру сам: дождитесь "
+                              "восстановления связи.");
     } else if (state == QLatin1String("leaving") && str(agent, "method") == QLatin1String("recovery")) {
         text = QStringLiteral("Хост возвращается в систему… Если он остался в DNO Recovery или загружен в него снова, "
-                              "подключитесь заново: «Подключиться по IP» или «Обратное подключение (F3)…».");
+                              "подключитесь заново: «Подключиться по IP».");
     } else if (state == QLatin1String("leaving")) {
         text = QStringLiteral("Хост возвращается в систему…");
     } else {
@@ -2202,15 +2200,6 @@ void PartitionEditorDialog::runRecovery(QAction *item)
         detail = QStringLiteral("Программы закроются, пользователи будут отключены. Сохраните работу на хосте.");
     } else if (index == recovery::Install) {
         detail = QStringLiteral("Образ DNO Recovery из сборки ядра будет записан на раздел EFI хоста.");
-    } else if (index == recovery::Pair) {
-        if (str(m_agents.value(host), "state") == QLatin1String("leaving"))
-            detail = QStringLiteral("Ожидание возврата хоста в систему прервётся.");
-        if (str(m_agents.value(host), "state") == recovery::waiting) {
-            detail = QStringLiteral("Ожидание прежнего сеанса завершится.");
-            if (!m_ops.isEmpty())
-                detail += QStringLiteral("\nОчередь невыполненных операций будет очищена.");
-        }
-        detail += QStringLiteral("\nНа хосте нажмите F3 и укажите адрес и порт ядра из журнала.");
     }
     const bool confirm = index != recovery::Status && index != recovery::Connect;
     if (confirm && QMessageBox::question(this, title, QStringLiteral("%1\n%2?\n%3").arg(name, label, detail),

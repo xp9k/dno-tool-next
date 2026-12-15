@@ -10,12 +10,16 @@
 - plan {image, keys, choices?} - варианты переноса отмеченных разделов образа на этот хост (план
   клонирования с одной целью по свежему анализу разметки): строка `rows` на раздел, у каждой свои
   варианты; `choices` {раздел: выбор} закрепляет выбор оператора, остальные разделы план раскладывает сам;
-- restore {image, keys, choices, plan_hash} - запуск клонирования из образа в сеансе Recovery (выбор
+- plan {image, disk: {image, target, align}} - диск образа целиком на диск этого хоста (`image` внутри `disk` -
+  путь диска образа, `target` - диск хоста, `align`: keep, last или spread - что делать с лишним местом диска
+  назначения); ответ - сведения новой разметки `disk`, строки `rows` на раздел, `plan_hash`, `total`;
+- restore {image, keys, choices, plan_hash} (или {image, disk, plan_hash}) - запуск клонирования из образа в сеансе Recovery (выбор
   закреплён у каждого раздела); сразу ответ `accepted` с объёмом потока, по окончании - ответ с номером
   `<id>:done`.
 - iso_catalog - образы ISO папки установки хранилища (метка, размер LiveOS, причина, если не подходит);
-- install {iso, lang} - установка системы с ISO хранилища через этот сеанс Recovery (установщик в памяти,
-  как способ «DNO Recovery по сети» окна установки); сразу ответ `accepted`, при сбое до запуска установщика -
+- install {iso, lang, screen?} - установка системы с ISO хранилища через этот сеанс Recovery (установщик в памяти,
+  как способ «DNO Recovery по сети» окна установки; `screen: false` - прямая загрузка ISO без экрана VNC
+  dno-tool, установку ведёт человек за хостом); сразу ответ `accepted`, при сбое до запуска установщика -
   ответ `<id>:done` с ошибкой (после запуска Recovery уже заменён установщиком).
 - save {keys, disks, name} - образ дисков этого хоста в хранилище: `disks` - диски целиком, `keys` - отдельные
   разделы других дисков, `name` - имя файла без расширения (пусто - имя хоста, диски и время); ответы как у
@@ -126,7 +130,8 @@ class ConsoleRequests:
             own = bool((name and source.get("name") == name) or (address and source.get("host") == address))
             items.append({"image": item["rel"], "name": item["name"], "created": item["created"],
                           "host": source.get("name") or source.get("hostname") or source.get("host") or "",
-                          "own": own, "bytes": item["bytes"], "partitions": item["partitions"]})
+                          "own": own, "bytes": item["bytes"], "partitions": item["partitions"],
+                          "disks": item["disks"]})
         items.sort(key=lambda i: not i["own"])
         return {**store.info(), "items": items[:CATALOG_MAX], "more": max(0, len(items) - CATALOG_MAX)}
 
@@ -194,7 +199,43 @@ class ConsoleRequests:
                 "mount": row.get("mount") or "", "size": row.get("size") or 0, "total": size,
                 "fs_uuid": row.get("fs_uuid") or "", "keep_uuid": bool(row.get("keep_uuid"))}
 
+    @staticmethod
+    def _disk(request: dict[str, Any]) -> dict[str, str] | None:
+        """Диск образа целиком на диск этого хоста: {image, target, align} или None."""
+        disk = request.get("disk")
+        if disk is None:
+            return None
+        if (not isinstance(disk, dict) or not isinstance(disk.get("image"), str) or not disk["image"]
+                or not isinstance(disk.get("target"), str) or not disk["target"]):
+            raise Invalid("Неверный диск образа или диск назначения")
+        align = disk.get("align", "keep")
+        if align not in planner.ALIGN_MODES:
+            raise Invalid("Неверный способ выравнивания")
+        return {"image": disk["image"], "target": disk["target"], "align": align}
+
+    def _plan_disk(self, session: Any, request: dict[str, Any], disk: dict[str, str]) -> dict[str, Any]:
+        """План восстановления диска образа целиком: сведения о новой разметке (`disk`) и строка на раздел."""
+        file = self._service.image_store.resolve(request.get("image"))
+        summary = self._service.clone.open_image(str(file), None)
+        data = session.link.inspect(session.boot_id)
+        self._service.remember(session.iid, data)
+        self._service.inspected(session.iid, data)
+        plan = self._service.clone.plan({"source": summary["id"], "targets": [session.iid], "disk": disk})
+        target = plan["targets"][0]
+        sizes = {part["key"]: int((part.get("stream") or {}).get("bytes") or 0)
+                 for image in summary["inspect"]["disks"] if image["path"] == disk["image"]
+                 for part in image["partitions"]}
+        rows = [self._row(row, target, sizes.get(row.get("key"), 0)) for row in target["rows"]]
+        reason = (target.get("disk") or {}).get("reason") or target.get("reason") or ""
+        return {"disk": target.get("disk") or {}, "rows": rows, "plan_hash": plan["plan_hash"],
+                "active": not reason and bool(rows) and all(r["active"] for r in rows), "reason": reason,
+                "total": sum(sizes.values()), "choices": [], "choice": "", "action": "free", "warnings": [],
+                "mount": "", "size": 0}
+
     def _plan(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
+        disk = self._disk(request)
+        if disk is not None:
+            return self._plan_disk(session, request, disk)
         summary, keys, choices, sizes = self._open(session, request)
         # Свежая разметка: консоль показывает варианты по тому, что сейчас на дисках.
         data = session.link.inspect(session.boot_id)
@@ -209,8 +250,25 @@ class ConsoleRequests:
                 "active": all(r["active"] for r in rows), "reason": first["reason"] or target.get("reason") or "",
                 "rows": rows, "plan_hash": plan["plan_hash"], "total": sum(sizes.values())}
 
+    def _restore_disk(self, session: Any, request: dict[str, Any], disk: dict[str, str]) -> dict[str, Any]:
+        plan = self._plan_disk(session, request, disk)
+        if not plan["active"]:
+            raise Invalid(plan["reason"] or "Диск образа нельзя восстановить на этот диск")
+        if plan["plan_hash"] != request.get("plan_hash"):
+            raise Invalid("Разметка или образ изменились. Выберите диск заново")
+        file = self._service.image_store.resolve(request.get("image"))
+        summary = self._service.clone.open_image(str(file), None)
+        body = {"action": "clone", "source": summary["id"], "targets": [session.iid], "disk": disk,
+                "options": {"transport": "relay", "parallel": 1, "compression": "auto", "screen": False,
+                            "confirm": True, "plan_hash": plan["plan_hash"]}}
+        run_id = self._start(session, request, body, _Progress(self, session, str(request["id"]), summary["name"]))
+        return {"accepted": True, "run_id": run_id, "total": plan["total"]}
+
     def _restore(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
         iid = session.iid
+        disk = self._disk(request)
+        if disk is not None:
+            return self._restore_disk(session, request, disk)
         summary, keys, choices, sizes = self._open(session, request)
         for key in keys:
             choice = choices.get(key) or ""
@@ -285,9 +343,10 @@ class ConsoleRequests:
         identifier = str(request["id"])
         file = self._service.image_store.resolve_iso(request.get("iso"))
         lang = request.get("lang") or "ru_RU"
+        screen = request.get("screen") is not False
         run_id = uuid.uuid4().hex
         body = {"run_id": run_id, "action": "install", "iid": session.iid, "via": "recovery", "iso": str(file),
-                "lang": lang, "confirm": True}
+                "lang": lang, "screen": screen, "confirm": True}
 
         def finished(result: dict[str, Any]) -> None:
             if result.get("ok") or session.link.closed:

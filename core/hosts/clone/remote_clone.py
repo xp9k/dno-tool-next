@@ -7480,7 +7480,8 @@ def install_boot(params):
     метка UUID в параметрах заменяется UUID записанного раздела."""
     op = check_op(params.get("op"))
     device = install_device(params.get("device"))
-    screen = install_screen_files(params.get("screen"))
+    # Без ключей экрана установщик загружается с образа как есть (прямая загрузка ISO).
+    screen = install_screen_files(params["screen"]) if params.get("screen") is not None else {}
     kernel_path = str(params.get("kernel") or "")
     initrds = params.get("initrd") or []
     if not INSTALL_PATH_RE.match(kernel_path) or not isinstance(initrds, list) or not initrds \

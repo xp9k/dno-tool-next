@@ -5,8 +5,8 @@
 // разделов с хоста на хосты, сохранение образа, перенос из образа, редактор разделов, записи загрузки
 // EFI, установка системы с ISO, Рекавери; группы - плитки сетки 2 x 3), затем выбранный инструмент
 // (`SnapshotsDialog`, `CloneWizardDialog`, `PartitionEditorDialog`, `EfiBootDialog` или
-// `RemoteInstallDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Закрыть»
-// общие для выбора и инструмента: у мастера они ведут по его шагам, «< Назад» с первого шага (и из
+// `RemoteInstallDialog` внутри окна). Кнопки «< Назад», «Далее >» и «Домой»
+// общие для выбора и инструмента («Домой» - только у открытого инструмента; окно закрывают Esc и крестик): у мастера они ведут по его шагам, «< Назад» с первого шага (и из
 // снимков) возвращает к выбору, закрывая инструмент с его вопросами (идущая операция). Строка
 // состояния инструмента стоит слева от кнопок. Последний выбор и вид окна - раздел [ui.disk_tools]
 // config.conf.
@@ -83,7 +83,6 @@ public:
     QPushButton *homeButton() const { return m_home; }
     QPushButton *backButton() const { return m_back; }
     QPushButton *nextButton() const { return m_next; }
-    QPushButton *closeButton() const { return m_close; }
     QLabel *status() const;
 
 public slots:
@@ -116,7 +115,6 @@ private:
     QPushButton *m_home = nullptr;
     QPushButton *m_back = nullptr;
     QPushButton *m_next = nullptr;
-    QPushButton *m_close = nullptr;
     QList<QRadioButton *> m_buttons;
     QList<QWidget *> m_tiles;
     QPointer<QDialog> m_tool;

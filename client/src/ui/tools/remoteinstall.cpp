@@ -243,6 +243,15 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     m_lang->addItem(QStringLiteral("Русский"), QStringLiteral("ru_RU"));
     m_lang->addItem(QStringLiteral("English"), QStringLiteral("en_US"));
     form->addRow(QStringLiteral("Язык:"), m_lang);
+    m_screen = new QComboBox;
+    m_screen->addItem(QStringLiteral("Установщик с экраном в программе (VNC)"), true);
+    m_screen->addItem(QStringLiteral("Прямая загрузка ISO (экран хоста)"), false);
+    m_screen->setToolTip(QStringLiteral(
+        "Установщик с экраном в программе: к установщику добавляются службы экрана, его окно открывается в программе "
+        "через ядро, без пароля.\n"
+        "Прямая загрузка ISO: установщик запускается с образа как есть, без служб dno-tool; установку ведёт человек "
+        "за самим хостом, программа экран не открывает."));
+    form->addRow(QStringLiteral("Загрузка:"), m_screen);
     m_reboot = new QCheckBox(QStringLiteral("Сразу перезагрузить хост"));
     m_reboot->setChecked(true);
     m_reboot->setToolTip(QStringLiteral("Без отметки установщик загрузится при следующей перезагрузке хоста"));
@@ -349,6 +358,7 @@ void RemoteInstallDialog::build(const QJsonArray &tree)
     if (lang >= 0)
         m_lang->setCurrentIndex(lang);
     m_reboot->setChecked(m_settings->value(QStringLiteral("reboot"), true).toBool());
+    m_screen->setCurrentIndex(std::max(0, m_screen->findData(m_settings->value(QStringLiteral("screen"), true).toBool())));
     m_ram->setChecked(m_settings->value(QStringLiteral("ram"), false).toBool());
     {
         const QSignalBlocker blocker(m_via);
@@ -954,6 +964,7 @@ QJsonObject RemoteInstallDialog::requestBody() const
                            {QStringLiteral("via"), QStringLiteral("recovery")},
                            {QStringLiteral("iso"), str(m_iso, "path")},
                            {QStringLiteral("lang"), m_lang->currentData().toString()},
+                           {QStringLiteral("screen"), m_screen->currentData().toBool()},
                            {QStringLiteral("confirm"), true}};
     return QJsonObject{{QStringLiteral("action"), QStringLiteral("install")},
                        {QStringLiteral("iid"), m_iid},
@@ -961,6 +972,7 @@ QJsonObject RemoteInstallDialog::requestBody() const
                        {QStringLiteral("target"), QJsonObject{{QStringLiteral("key"), m_targetKey}}},
                        {QStringLiteral("ram"), m_ram->isChecked()},
                        {QStringLiteral("lang"), m_lang->currentData().toString()},
+                       {QStringLiteral("screen"), m_screen->currentData().toBool()},
                        {QStringLiteral("reboot"), m_reboot->isChecked()},
                        {QStringLiteral("fingerprint"), m_fingerprint},
                        {QStringLiteral("confirm"), true}};
@@ -993,6 +1005,7 @@ void RemoteInstallDialog::updateActions()
     m_targets->setEnabled(!running);
     m_via->setEnabled(!running);
     m_lang->setEnabled(!running);
+    m_screen->setEnabled(!running);
     m_reboot->setEnabled(!running);
     const bool live = liveSize() > 0;
     m_ram->setEnabled(!running && live);
@@ -1015,7 +1028,9 @@ void RemoteInstallDialog::askStart()
                                                      "пользователи будут отключены"));
         lines << QStringLiteral("- ядро передаст по сети ядро, initrd и LiveOS образа %1 (%2), установщик загрузится "
                                 "в память хоста").arg(str(m_iso, "name"), sizeText(num(m_iso, "live_size")));
-        lines << QStringLiteral("- экран установщика откроется через ядро, без пароля");
+        lines << (m_screen->currentData().toBool()
+                      ? QStringLiteral("- экран установщика откроется через ядро, без пароля")
+                      : QStringLiteral("- установщик загрузится с образа без экрана программы: установку ведите за самим хостом"));
         const QString text = QStringLiteral("Установка системы на хост %1 через DNO Recovery:\n\n%2\n\nНе закрывайте "
                                             "программу, пока не откроется экран установщика. Разметку дисков и установку "
                                             "вы выбираете в самом установщике: он может стереть систему хоста, для "
@@ -1053,6 +1068,8 @@ void RemoteInstallDialog::askStart()
     if (str(place, "kind") != QLatin1String("written"))
         lines << QStringLiteral("- образ %1 (%2) будет записан туда по сети").arg(str(m_iso, "name"), sizeText(num(m_iso, "size")));
     lines << QStringLiteral("- в загрузку хоста добавится одноразовый пункт установщика");
+    if (!m_screen->currentData().toBool())
+        lines << QStringLiteral("- установщик загрузится с образа без экрана программы: установку ведите за самим хостом");
     lines << (m_reboot->isChecked() ? QStringLiteral("- хост сразу перезагрузится в установщик")
                                     : QStringLiteral("- установщик загрузится при следующей перезагрузке хоста"));
     const QString disk = str(place, "disk");
@@ -1126,6 +1143,7 @@ bool RemoteInstallDialog::startInstall()
                                                                     : str(m_iso, "name"),
                      hostName()));
     m_settings->setValue(QStringLiteral("lang"), m_lang->currentData());
+    m_settings->setValue(QStringLiteral("screen"), m_screen->currentData());
     m_settings->setValue(QStringLiteral("reboot"), m_reboot->isChecked());
     m_settings->setValue(QStringLiteral("ram"), m_ram->isChecked());
     m_connection->request("POST", QStringLiteral("/partitions/runs"), body, {}, this, [this, runId](const ApiResult &result) {
@@ -1236,6 +1254,18 @@ void RemoteInstallDialog::onInstall(const QJsonObject &data)
         m_status->setText(QStringLiteral("Запись образа: %1%").arg(done * 100 / total));
         return;
     }
+    if (!data.contains(QStringLiteral("address"))) {
+        // Прямая загрузка ISO: экрана программы нет, дальше установку ведут за хостом.
+        m_vnc = {};
+        m_progress->setRange(0, 0);
+        m_progress->setTextVisible(false);
+        if (stage == QLatin1String("direct")) {
+            log(QStringLiteral("Хост загружает установщик с образа: продолжайте установку на экране хоста"));
+            m_status->setText(QStringLiteral("Установщик загружается с образа: продолжайте на экране хоста"));
+        }
+        updateActions();
+        return;
+    }
     m_vnc = QJsonObject{{QStringLiteral("address"), data.value(QStringLiteral("address"))},
                         {QStringLiteral("port"), data.value(QStringLiteral("port"))},
                         {QStringLiteral("source"), data.value(QStringLiteral("source"))}};
@@ -1286,6 +1316,13 @@ void RemoteInstallDialog::onFinished(const QJsonObject &data)
         const QJsonObject vnc = data.value(QStringLiteral("vnc")).toObject();
         if (!vnc.isEmpty())
             m_vnc = vnc;
+        if (!m_screen->currentData().toBool() && vnc.isEmpty()) {
+            m_status->setText(m_reboot->isChecked() || viaRecovery()
+                                  ? QStringLiteral("Установщик загружается с образа: продолжайте на экране хоста")
+                                  : QStringLiteral("Пункт загрузки готов: установщик запустится после перезагрузки"));
+            updateActions();
+            return;
+        }
         m_status->setText(m_reboot->isChecked() || str(m_vnc, "source") == recovery::imageMode ? QStringLiteral("Установщик запущен: ведите установку в окне экрана")
                                                 : QStringLiteral("Пункт загрузки готов: установщик запустится после перезагрузки"));
         updateActions();

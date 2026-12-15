@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import curses
-import ipaddress
 import os
-import re
 import secrets
 import subprocess
 import threading
@@ -68,65 +66,11 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         self.next_refresh = 0
         agent.network(cards[index][1], cfg)
 
-    def pair(self) -> None:
-        if not self.profile.get("public_key_cert"):
-            raise ValueError("Нет ключа сервера: нет EFI/DNO/recovery.conf на разделе загрузки (причина - в журнале, F4).")
-        self.next_refresh = 0
-        self.refresh_info()
-        address = self.net[0].split("/")[0]
-        if not address or self.net[3]:
-            raise ValueError("Нет подключения. Нажмите F2 и настройте Ethernet.")
-        if self.worker and self.worker.is_alive():
-            if agent.connected.is_set():
-                raise ValueError("Сервер уже подключён")
-            if self.choose("Recovery сам подключается к серверу по профилю. Указать другой адрес?",
-                           ["Продолжить подключение", "Другой адрес"]) != 1:
-                return
-            if agent.connected.is_set():
-                raise ValueError("Связь с сервером восстановлена")
-            self.stop_workers()
-        agent.status = "Локальный режим"
-        self.cancel = threading.Event()
-        hints = (
-            "Сервер принимает подключения Recovery сам, на нём ничего делать не нужно.",
-            "Адрес - IPv4 сервера, порт по умолчанию 8810.",
-            f"IP этой машины: {address}.",
-        )
-        peer = self.profile["peer"]
-        error = ""
-        while True:
-            peer = self.ask("1 / 2    IPv4 сервера", hints, error, peer)
-            try:
-                ip = ipaddress.IPv4Address(peer)
-                if not (ip.is_loopback or ip.is_unspecified or ip.is_multicast):
-                    break
-            except ValueError:
-                pass
-            error = "Укажите IPv4 сервера, например 192.168.1.20"
-        port = str(self.profile["port"])
-        error = ""
-        while True:
-            port = self.ask("2 / 2    Порт сервера", hints, error, port)
-            if re.fullmatch("[0-9]{1,5}", port) and 1 <= int(port) <= 65535:
-                break
-            error = "Порт должен быть числом от 1 до 65535"
-        if self.choose(f"Разрешить серверу {peer}:{port} управление дисками и установку ОС?",
-                       ["Отмена", "Подключиться"]) == 1:
-            self.start_workers(dict(peer=peer, port=int(port), public_key_cert=self.profile["public_key_cert"]))
-
     def start_workers(self, cfg: dict[str, Any]) -> None:
-        """Ручной запуск и F3: Recovery сам набирает ядро (повторяя, пока оно не ответит) и рядом принимает
+        """Ручной запуск: Recovery сам набирает ядро (повторяя, пока оно не ответит) и рядом принимает
         прямое подключение ядра («Подключиться по IP», прежние версии dno-tool)."""
         self.worker = agent.start(dict(cfg, persistent=True), cancel=self.cancel)
         self.listener = agent.start(dict(cfg, listen=True, quiet=True), cancel=self.cancel)
-
-    def stop_workers(self) -> None:
-        self.cancel.set()
-        for worker in (self.worker, self.listener):
-            if worker is not None:
-                worker.join(timeout=2)
-        if any(worker is not None and worker.is_alive() for worker in (self.worker, self.listener)):
-            raise ValueError("Завершается подключение. Повторите F3 через несколько секунд.")
 
     def operator_screen(self) -> None:
         """Сеанс оператора: журнал, переход в обычный режим и перезагрузка."""
@@ -177,19 +121,19 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                 continue
             i = self.choose("Обслуживание", [title for title, _ in TOOLS], True)
             try:
-                if i == 5:
+                if i == 4:
                     self.choose("Журнал", agent.journal[::-1] or ["Пусто"])
                     continue
-                if i == 6 and self.job and self.job["done"]:
+                if i == 5 and self.job and self.job["done"]:
                     self.job_progress()
                     continue
                 if agent.lock.locked() or host.lease_holder():
                     raise ValueError("Диск занят: идёт операция с сервера. Дождитесь её окончания, ход - в журнале (F4)")
-                if i == 6:
+                if i == 5:
                     # Запросы к ядру выполняет поток агента под тем же замком: держать его нельзя.
                     self.images()
                     continue
-                if i == 4:
+                if i == 3:
                     where = self.choose("Установка МОС", ["С сервера (по сети)",
                                                           "С DVD, USB или файла ISO на этом компьютере"])
                     if where < 0:
@@ -199,21 +143,21 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                         self.install_network()
                         continue
                 with agent.lock:
-                    if i < 4:
-                        [self.disks, self.firmware, self.configure, self.pair][i]()
-                    elif i == 4:
+                    if i < 3:
+                        [self.disks, self.firmware, self.configure][i]()
+                    elif i == 3:
                         import live
                         device, file = self.iso_source()
                         where = f"{device}:/{file}" if file else device
                         if self.choose(where, ["Отмена", "Запустить МОС из RAM"]) == 1:
                             live.local(device, file)
-                    elif i == 7:
+                    elif i == 6:
                         self.diagnostics()
-                    elif self.dialog("Выключить компьютер?" if i == 9 else "Перезагрузить компьютер?",
+                    elif self.dialog("Выключить компьютер?" if i == 8 else "Перезагрузить компьютер?",
                                      ["Recovery завершится, несохранённые изменения UEFI будут потеряны."],
-                                     ("Отмена", "Выключить" if i == 9 else "Перезагрузить")) == 1:
+                                     ("Отмена", "Выключить" if i == 8 else "Перезагрузить")) == 1:
                         os.sync()
-                        subprocess.run(["poweroff" if i == 9 else "reboot", "-f"], check=True)
+                        subprocess.run(["poweroff" if i == 8 else "reboot", "-f"], check=True)
             except Back:
                 continue
             except Exception as error:

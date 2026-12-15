@@ -60,7 +60,7 @@ for w, h in ((60, 20), (72, 22), (80, 25), (106, 33), (160, 50)):
         if w >= 72:
             assert "192.168.1.1" in page and "Статический IPv4" in page
 
-for key, index in ((curses.KEY_F2, 2), (curses.KEY_F3, 3), (curses.KEY_F4, 5)):
+for key, index in ((curses.KEY_F2, 2), (curses.KEY_F4, 4)):
     assert console(80, 25, [key]).choose("Меню", list(TOOLS), True) == index
 
 ui = console(80, 25, ["\x1b"])
@@ -70,28 +70,16 @@ try:
 except Back:
     pass
 
-keys = list("\x15127.0.0.1\n\x1510.1.2.3\n\x1565536\n\x15443\n")
-with patch.object(menu.agent, "start") as start, patch.object(menu.Menu, "refresh_info"):
-    ui = console(80, 25, keys + [curses.KEY_DOWN, 10])
-    ui.pair()
-    # Набор ядра с повтором и рядом приём прямого подключения оператора.
+# Консоль сама набирает ядро по профилю и рядом принимает прямое подключение (F3 больше нет).
+with patch.object(menu.agent, "start") as start:
+    ui = console(80, 25)
+    ui.start_workers(ui.profile)
     assert start.call_count == 2
-    config = start.call_args_list[0].args[0]
-    assert config == dict(ui.profile, persistent=True)
+    assert start.call_args_list[0].args[0] == dict(ui.profile, persistent=True)
     assert start.call_args_list[1].args[0] == dict(ui.profile, listen=True, quiet=True)
-    start.reset_mock()
-    console(80, 25, keys + [10]).pair()
-    start.assert_not_called()
-    # После потери автоматического соединения F3 позволяет подключиться заново.
-    ui = console(80, 25, [curses.KEY_DOWN, 10, "\n", "\n", curses.KEY_DOWN, 10])
-    old = ui.cancel
-    ui.worker = menu.threading.Thread(target=old.wait, args=(5,), daemon=True)
-    ui.worker.start()
-    ui.pair()
-    assert old.is_set() and not ui.cancel.is_set()
-    assert start.call_count == 2
-    assert all(call.kwargs["cancel"] is ui.cancel for call in start.call_args_list)
-    assert start.call_args_list[0].args[0] == config
+assert not hasattr(menu.Menu, "pair")
+for key in (curses.KEY_F3, ord("0")):
+    assert console(80, 25, [key, curses.KEY_F4]).choose("Меню", list(TOOLS), True) == 4
 
 # Обзор папок раздела: Enter - в папку, «..» - выше, Esc в корне - отмена.
 import tempfile
@@ -449,6 +437,46 @@ with patch.object(menu.host, "efi_inspect", side_effect=lambda: copy.deepcopy(bo
 assert [t.split(" ")[0] for t in titles] == ["Записи", "Boot0001", "Загрузчик", "Boot0001", "Записи"], titles
 
 
+# Диск образа целиком: дерево, диск назначения, выравнивание, план с новой разметкой, подтверждение, запуск.
+with patch.object(menu.agent, "ask_core", side_effect=ask), \
+        patch.object(image_menu.host, "inspect", return_value=dict(disks=local)):
+    menu.agent.connected.set()
+    menu.agent.replies["r:done"] = dict(id="r:done", done=True, ok=True, warnings=[])
+    on_disk = dict(disk="/dev/sda")
+    answers["catalog"] = dict(id="c", directory="/data/images", items=[dict(
+        image="pc1.dnoimg", name="pc1", created="", host="pc1", own=True, bytes=2 << 20,
+        disks=[dict(path="/dev/sda", size=50 * GIB_, model="", table="gpt", whole=True)],
+        partitions=[dict(efi, **on_disk), dict(part, **on_disk)])])
+    answers["plan"] = lambda data: dict(
+        id="p", active=True, plan_hash="hd", total=2 << 20, reason="", rows=[
+            dict(key="sda1", total=1 << 20), dict(key="sda2", total=1 << 20)],
+        disk=dict(reason="", table="gpt", warnings=["Разделы растянуты на 50 ГиБ: 2"], layout=[
+            dict(number=1, start=1 << 20, size=512 << 20, fstype="vfat", key="sda1", label=""),
+            dict(number=2, start=1 << 30, size=90 * GIB_, fstype="ext4", key="sda2", label="home")]))
+    calls.clear()
+    D = curses.KEY_DOWN
+    ui = console(80, 25, [10,                       # образ
+                          32, 10,                   # диск отмечен целиком
+                          10,                       # «Диском целиком»
+                          10,                       # диск назначения vda
+                          D, 10,                    # выравнивание: растянуть последний раздел
+                          curses.KEY_RIGHT, 10,     # подтверждение
+                          10])                      # итог
+    ui.restore()
+    assert [kind for kind, _ in calls] == ["catalog", "plan", "restore"], calls
+    disk = dict(image="/dev/sda", target="/dev/vda", align="last")
+    assert calls[1][1] == dict(image="pc1.dnoimg", disk=disk)
+    assert calls[2][1] == dict(image="pc1.dnoimg", disk=disk, plan_hash="hd")
+    assert "Разделы восстановлены" in "\n".join(ui.screen.rows) and ui.job is None
+    # Отмечен один раздел диска: обычное восстановление раздела, диск целиком не предлагается.
+    calls.clear()
+    answers["plan"] = dict(id="p", choices=[dict(value="replace:/dev/vda2", text="Заменить /dev/vda2", enabled=True,
+                                                 reason="")], choice="replace:/dev/vda2", active=True, plan_hash="h",
+                           warnings=[], mount="/home")
+    ui = console(80, 25, [10, D, D, 32, 10, 27, 27, 27])
+    ui.restore()
+    assert [kind for kind, _ in calls] == ["catalog", "plan"] and "disk" not in calls[1][1]
+
 # Установка с ISO хранилища сервера: каталог, язык, подтверждение, запрос install, ошибка запуска.
 answers = [{"directory": "/data/iso", "items": [
     {"iso": "mos.iso", "name": "mos", "label": "MOS 13", "size": 4 << 30, "live_size": 1 << 30, "error": ""}]},
@@ -465,11 +493,22 @@ with patch.object(image_menu.agent, "ask_core", fake_ask), \
         patch.object(image_menu.agent, "wait_reply", side_effect=ValueError("Нет LiveOS")):
     image_menu.agent.connected.set()
     try:
-        ui = console(80, 25, [10, 10, curses.KEY_RIGHT, 10, 10, 10])
+        ui = console(80, 25, [10, 10, 10, curses.KEY_RIGHT, 10, 10, 10])
+        ui.install_network()
+        # Прямая загрузка ISO: второй вариант выбора режима, экран на сервере не нужен.
+        asked.clear()
+        answers[:] = [dict(answers[0]), {"id": "r3", "accepted": True}]
+        ui = console(80, 25, [10, 10, curses.KEY_DOWN, 10, curses.KEY_RIGHT, 10, 10, 10])
+        ui.install_network()
+        direct = [dict(data) for kind, data in asked if kind == "install"]
+        answers[:] = [dict(answers[0]), {"id": "r2", "accepted": True}]
+        asked.clear()
+        ui = console(80, 25, [10, 10, 10, curses.KEY_RIGHT, 10, 10, 10])
         ui.install_network()
     finally:
         image_menu.agent.connected.clear()
+assert direct == [{"iso": "mos.iso", "lang": "ru_RU", "screen": False}], direct
 assert [kind for kind, _ in asked] == ["iso_catalog", "install"]
-assert asked[1][1] == {"iso": "mos.iso", "lang": "ru_RU"}
+assert asked[1][1] == {"iso": "mos.iso", "lang": "ru_RU", "screen": True}
 assert not image_menu.agent.console
 print("DNO Recovery console OK")

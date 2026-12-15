@@ -87,6 +87,9 @@ INSTALL_READ = 1024 * 1024
 INSTALL_STALL = 120
 # Загрузка живого образа в память: память хоста сверх корня образа (установщик и его программы).
 INSTALL_RAM_SPARE = 2 * 1024 ** 3
+# Прямая загрузка ISO (без экрана dno-tool): после передачи образа Recovery ждём столько секунд, прежде чем
+# считать запуск сделанным (dracut ещё дочитывает последние блоки).
+DIRECT_SETTLE = 15
 # iid ручного сеанса Recovery: префикс и boot_id загрузки.
 MANUAL_PREFIX = "recovery-"
 INSPECT_TTL = 30 * 60
@@ -1028,10 +1031,11 @@ class PartitionService:
         session = self.agents.ready(run.iid)
         if not session or session.link is not connection:
             raise RemoteError("Сеанс Recovery завершён")
+        screen = run.body.get("screen", True) is not False
         status = connection.run_script(["agent-status"], timeout=10)
         if not status.get("screen_tls"):
             raise RemoteError("Для экрана без пароля обновите образ DNO Recovery и загрузите его заново")
-        if not status.get("screen_shared_x"):
+        if screen and not status.get("screen_shared_x"):
             # Прежний образ запускает Xvnc в отдельном сетевом пространстве: скрипты post-install
             # Anaconda (chroot) не находят X, их окна и veyon-cli падают.
             self._note(run, result, "Образ Recovery старый: окна сценариев после установки (post-install) "
@@ -1062,6 +1066,7 @@ class PartitionService:
             try:
                 self._state(run, "preparing", "Передача ядра и initrd установщика")
                 source.params["screen_tls"] = True
+                source.params["screen"] = screen
                 # Язык установщика: Recovery прежних версий поле не знает и запускает русский.
                 source.params["lang"] = run.body.get("lang") or "ru_RU"
                 reply = connection.run_script(["live", _encode(source.params)], timeout=600)
@@ -1069,17 +1074,22 @@ class PartitionService:
                 if not reply.get("stages"):
                     progress("Загружена старая версия Recovery без отчётов dracut. Обновите EFI перед следующим запуском")
                 source.progress("Ядро и initrd проверены. Ожидание сети dracut и запроса LiveOS")
-                self._wait_live(run, source, connection.peer, bool(reply.get("stages")))
+                self._wait_live(run, source, connection.peer, bool(reply.get("stages")), screen)
             finally:
                 source.shutdown()
                 thread.join()
+        if not screen:
+            self._state(run, "rebooting", "Установщик загружается с образа: продолжайте на экране хоста")
+            self._install_event(run, "direct")
+            return
         vnc = dict(address=connection.peer, port=SCREEN_PORT, source=SCREEN_SOURCE)
         self._state(run, "rebooting", "VNC установщика отвечает. Открытие экрана")
         result["vnc"] = vnc
         self._install_event(run, "vnc", **vnc)
 
-    def _wait_live(self, run: _Run, source: Any, address: str, stages: bool) -> None:
-        """Отправка последнего блока ещё не означает, что dracut смог подключить LiveOS."""
+    def _wait_live(self, run: _Run, source: Any, address: str, stages: bool, screen: bool = True) -> None:
+        """Отправка последнего блока ещё не означает, что dracut смог подключить LiveOS.
+        Без экрана dno-tool проверить нечем: после передачи образа ждём короткое время и считаем запуск сделанным."""
         start = time.monotonic()
         deadline = start + self.install_window
         notice = start + 30
@@ -1089,6 +1099,12 @@ class PartitionService:
             now = time.monotonic()
             if source.failure:
                 raise RemoteError(source.failure)
+            if source.sent.is_set() and probe is None and not screen:
+                if run.abort.wait(DIRECT_SETTLE):
+                    raise Aborted()
+                if source.failure:
+                    raise RemoteError(source.failure)
+                return
             if source.sent.is_set() and probe is None:
                 deadline = now + self.install_window
                 probe = now
@@ -1445,6 +1461,8 @@ class PartitionService:
         via = body.get("via", "disk")
         if via not in ("disk", "recovery"):
             raise Invalid("Неизвестный способ установки")
+        if not isinstance(body.get("screen", True), bool):
+            raise Invalid("screen - да или нет")
         if via == "recovery":
             # Через DNO Recovery на диск хоста ничего не пишется, образ всегда в памяти: место и «в память» не нужны.
             try:
@@ -1603,10 +1621,13 @@ class PartitionService:
             reply = connection.run_script(["install-boot", _encode({
                 "op": op, "device": device, "uuid": info.uuid, "kernel": installer.kernel,
                 "initrd": installer.initrd, "args": args, "ram": ram,
-                "screen": install_screen_files(run.iid)})], timeout=900)
+                "screen": install_screen_files(run.iid) if body.get("screen", True) else None})], timeout=900)
             self._note(run, result, "Пункт загрузки установщика: %s" % (reply.get("entry") or "готов"))
         finally:
             connection.run_quiet(["unlease", op], timeout=60)
+        if not body.get("screen", True):
+            self._install_direct(run, connection, result, body.get("reboot", True) is not False)
+            return
         network = support.get("network") or {}
         vnc = {"address": str(network.get("address") or ""), "port": SCREEN_PORT, "source": SCREEN_SOURCE}
         result["vnc"] = vnc
@@ -1642,6 +1663,22 @@ class PartitionService:
             raise RemoteError("Экран установщика не ответил за %d мин: посмотрите экран хоста" % (self.install_window // 60))
         self._install_event(run, "vnc", **vnc)
 
+    def _install_direct(self, run: _Run, connection: Any, result: dict[str, Any], reboot: bool) -> None:
+        """Установщик загружается с образа как есть, без экрана dno-tool: дальше человек работает за хостом.
+        Ядро ждать нечего, хост запуск больше не занимает."""
+        if not reboot:
+            self._install_event(run, "ready")
+            self._note(run, result, "Установщик загрузится при следующей перезагрузке хоста")
+            return
+        self._state(run, "rebooting", "Перезагрузка в установщик")
+        if run.abort.wait(self.reboot_check):
+            raise Aborted()
+        if connection.alive():
+            connection.run_script(["reboot"], timeout=60)
+        connection.close()
+        self._install_event(run, "direct")
+        self._note(run, result, "Установщик загружается с образа: продолжайте на экране хоста")
+
     def _install_recovery(self, run: _Run, connection: Any, result: dict[str, Any]) -> None:
         """Установка через DNO Recovery: на диск хоста ничего не пишется. Хост в системе перезагружается в
         Recovery (запись UEFI BootNext), из открытого сеанса - сразу; затем ядро раздаёт ядро, initrd и LiveOS
@@ -1666,8 +1703,9 @@ class PartitionService:
             self._note(run, result, "Хост уже в DNO Recovery: перезагрузка не нужна")
         self._recovery_iso(run, connection, result)
         self._note(run, result, "Установщик %s запущен в памяти хоста" % (info.label or info.name))
-        with self._lock:
-            self._installers[run.iid] = dict(result["vnc"])
+        if "vnc" in result:
+            with self._lock:
+                self._installers[run.iid] = dict(result["vnc"])
 
     def _write_iso(self, run: _Run, connection: CloneConnection, op: str, device: str, info: Any) -> None:
         """Образ потоком в раздел; SHA-256 потока ядра сверяется с тем, что записал хост."""

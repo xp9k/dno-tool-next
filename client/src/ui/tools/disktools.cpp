@@ -121,24 +121,21 @@ DiskToolsDialog::DiskToolsDialog(CoreConnection *connection, const QJsonArray &t
     m_bottom = new QHBoxLayout;
     m_chooserStatus = new QLabel(QStringLiteral("Выберите вариант и нажмите «Далее»"));
     m_bottom->addWidget(m_chooserStatus, 1);
-    // «В начало» - к выбору инструмента с любого шага мастера.
-    m_home = new QPushButton(icons::icon(QStringLiteral("menu_home")), QStringLiteral("В начало"));
-    m_home->setProperty("dnoIconKey", QStringLiteral("menu_home"));
-    m_home->setToolTip(QStringLiteral("Вернуться к выбору инструмента"));
-    m_home->setAutoDefault(false);
-    m_bottom->addWidget(m_home);
     m_back = new QPushButton(QStringLiteral("< Назад"));
     m_next = new QPushButton(QStringLiteral("Далее >"));
     m_next->setDefault(true);
-    m_close = new QPushButton(QStringLiteral("Закрыть"));
+    // «Домой» - к выбору инструмента с любого шага; окно закрывают Esc и крестик заголовка.
+    m_home = new QPushButton(icons::icon(QStringLiteral("menu_home")), QStringLiteral("Домой"));
+    m_home->setProperty("dnoIconKey", QStringLiteral("menu_home"));
+    m_home->setToolTip(QStringLiteral("Вернуться к выбору инструмента"));
+    m_home->setAutoDefault(false);
     m_bottom->addWidget(m_back);
     m_bottom->addWidget(m_next);
-    m_bottom->addWidget(m_close);
+    m_bottom->addWidget(m_home);
     layout->addLayout(m_bottom);
     connect(m_home, &QPushButton::clicked, this, [this] { showChooser(); });
     connect(m_back, &QPushButton::clicked, this, &DiskToolsDialog::goBack);
     connect(m_next, &QPushButton::clicked, this, &DiskToolsDialog::goNext);
-    connect(m_close, &QPushButton::clicked, this, &DiskToolsDialog::reject);
 
     m_settings = new QSettings(ViewState::fileName(), configfile::settingsFormat(), this);
     m_settings->beginGroup(QStringLiteral("disk_tools"));
@@ -347,7 +344,7 @@ QDialog *DiskToolsDialog::openTool(int tool)
     // Заголовок окна - заголовок инструмента (у мастера в нём шаг).
     setWindowTitle(dialog->windowTitle());
     connect(dialog, &QWidget::windowTitleChanged, this, &QWidget::setWindowTitle);
-    // «Закрыть» и Esc инструмента закрывают всё окно (вопросы инструмент уже задал).
+    // Esc инструмента закрывает всё окно (вопросы инструмент уже задал).
     connect(dialog, &QDialog::finished, this, &DiskToolsDialog::toolFinished);
     m_stack->setCurrentWidget(dialog);
     dialog->show();
@@ -420,8 +417,9 @@ void DiskToolsDialog::goBack()
 
 void DiskToolsDialog::syncNavigation()
 {
-    // «В начало» - у мастера клонирования: у остальных инструментов к выбору ведёт «Назад».
-    m_home->setVisible(clone() != nullptr);
+    // «Домой» есть у каждого открытого инструмента; на странице выбора её нет.
+    m_home->setVisible(m_tool != nullptr);
+    m_home->setEnabled(true);
     if (CloneWizardDialog *wizard = clone()) {
         // Кнопки мастера скрыты, их состояние повторяют общие.
         const int page = wizard->currentPage();
@@ -429,39 +427,36 @@ void DiskToolsDialog::syncNavigation()
         m_next->setVisible(page != CloneWizardDialog::RunPage);
         m_next->setText(wizard->nextButton()->text());
         m_next->setEnabled(wizard->nextButton()->isEnabled());
-        m_close->setVisible(wizard->closeAllowed());
         m_home->setEnabled(!wizard->isRunning());
     } else if (RecoveryInstallDialog *tool = recoveryInstall()) {
         m_back->setEnabled(!tool->isRunning());
+        m_home->setEnabled(!tool->isRunning());
         m_next->hide();
-        m_close->show();
     } else if (PartitionEditorDialog *editor = partitionEditor()) {
         // Во время операции с разметкой к выбору не вернуться: окно редактора держит её ход.
         m_back->setEnabled(!editor->isRunning());
+        m_home->setEnabled(!editor->isRunning());
         m_next->hide();
-        m_close->show();
     } else if (RemoteInstallDialog *tool = install()) {
         // Во время установки назад не вернуться: окно держит её ход.
         m_back->setEnabled(!tool->isRunning());
+        m_home->setEnabled(!tool->isRunning());
         m_next->setVisible(tool->currentPage() == RemoteInstallDialog::PreparePage);
         m_next->setText(QStringLiteral("Далее >"));
         m_next->setEnabled(tool->canGoNext());
-        m_close->show();
     } else if (EfiBootDialog *efi = efiBoot()) {
         // Во время изменения записей к выбору не вернуться: окно держит ход операции.
         m_back->setEnabled(!efi->isRunning());
+        m_home->setEnabled(!efi->isRunning());
         m_next->hide();
-        m_close->show();
     } else if (m_tool) {
         m_back->setEnabled(true);
         m_next->hide();
-        m_close->show();
     } else {
         m_back->setEnabled(false);
         m_next->show();
         m_next->setText(QStringLiteral("Далее >"));
         m_next->setEnabled(selectedTool() != NoTool);
-        m_close->show();
     }
 }
 

@@ -162,7 +162,9 @@ def append_archive(files: dict[str, bytes]) -> None:
 
 def prepare(params: dict[str, Any], public_cert: str) -> None:
     """При смене ядра LiveOS скачивает сам dracut, до обращения к целевым дискам."""
-    if params.get("screen_tls") is not True or not public_cert:
+    # screen: false - прямая загрузка ISO: службы экрана dno-tool в initramfs не кладутся.
+    screen = params.get("screen") is not False
+    if screen and (params.get("screen_tls") is not True or not public_cert):
         raise ValueError("Для защищённого экрана обновите программу на сервере")
     progress("Проверка памяти и сети для МОС")
     check_memory(params["size"])
@@ -194,12 +196,15 @@ def prepare(params: dict[str, Any], public_cert: str) -> None:
         "dno-digest": digest.encode(),
         "busybox": Path("/usr/bin/busybox").read_bytes(),
         "dno.crt": params["cert"].encode(),
-        "dno-agent.pem": Path("/agent.pem").read_bytes(),
-        "dno-core.der": base64.b64decode(public_cert, validate=True),
-        "dno-screen.py": host.INSTALL_SCREEN_SOURCE.encode(),
-        "dno-screen-setup": host.INSTALL_SCREEN_SETUP.encode("ascii"),
         "dno-fix.sh": (host.INSTALL_NETWORK_FIX + 'install_network_fix "$1"\n').encode("ascii"),
     }
+    if screen:
+        files.update({
+            "dno-agent.pem": Path("/agent.pem").read_bytes(),
+            "dno-core.der": base64.b64decode(public_cert, validate=True),
+            "dno-screen.py": host.INSTALL_SCREEN_SOURCE.encode(),
+            "dno-screen-setup": host.INSTALL_SCREEN_SETUP.encode("ascii"),
+        })
     for root in ("lib", "var/lib"):
         hooks = root + "/dracut/hooks/"
         files[hooks + "pre-udev/01-dno.sh"] = hook

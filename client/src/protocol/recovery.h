@@ -4,7 +4,7 @@
 #include <QStringList>
 
 namespace recovery {
-enum Command { Status, Install, Rollback, Remove, Pair, Boot, Iso, Connect };
+enum Command { Status, Install, Rollback, Remove, Boot, Iso, Connect };
 inline const QString imageMode = QStringLiteral("recovery");
 inline const QString isoPercent = QStringLiteral("percent");
 inline const QString route = QStringLiteral("/recovery");
@@ -36,6 +36,6 @@ struct Target {
     }
 };
 inline const QStringList commands = {QStringLiteral("recovery_status"), QStringLiteral("recovery_install"),
-    QStringLiteral("recovery_rollback"), QStringLiteral("recovery_remove"), QStringLiteral("recovery_pair"),
+    QStringLiteral("recovery_rollback"), QStringLiteral("recovery_remove"),
     QStringLiteral("agent_enter"), QStringLiteral("recovery_iso"), QStringLiteral("recovery_connect")};
 }

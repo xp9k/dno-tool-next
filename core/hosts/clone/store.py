@@ -114,22 +114,28 @@ class ImageStore:
             except OSError:
                 item["file_size"] = 0
             if isinstance(data, str):
-                item.update(error=data, created="", source={}, partitions=[], bytes=0)
+                item.update(error=data, created="", source={}, partitions=[], disks=[], bytes=0)
             else:
                 parts = []
+                disks = []
                 for disk in data.get("disks") or []:
+                    if any(p.get("stream") for p in disk.get("partitions") or []):
+                        disks.append({"path": disk.get("path") or "", "size": int(disk.get("size") or 0),
+                                      "model": disk.get("model") or "", "table": disk.get("table") or "",
+                                      "whole": bool(disk.get("whole"))})
                     for part in disk.get("partitions") or []:
                         stream = part.get("stream") or {}
                         if not stream:
                             continue
                         parts.append({"key": part.get("key") or "", "path": part.get("path") or "",
+                                      "disk": disk.get("path") or "",
                                       "fstype": part.get("fstype") or "", "label": part.get("label") or "",
                                       "mount": part.get("fstab_mount") or "", "size": int(part.get("size") or 0),
                                       "used": part.get("used"), "role": part.get("role") or "",
                                       "bytes": int(stream.get("bytes") or 0),
                                       "method": "image" if stream.get("format") == "image" else "file"})
                 item.update(error="", created=data.get("created") or "", source=data.get("source") or {},
-                            partitions=parts, bytes=sum(p["bytes"] for p in parts))
+                            partitions=parts, disks=disks, bytes=sum(p["bytes"] for p in parts))
             out.append(item)
         out.sort(key=lambda i: (i["created"] or "", i["rel"]), reverse=True)
         with self._lock:

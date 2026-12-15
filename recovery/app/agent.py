@@ -137,7 +137,7 @@ def ask_core(kind: str, data: dict[str, Any], timeout: float = 120, cancel: Any 
     """Запрос консоли к ядру. Ответ приходит командой store-reply с тем же номером."""
     global request
     if not connected.is_set():
-        raise ValueError("Нет связи с сервером. Подключитесь (F3) и повторите")
+        raise ValueError("Нет связи с сервером. Дождитесь подключения Recovery к серверу")
     identifier = os.urandom(8).hex()
     with answered:
         request = dict(data, id=identifier, kind=kind)
@@ -177,7 +177,7 @@ def tls_context(cert: str, listen: bool = False) -> ssl.SSLContext:
 
 
 def open_channel(cfg: dict[str, Any], cancel: threading.Event, deadline: float) -> socket.socket:
-    """Прямой вход только от адреса из профиля. F3 меняет направление TCP."""
+    """Прямой вход только от адреса из профиля."""
     if not cfg.get("listen"):
         return socket.create_connection((cfg["peer"], cfg["port"]), timeout=8)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
@@ -208,7 +208,7 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
         return
     last = time.monotonic()
     previous: dict[str, Any] = {}
-    # Набор ядра по профилю (ручной запуск, F3): повторяется, пока ядро не ответит. quiet - второй канал
+    # Набор ядра по профилю (ручной запуск): повторяется, пока ядро не ответит. quiet - второй канал
     # (приём прямого подключения ядра рядом с набором): строку состояния он меняет только на связи.
     persistent = bool(cfg.get("persistent"))
     quiet = bool(cfg.get("quiet"))
@@ -291,13 +291,12 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                 elif persistent:
                     status = f"Нет связи с сервером {where}, повтор через {delay} с"
                 else:
-                    status = "Нет связи. Повтор или F3"
+                    status = "Нет связи с сервером. Повтор"
             # Повторы набора не засоряют журнал: пишется первая ошибка и каждая двадцатая.
             if not quiet and (attempts == 1 or attempts % 20 == 0 or refused):
-                record(f"Нет связи с сервером {where}: {error}" if persistent else "Нет связи. Повтор или F3: " + str(error))
+                record(f"Нет связи с сервером {where}: {error}" if persistent else "Нет связи с сервером: " + str(error))
             if not automatic and not previous and not cfg.get("listen") and not persistent:
-                # После ошибки первого ввода можно снова вызвать F3 без перезагрузки.
-                status = "Нет связи. F4 журнал, F3 повтор"
+                status = "Нет связи. F4 журнал"
                 return
             if automatic and time.monotonic() - last > 1800 and not lock.locked() and not host.lease_holder():
                 shutdown.set()

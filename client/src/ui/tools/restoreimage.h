@@ -77,6 +77,8 @@ public:
     PartitionBarWidget *beforeBar() const { return m_before; }
     PartitionBarWidget *afterBar() const { return m_after; }
     QComboBox *methodBox() const { return m_method; }
+    // Что делать с лишним местом, если диск назначения больше диска образа (keep, last, spread).
+    QComboBox *alignBox() const { return m_align; }
     QCheckBox *rebootBox() const { return m_reboot; }
     QPushButton *restoreButton() const { return m_restore; }
     HintLabel *hint() const { return m_hint; }
@@ -117,6 +119,7 @@ private:
     PartitionBarWidget *m_after = nullptr;
     QLabel *m_targetText = nullptr;
     QComboBox *m_method = nullptr;
+    QComboBox *m_align = nullptr;
     QCheckBox *m_reboot = nullptr;
     HintLabel *m_hint = nullptr;
     QPushButton *m_restore = nullptr;

@@ -310,8 +310,11 @@ class CloneService:
             return None
         if (not isinstance(disk, dict) or not isinstance(disk.get("image"), str) or not disk["image"]
                 or not isinstance(disk.get("target"), str) or not disk["target"]):
-            raise Invalid("disk - объект {image, target}: диск образа и диск цели")
-        return {"image": disk["image"], "target": disk["target"]}
+            raise Invalid("disk - объект {image, target, align?}: диск образа, диск цели и выравнивание")
+        align = disk.get("align", "keep")
+        if align not in planner.ALIGN_MODES:
+            raise Invalid("align - " + ", ".join(planner.ALIGN_MODES))
+        return {"image": disk["image"], "target": disk["target"], "align": align}
 
     def plan(self, body: dict[str, Any]) -> dict[str, Any]:
         return self._compute(*self._selection(body), disk=self._disk_choice(body))[0]
@@ -339,7 +342,7 @@ class CloneService:
         layouts: dict[str, dict[str, Any]] = {}
         if disk is not None:
             rows, layouts[targets[0]] = planner.plan_disk(sources, source_inspect, inspects[targets[0]],
-                                                          disk["image"], disk["target"])
+                                                          disk["image"], disk["target"], disk["align"])
             plans = {targets[0]: rows}
         else:
             plans = planner.plan_all(sources, inspects, pins, allow_reboot)

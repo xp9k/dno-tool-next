@@ -12,6 +12,11 @@ from console import Back, Console
 from core.hosts.partitions import model
 
 
+# Диск назначения больше диска образа не меньше чем на столько байт: предлагается выравнивание.
+ALIGN_MIN = 256 * 1024 * 1024
+ALIGN_CHOICES = (("keep", "Оставить свободным: разделы как в образе, место в конце диска не используется"),
+                 ("last", "Растянуть последний раздел до конца диска"),
+                 ("spread", "Распределить место между разделами данных пропорционально их размеру"))
 # Назначение раздела образа, когда точки подключения нет.
 ROLE_TEXT = {"system": "системный раздел", "efi": "раздел EFI", "boot": "раздел загрузки", "swap": "подкачка"}
 
@@ -232,16 +237,13 @@ class ImageMenu(Console):
             self.screen.timeout(1000)
 
     def offline(self, section: str, why: str) -> None:
-        """Связи с ядром нет: что делать (Recovery подключается сам, F3 - другой адрес)."""
-        answer = self.dialog("Нет связи с сервером", [
+        """Связи с ядром нет: Recovery подключается сам, оператору остаётся проверить сеть."""
+        self.dialog("Нет связи с сервером", [
             why,
             f"Recovery подключается к серверу сам по адресу из профиля. Сейчас: {agent.status}.",
-            "Проверьте сеть (F2) и что сервер включён. "
-            "Другой адрес можно указать в «Подключение к серверу» (F3).",
+            "Проверьте сеть (F2) и что сервер включён.",
             "Когда связь появится (вверху экрана «Сервер на связи»), откройте этот пункт снова."],
-            ("Назад", "Подключиться (F3)"), section=section)
-        if answer == 1:
-            self.pair()
+            ("Назад",), section=section)
 
     def install_network(self) -> None:
         """Установка системы с ISO из хранилища сервера: установщик загружается в память по сети."""
@@ -293,16 +295,24 @@ class ImageMenu(Console):
             lang = self.choose("Язык установщика", ["Русский", "English"], section=section)
             if lang < 0:
                 continue
+            mode = self.choose("Как загрузить установщик?", [
+                "Установщик с экраном на сервере (VNC): установку ведёт оператор в программе",
+                "Прямая загрузка ISO: установку ведёт человек за этим компьютером"], section=section)
+            if mode < 0:
+                continue
+            screen = mode == 0
             if self.dialog("Установить систему?", [
                     f"Образ: {item.get('label') or item.get('name')} ({item.get('iso')})",
                     "Recovery загрузит установщик в память по сети и передаст ему управление (kexec).",
                     "Диски не меняются, пока в установщике не выбрано, куда ставить систему.",
-                    "Экран установщика открывается на сервере: окно «Установка с ISO» этого компьютера "
-                    "или кнопка экрана в редакторе разделов."],
+                    *(["Экран установщика открывается на сервере: окно «Установка с ISO» этого компьютера "
+                       "или кнопка экрана в редакторе разделов."] if screen else
+                      ["Установщик запускается как с обычного ISO, без экрана на сервере: продолжайте установку "
+                       "на экране этого компьютера."])],
                     ("Отмена", "Установить"), section=section) != 1:
                 continue
             reply = self.core(section, "Запуск установки...", "install", iso=item["iso"],
-                              lang="ru_RU" if lang == 0 else "en_US")
+                              lang="ru_RU" if lang == 0 else "en_US", screen=screen)
             self.install_wait(section, str(reply.get("id") or ""), item.get("label") or item.get("name") or "")
             return
 
@@ -453,8 +463,16 @@ class ImageMenu(Console):
             marked: list[bool] = [True] * len(parts)
             disks: list[dict[str, Any]] | None = None
             while True:
+                whole: dict[str, Any] | None = None
                 if len(parts) == 1:
                     chosen = parts
+                elif item.get("disks"):
+                    # Дерево, как при сохранении: диск и его разделы. Отмеченный целиком диск образа можно
+                    # восстановить диском целиком.
+                    tree = self.pick_tree(item, parts, section)
+                    if tree is None:
+                        break
+                    chosen, whole = tree
                 else:
                     picked = self.checklist(f"Шаг 2 из 3. Что восстановить из {item['name']}? Пробел - отметить "
                                             "или снять отметку, Enter - дальше", [image_part_text(p) for p in parts],
@@ -465,12 +483,124 @@ class ImageMenu(Console):
                     chosen = [parts[n] for n in picked]
                 if disks is None:
                     disks = self.local_disks()
+                if whole is not None:
+                    how = self.choose(f"Диск {whole['path']} отмечен целиком. Как его восстановить?", [
+                        "Диском целиком: на диск этого компьютера, с новой таблицей разделов",
+                        "Только разделы: по одному, на выбранные места"], section=section)
+                    if how < 0:
+                        continue
+                    if how == 0:
+                        if self.restore_whole(item, whole, disks):
+                            return
+                        continue
                 done = (self.restore_target(item, chosen[0], disks) if len(chosen) == 1
                         else self.restore_many(item, chosen, disks))
                 if done:
                     return
                 if len(parts) == 1:
                     break
+
+    def pick_tree(self, item: dict[str, Any], parts: list[dict[str, Any]],
+                  section: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None] | None:
+        """Шаг 2: дерево «диск образа - разделы». Ответ - отмеченные разделы и диск образа, если отмечен целиком
+        только он (и образ хранит диск целиком); None - Esc."""
+        meta = {d["path"]: d for d in item.get("disks") or []}
+        members: dict[str, list[dict[str, Any]]] = {}
+        for part in parts:
+            members.setdefault(part.get("disk") or "", []).append(part)
+        paths = list(members)
+        groups = []
+        for path in paths:
+            disk = meta.get(path) or {}
+            head = f"{path or 'диск неизвестен'}   {model.size_text(disk.get('size') or 0)}   " \
+                   f"{disk.get('model') or ''}".rstrip()
+            if disk.get("whole"):
+                head += "   (можно восстановить целиком)"
+            groups.append((head, [dict(text=image_part_text(p), enabled=True, reason="") for p in members[path]]))
+
+        def volume(marked: set[tuple[int, int]]) -> str:
+            size = sum(int(members[paths[g]][i].get("bytes") or 0) for g, i in marked)
+            return f"Отмечено разделов: {len(marked)}, в образе {model.size_text(size)}"
+
+        marked = self.tree_checklist(f"Шаг 2 из 3. Что восстановить из {item['name']}? Пробел на диске отмечает его "
+                                     "целиком, на разделе - один раздел", groups, section=section, total=volume)
+        if marked is None:
+            return None
+        chosen = [members[paths[g]][i] for g, i in sorted(marked)]
+        used = {g for g, _ in marked}
+        if len(used) == 1:
+            g = next(iter(used))
+            if len(marked) == len(members[paths[g]]) and (meta.get(paths[g]) or {}).get("whole"):
+                return chosen, meta[paths[g]]
+        return chosen, None
+
+    def restore_whole(self, item: dict[str, Any], image_disk: dict[str, Any], disks: list[dict[str, Any]]) -> bool:
+        """Диск образа целиком на диск этого компьютера: диск, выравнивание, план, подтверждение, запуск.
+        False - вернуться к выбору разделов."""
+        section = "Восстановление из образа"
+        if not disks:
+            self.dialog("Нет дисков", ["Диски этого компьютера не найдены."], section=section)
+            return False
+        size = int(image_disk.get("size") or 0)
+        labels = [f"{d['path']}   {model.size_text(d.get('size') or 0)}   {d.get('model') or ''}".rstrip()
+                  + ("   (меньше диска образа)" if int(d.get("size") or 0) < size else "") for d in disks]
+        start = 0
+        while True:
+            n = self.choose(f"Шаг 3 из 3. На какой диск восстановить {image_disk['path']} "
+                            f"({model.size_text(size)}) образа? Все данные диска будут удалены", labels,
+                            section=section, start=start)
+            if n < 0:
+                return False
+            start = n
+            target = disks[n]
+            align = "keep"
+            if int(target.get("size") or 0) >= size + ALIGN_MIN:
+                extra = int(target.get("size") or 0) - size
+                a = self.choose(f"Диск {target['path']} больше диска образа на {model.size_text(extra)}. "
+                                "Что сделать с лишним местом?", [text for _, text in ALIGN_CHOICES], section=section)
+                if a < 0:
+                    continue
+                align = ALIGN_CHOICES[a][0]
+            disk = dict(image=image_disk["path"], target=target["path"], align=align)
+            plan = self.core(section, "Проверка диска...", "plan", image=item["image"], disk=disk)
+            if not plan.get("active"):
+                self.dialog("Этот диск нельзя восстановить", [plan.get("reason") or "Диск не подходит", *[
+                    f"Внимание: {w}" for w in (plan.get("disk") or {}).get("warnings") or []]], section=section)
+                continue
+            if self.confirm_whole(item, image_disk, target, plan, disks):
+                break
+        rows = plan["rows"]
+        shown = {p["key"]: p for p in item["partitions"]}
+        self.start_job("restore", section, [dict(key=r["key"], title=f"{what_short(shown.get(r['key']) or {'path': r['key']})}"
+                                                 f"  ->  {short_device(target['path'])}", total=int(r.get("total") or 0))
+                                            for r in rows])
+        reply = self.core(section, "Запуск восстановления...", "restore", image=item["image"], disk=disk,
+                          plan_hash=plan.get("plan_hash"))
+        agent.record(f"Восстановление диска {image_disk['path']} из образа {item['name']} на {target['path']}")
+        self.job.update(done=reply["id"] + ":done", total=int(reply.get("total") or plan.get("total") or 0),
+                        name=item["name"])
+        self.job_progress()
+        return True
+
+    def confirm_whole(self, item: dict[str, Any], image_disk: dict[str, Any], target: dict[str, Any],
+                      plan: dict[str, Any], disks: list[dict[str, Any]]) -> bool:
+        info = plan.get("disk") or {}
+        lines = [f"Что:   диск {image_disk['path']} образа целиком, {info.get('table') or image_disk.get('table')}",
+                 f"Из:    образ {item['name']}, {created_text(item.get('created') or '')}, "
+                 f"{item.get('host') or 'компьютер неизвестен'}",
+                 f"Куда:  диск {target['path']}, {model.size_text(target.get('size') or 0)} {target.get('model') or ''}".rstrip(),
+                 "", "Новая разметка:"]
+        for entry in sorted(info.get("layout") or [], key=lambda e: e["start"]):
+            what = entry.get("fstype") or ("без данных" if not entry.get("key") else "раздел")
+            label = f" «{entry['label']}»" if entry.get("label") else ""
+            lines.append(f"    {entry['number']:>2}  {model.size_text(entry['size']):>10}  {what}{label}")
+        if plan.get("total"):
+            lines += ["", f"Передать по сети: {model.size_text(int(plan['total']))}"]
+        lines += ["", "Внимание: все разделы и данные диска " + target["path"] + " будут удалены"]
+        lines += [f"Внимание: {w}" for w in info.get("warnings") or []]
+        lines += ["", "Не выключайте компьютер и не отключайте сеть до конца восстановления."]
+        return self.dialog("Проверьте и подтвердите восстановление диска", lines, ("Отмена", "Восстановить"),
+                           section="Восстановление из образа") == 1
 
     def pick_choice(self, what: str, choices: list[dict[str, Any]], recommended: str, section: str,
                     disks: list[dict[str, Any]], others: dict[str, str] | None = None) -> dict[str, Any] | None:

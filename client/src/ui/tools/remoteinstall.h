@@ -69,6 +69,8 @@ public:
     QLabel *status() const { return m_status; }
     QLineEdit *isoEdit() const { return m_isoPath; }
     QComboBox *languageBox() const { return m_lang; }
+    // Загрузка установщика: с экраном dno-tool (VNC, данные true) или прямо с ISO (false).
+    QComboBox *screenBox() const { return m_screen; }
     QCheckBox *rebootBox() const { return m_reboot; }
     QCheckBox *ramBox() const { return m_ram; }
     // Способ запуска установщика: disk (раздел на диске хоста, GRUB) или recovery (DNO Recovery по сети).
@@ -176,6 +178,7 @@ private:
     PartitionBarWidget *m_bars = nullptr;
     QTreeWidget *m_targets = nullptr;
     QComboBox *m_lang = nullptr;
+    QComboBox *m_screen = nullptr;
     QCheckBox *m_reboot = nullptr;
     QCheckBox *m_ram = nullptr;
     QComboBox *m_via = nullptr;

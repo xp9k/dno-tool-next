@@ -31,6 +31,8 @@ failed() {
 
 # Службы экрана (Xvnc на локальном сокете и TLS на 8811) - общий скрипт с установкой с раздела хоста.
 setup_screen() {
+    # Прямая загрузка ISO: службы экрана в initramfs не передавались.
+    [ -x /dno-screen-setup ] || return 0
     /dno-screen-setup
 }
 
