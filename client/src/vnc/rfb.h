@@ -7,7 +7,8 @@
 // псевдокодирования DesktopSize, ExtendedDesktopSize (раскладка мониторов),
 // RichCursor, PointerPos, LastRect, уровни сжатия и качества JPEG, Extended
 // Clipboard (текст UTF-8) и уменьшенный кадр от kmsvnc для «живого» клиента
-// (расширение миниатюр версии 3 и выше). Классический обмен текстом
+// (расширение миниатюр версии 3 и выше), файлы через буфер обмена kmsvnc (0x444E4F46,
+// сообщение 0xC5 в обе стороны, clipfiles.*). Классический обмен текстом
 // (ServerCutText/ClientCutText) остаётся для серверов без Extended Clipboard.
 //
 // Вход: None и классический VNC Auth (первые 8 байт пароля UTF-8). Транспорт не
@@ -44,6 +45,13 @@ constexpr qint32 EncQualityLevel0 = -32;
 constexpr qint32 EncServerScaling = 0x444E4F4C;
 constexpr int ServerScalingVersion = 3;
 constexpr quint8 ThumbnailMessage = 0xC4;
+// Файлы через буфер обмена kmsvnc: псевдокодировка и сообщение в обе стороны
+// (u8 тип, u8 вид, u16 0, u32 длина, данные). Вид 1 - JSON, 2 - u32 номер передачи и байты.
+constexpr qint32 EncFiles = 0x444E4F46;
+constexpr quint8 FilesMessage = 0xC5;
+constexpr quint8 FilesJson = 1;
+constexpr quint8 FilesData = 2;
+constexpr quint32 MaxFilesMessageBytes = 4 * 1024 * 1024;
 // Сообщение Veyon Server в потоке (окно через туннель ядра к Veyon): длина u32 и данные
 // (VariantArrayMessage: QUuid функции, qint32 команда, QVariantMap аргументов в QDataStream Qt_5_5).
 constexpr quint8 VeyonFeatureMessage = 41;
@@ -129,6 +137,8 @@ struct Event {
         ClipboardText,  // text
         ExtClipboard,   // flags, data
         VeyonMessage,   // data - тело сообщения Veyon Server (parseVeyonFeature)
+        FilesJson,      // data - JSON сообщения о файлах kmsvnc
+        FilesData,      // flags - номер передачи, data - байты файла
     };
     Type type = UpdateDone;
     int x = 0;
@@ -173,6 +183,9 @@ QByteArray msgPointer(int mask, int x, int y);
 // Классический ClientCutText: Latin-1, иначе UTF-8 (так понимают многие серверы).
 QByteArray msgClientCutText(const QString &text);
 QByteArray msgExtClipboard(quint32 flags, const QByteArray &payload = {});
+// Сообщения о файлах для kmsvnc (только после его hello: чужой сервер закрыл бы соединение).
+QByteArray msgFilesJson(const QByteArray &json);
+QByteArray msgFilesData(quint32 transfer, const QByteArray &data);
 // Возможности клиента: только текст, все действия.
 QByteArray extClipboardCaps();
 // Provide: zlib-поток с длиной и текстом UTF-8 (CRLF, завершающий ноль).
@@ -194,7 +207,9 @@ QByteArray desEncryptBlock(const QByteArray &key, const QByteArray &block);
 // quality: уровень JPEG 0-9 для Tight; меньше 0 - Tight без потерь (без JPEG).
 // serverScaling: объявить «живого» клиента kmsvnc; чужой сервер и kmsvnc до 0.0.6-12
 // псевдокодировку игнорируют, новый отвечает подтверждением (ScalingInfo).
-QList<qint32> defaultEncodings(int compressLevel, bool cursorShape, Codec codec, int quality, bool serverScaling);
+// files: файлы через буфер обмена kmsvnc (EncFiles); kmsvnc отвечает сообщением hello.
+QList<qint32> defaultEncodings(int compressLevel, bool cursorShape, Codec codec, int quality, bool serverScaling,
+                               bool files = false);
 
 // Обмен Extended Clipboard: что сервер умеет и что отвечать на его сообщения.
 class ExtClipboardState

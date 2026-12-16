@@ -141,7 +141,7 @@ def _read_fallback(value: Any, default: Any) -> Any:
 # Серверы VNC, которые ставит мастер настройки.
 VNC_SERVERS = ("kmsvnc", "x11vnc", "krfb")
 # Версия пакета kmsvnc для подписи в списке серверов (пакет ставит мастер, этап E).
-KMSVNC_VERSION = "0.0.6-15"
+KMSVNC_VERSION = "0.0.6-16"
 
 ChangeListener = Callable[[str, dict[str, Any]], None]
 _MISSING = object()

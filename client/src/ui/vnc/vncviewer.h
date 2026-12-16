@@ -5,7 +5,10 @@
 // Для хостов с x11vnc, kmsvnc и KRFB. Возможности:
 // - просмотр и управление (переключается на лету);
 // - выбор монитора: раскладка от сервера (ExtendedDesktopSize) или по SSH через ядро;
-// - буфер обмена в обе стороны (Extended Clipboard UTF-8, иначе классический);
+// - буфер обмена в обе стороны (Extended Clipboard UTF-8, иначе классический), с kmsvnc
+//   и файлы с папками: скопированное на хосте окно забирает само, скопированное здесь
+//   передаёт на хост по вставке в окне (Ctrl+V, Shift+Insert) или перетаскиванием;
+//   ход - плашкой TransferToast на передачу;
 // - масштаб «вписать в окно» или исходный размер с прокруткой, полный экран;
 // - панель управления открывается по щелчку на перемещаемый язычок и сама прячется,
 //   как в окне Veyon (VncControlPanel);
@@ -33,6 +36,7 @@
 #include <QSize>
 #include <QWidget>
 
+#include <functional>
 #include <optional>
 
 class QLabel;
@@ -42,6 +46,7 @@ class QTimer;
 namespace dno {
 
 class CoreConnection;
+class TransferToast;
 class VncControlPanel;
 
 
@@ -65,6 +70,11 @@ public:
     // Отпустить нажатые клавиши и кнопки (потеря фокуса, смена режима).
     void releaseInput();
     void sendCombo(const QList<quint32> &keysyms);
+    // Вставка на хосте (Ctrl+V или Shift+Insert): удерживаемый модификатор повторно не нажимается.
+    void sendPaste(bool shiftInsert);
+    // Ctrl+V или Shift+Insert в окне: true - нажатие забрано (вставка будет после передачи файлов),
+    // отпускание этой клавиши хосту тоже не уходит.
+    std::function<bool(bool shiftInsert)> pasteInterceptor;
 
     bool fit = true;
     bool viewOnly = false;
@@ -103,6 +113,7 @@ private:
     void sendMouse(QMouseEvent *event);
 
     QPointer<vnc::VncViewerWorker> m_worker;
+    QList<quint32> m_swallowed;
     QRect m_screen;
     int m_buttons = 0;
     std::optional<QPoint> m_lastPoint;
@@ -162,6 +173,18 @@ public:
     QLabel *noticeLabel() const { return m_notice; }
     static constexpr int NoticeMs = 5000;
     static constexpr int NoticeBusyMs = 30'000;
+    // Файлы с хоста больше этого окно не копирует само: плашка с кнопкой «Скопировать».
+    static constexpr qint64 AutoFetchBytes = 512LL * 1024 * 1024;
+    // Плашки передач (для тестов): видимые, в порядке появления.
+    QList<TransferToast *> transferToasts() const;
+    // Ctrl+V или Shift+Insert в окне: файлы буфера этого компьютера, которых ещё нет на хосте,
+    // уходят на хост, затем вставка выполняется там. false - файлов для передачи нет, нажатие
+    // уходит хосту как обычно. Сами по себе (открытие окна, переход в него) файлы не передаются.
+    bool pasteLocalFiles(bool shiftInsert);
+    // Файлы, перетащенные в окно: уходят в буфер обмена хоста (вставлять там вручную).
+    // Пусто - можно; иначе причина, по которой нельзя.
+    QString dropRefusal() const;
+    void dropFiles(const QStringList &files);
 
 signals:
     // Функция Veyon из кнопки «Veyon» панели; запускает главное окно.
@@ -170,6 +193,9 @@ signals:
 protected:
     void changeEvent(QEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dragMoveEvent(QDragMoveEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private:
     QVariant stored(const QString &key, const QVariant &fallback = {}) const;
@@ -208,6 +234,17 @@ private:
     void onScreenSelected(const QRect &rect);
     void onRemoteClipboard(const QString &text);
     void sendLocalClipboard(bool force);
+    void onLocalClipboardChanged();
+    void onFilesAvailable(bool available);
+    void onFilesOffered(const vnc::FilesOffer &offer);
+    void onTransferChanged(const vnc::TransferStatus &status);
+    void startFetch(const vnc::FilesOffer &offer);
+    void setClipboardFiles(const QStringList &paths);
+    void abortTransfers(const QString &reason);
+    TransferToast *toastFor(int id);
+    void startPush(const QStringList &files);
+    std::optional<bool> m_pasteAfterPush;  // вставить после передачи: Shift+Insert или Ctrl+V
+    void placeToasts();
     void saveScreenshot();
 
     CoreConnection *m_connection;
@@ -247,6 +284,19 @@ private:
     QString m_screenKey;
     QString m_lastRemoteClip;
     QString m_lastSentClip;
+    // Файлы через буфер обмена: kmsvnc с сеансом пользователя, текущие передачи и плашки.
+    bool m_filesAvailable = false;
+    int m_nextTransfer = 1;
+    int m_pushId = 0;
+    int m_fetchId = 0;
+    std::optional<vnc::FilesOffer> m_offer;
+    // Файлы буфера этого компьютера, уже переданные на хост, и положенные окном с хоста:
+    // повторно на хост они не уходят.
+    QStringList m_pushedFiles;
+    QStringList m_ownFiles;
+    QHash<int, QPointer<TransferToast>> m_toasts;
+    QPointer<TransferToast> m_offerToast;
+    QList<QPointer<TransferToast>> m_toastOrder;
     bool m_clipboard = true;
     bool m_closing = false;
     bool m_lowColor = false;

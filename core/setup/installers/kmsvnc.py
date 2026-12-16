@@ -18,9 +18,9 @@ from core.setup.installers.system_vnc import (
 from core.setup.templates import _KMSVNC_SERVICE_TEMPLATE
 
 RPM = BundledRpm(
-    file_name="kmsvnc-0.0.6-15.20240625git190db24.dno-rosa2021.1.x86_64.rpm",
-    sha256="90442c49ea07c2c827714cbc09a5bb2659056731e56134dcfc3ba8b2a2a934a6",
-    evr="0.0.6-15.20240625git190db24.dno",
+    file_name="kmsvnc-0.0.6-16.20240625git190db24.dno-rosa2021.1.x86_64.rpm",
+    sha256="72dc6624d6f7aa8e1e0e911d3842d66564cf72d32e2a555478d885962863f0d3",
+    evr="0.0.6-16.20240625git190db24.dno",
 )
 RPM_ARCH = "x86_64"
 # Старшая версия символов glibc в программе (objdump -T): пакет собран

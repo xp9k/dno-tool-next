@@ -188,6 +188,25 @@ void VncViewerWorker::sendClipboard(const QString &text)
     enqueue({Kind::Clipboard, {}, text, 0});
 }
 
+void VncViewerWorker::pushFiles(int id, const QStringList &paths)
+{
+    OutItem item{Kind::PushFiles, {}, {}, id};
+    item.paths = paths;
+    enqueue(std::move(item));
+}
+
+void VncViewerWorker::fetchFiles(int id, quint32 offer)
+{
+    OutItem item{Kind::FetchFiles, {}, {}, id};
+    item.offer = offer;
+    enqueue(std::move(item));
+}
+
+void VncViewerWorker::cancelTransfer(int id)
+{
+    enqueue({Kind::CancelTransfer, {}, {}, id});
+}
+
 void VncViewerWorker::setCursorShape(bool enabled)
 {
     enqueue({Kind::CursorShape, {}, {}, enabled ? 1 : 0});
@@ -226,7 +245,7 @@ void VncViewerWorker::requestFullUpdate()
 
 QList<qint32> VncViewerWorker::encodings() const
 {
-    return defaultEncodings(6, m_cursorShape, m_codec, m_jpeg ? m_quality : -1, true);
+    return defaultEncodings(6, m_cursorShape, m_codec, m_jpeg ? m_quality : -1, true, true);
 }
 
 // --- Поток соединения -------------------------------------------------------------------
@@ -234,6 +253,10 @@ QList<qint32> VncViewerWorker::encodings() const
 void VncViewerWorker::run()
 {
     m_clock.start();
+    m_files.send = [this](const QByteArray &data) { write(data); };
+    m_files.progress = [this](const TransferStatus &status) { emit transferChanged(status); };
+    m_files.offered = [this](const FilesOffer &offer) { emit filesOffered(offer); };
+    m_files.availability = [this](bool available, const QString &user) { emit filesAvailable(available, user); };
     m_connectTimer = new QTimer(this);
     m_connectTimer->setSingleShot(true);
     m_handshakeTimer = new QTimer(this);
@@ -304,6 +327,9 @@ void VncViewerWorker::shutdown()
     m_password.fill(QChar(0));
     m_password.clear();
     m_handshake.reset();
+    // Незаконченные передачи файлов: окно получает итог, принятое наполовину удаляется.
+    m_files.send = nullptr;
+    m_files.connectionLost();
     // Сокет и таймеры живут в потоке соединения: они удаляются в нём при его завершении.
     for (QObject *child : children())
         child->deleteLater();
@@ -517,6 +543,19 @@ void VncViewerWorker::flushQueue()
                 sendEncodings();
             }
             break;
+        case Kind::PushFiles:
+            m_files.push(item.value, item.paths);
+            break;
+        case Kind::FetchFiles: {
+            const QString root = clipboardFilesRoot();
+            // Вставка из прежних передач давно закончена; свежие (другие окна) остаются.
+            removeOldTransfers(root, 12 * 3600);
+            m_files.fetch(item.value, item.offer, root);
+            break;
+        }
+        case Kind::CancelTransfer:
+            m_files.cancel(item.value);
+            break;
         case Kind::Fps:
             m_maxFps = item.value;
             if (m_requestTimer->isActive()) {
@@ -686,6 +725,12 @@ void VncViewerWorker::handle(QList<Event> &events)
         }
         case Event::Bell:
             emit bell();
+            break;
+        case Event::FilesJson:
+            m_files.onJson(event.data);
+            break;
+        case Event::FilesData:
+            m_files.onData(event.flags, event.data);
             break;
         case Event::VeyonMessage: {
             const std::optional<VeyonFeature> feature = parseVeyonFeature(event.data);

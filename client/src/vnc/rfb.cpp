@@ -625,6 +625,27 @@ QByteArray msgExtClipboard(quint32 flags, const QByteArray &payload)
     return out + body;
 }
 
+QByteArray msgFilesJson(const QByteArray &json)
+{
+    QByteArray out;
+    putU8(out, FilesMessage);
+    putU8(out, FilesJson);
+    out.append(2, '\0');
+    putU32(out, quint32(json.size()));
+    return out + json;
+}
+
+QByteArray msgFilesData(quint32 transfer, const QByteArray &data)
+{
+    QByteArray out;
+    putU8(out, FilesMessage);
+    putU8(out, FilesData);
+    out.append(2, '\0');
+    putU32(out, quint32(data.size() + 4));
+    putU32(out, transfer);
+    return out + data;
+}
+
 QByteArray extClipboardCaps()
 {
     QByteArray sizes;
@@ -712,7 +733,8 @@ QByteArray vncResponse(const QByteArray &challenge, const QString &password)
     return desEncryptBlock(key, challenge.left(8)) + desEncryptBlock(key, challenge.mid(8, 8));
 }
 
-QList<qint32> defaultEncodings(int compressLevel, bool cursorShape, Codec codec, int quality, bool serverScaling)
+QList<qint32> defaultEncodings(int compressLevel, bool cursorShape, Codec codec, int quality, bool serverScaling,
+                               bool files)
 {
     const int level = qBound(0, compressLevel, 9);
     const bool tight = codec == Codec::Tight;
@@ -729,6 +751,8 @@ QList<qint32> defaultEncodings(int compressLevel, bool cursorShape, Codec codec,
         encodings << EncQualityLevel0 + qBound(0, quality, 9);
     if (serverScaling)
         encodings << EncServerScaling;
+    if (files)
+        encodings << EncFiles;
     return encodings;
 }
 
@@ -764,8 +788,11 @@ QList<QByteArray> ExtClipboardState::announce(const QString &text)
     if (serverFlags & CbNotify)
         return {msgExtClipboard(CbNotify | CbText)};
     if (serverFlags & CbProvide) {
+        // Предел сервера - для текста с CRLF и завершающим нулём (так он уходит в provide).
         const quint32 limit = serverSizes.value(CbText, 0);
-        if (!limit || quint32(text.toUtf8().size()) < limit)
+        QString crlf = text;
+        crlf.replace(QStringLiteral("\r\n"), QStringLiteral("\n")).replace(QLatin1Char('\n'), QStringLiteral("\r\n"));
+        if (!limit || quint32(crlf.toUtf8().size()) + 1 <= limit)
             return {extClipboardProvide(text)};
     }
     return {};
@@ -1243,6 +1270,37 @@ RfbStreamParser::Step RfbStreamParser::parseMessageType()
         Event event;
         event.type = Event::VeyonMessage;
         event.data = c.bytes(int(length));
+        m_pos = c.pos;
+        emitEvent(std::move(event));
+        return Step::Done;
+    }
+    case FilesMessage: {
+        // Файлы через буфер обмена kmsvnc: сервер шлёт их только после EncFiles клиента.
+        if (!c.has(8))
+            return Step::NeedMore;
+        c.u8();
+        const int kind = c.u8();
+        c.u16();
+        const quint32 length = c.u32();
+        if (length > MaxFilesMessageBytes || (kind == FilesData && length < 4)) {
+            fail(QStringLiteral("Недопустимое сообщение о файлах"));
+            return Step::Failed;
+        }
+        if (!c.has(length))
+            return Step::NeedMore;
+        Event event;
+        if (kind == FilesJson) {
+            event.type = Event::FilesJson;
+            event.data = c.bytes(int(length));
+        } else if (kind == FilesData) {
+            event.type = Event::FilesData;
+            event.flags = c.u32();
+            event.data = c.bytes(int(length - 4));
+        } else {
+            c.pos += int(length);  // вид новее клиента
+            m_pos = c.pos;
+            return Step::Done;
+        }
         m_pos = c.pos;
         emitEvent(std::move(event));
         return Step::Done;

@@ -34,7 +34,8 @@ try {
     $ErrorActionPreference = $PreviousErrorAction
 }
 if ($BuildExitCode -ne 0) { throw "Сборка kmsvnc завершилась с кодом $BuildExitCode" }
-$Rpm = Get-ChildItem $Out -Filter 'kmsvnc-*.x86_64.rpm' | Select-Object -First 1
+# Пакеты debuginfo и debugsource rpmbuild кладёт рядом: в программу идёт только сам kmsvnc.
+$Rpm = Get-ChildItem $Out -Filter 'kmsvnc-*.x86_64.rpm' | Where-Object { $_.Name -notmatch '^kmsvnc-debug(info|source)-' } | Select-Object -First 1
 if (-not $Rpm) { throw "В $Out нет собранного kmsvnc-*.x86_64.rpm" }
 '{0}  {1}' -f (Get-FileHash $Rpm.FullName -Algorithm SHA256).Hash.ToLower(), $Rpm.Name
 if ($Update) {

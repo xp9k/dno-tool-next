@@ -4,6 +4,7 @@
 #include "core/coreconnection.h"
 #include "ui/main/hostinfo.h"
 #include "ui/common/icons.h"
+#include "ui/vnc/transfertoast.h"
 #include "ui/vnc/vncviewerpanel.h"
 #include "vnc/vncworker.h"
 
@@ -12,6 +13,9 @@
 #include <QCloseEvent>
 #include <QCursor>
 #include <QDateTime>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QGuiApplication>
 #include <QHash>
@@ -21,6 +25,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMimeData>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QMutexLocker>
@@ -28,16 +33,37 @@
 #include <QPixmap>
 #include <QScrollArea>
 #include <QTimer>
+#include <QUrl>
 #include <QWheelEvent>
 
 #include <cmath>
+#include <functional>
 #include <iterator>
+#include <utility>
 
 namespace dno {
 
 namespace {
 
 const QString kStateId = QStringLiteral("vnc_viewer");
+
+// Файлы и папки в буфере обмена этого компьютера (пути), без чужих адресов.
+QStringList localFiles(const QMimeData *mime)
+{
+    QStringList files;
+    if (!mime || !mime->hasUrls())
+        return files;
+    for (const QUrl &url : mime->urls()) {
+        if (url.isLocalFile() && !url.toLocalFile().isEmpty())
+            files.append(url.toLocalFile());
+    }
+    return files;
+}
+
+QStringList localClipboardFiles()
+{
+    return localFiles(QGuiApplication::clipboard()->mimeData());
+}
 const int kReconnectDelaysSec[] = {2, 5, 10, 20, 30};
 
 QHash<QString, QPointer<VncViewerWindow>> &windows()
@@ -65,6 +91,7 @@ public:
     QScrollArea *scroll = nullptr;
     VncControlPanel *panel = nullptr;
     QLabel *notice = nullptr;
+    std::function<void()> placeToasts;
 
     // Плашка итога - у нижней кромки по центру, не шире окна.
     void placeNotice()
@@ -86,6 +113,8 @@ protected:
         if (panel)
             panel->relayout();
         placeNotice();
+        if (placeToasts)
+            placeToasts();
     }
 };
 
@@ -269,8 +298,27 @@ void VncView::releaseInput()
             m_worker->sendPointer(0, m_lastPoint->x(), m_lastPoint->y());
     }
     m_pressed.clear();
+    m_swallowed.clear();
     m_buttons = 0;
     m_wheel[0] = m_wheel[1] = 0;
+}
+
+void VncView::sendPaste(bool shiftInsert)
+{
+    if (!m_worker || viewOnly)
+        return;
+    // X11: Shift_L/Shift_R, Control_L/Control_R, Insert, v.
+    const quint32 left = shiftInsert ? 0xffe1 : 0xffe3;
+    const quint32 key = shiftInsert ? 0xff63 : 0x76;
+    const bool held = std::any_of(m_pressed.cbegin(), m_pressed.cend(), [left](const QPair<quint32, quint32> &item) {
+        return item.second == left || item.second == left + 1;
+    });
+    if (held) {
+        m_worker->sendKey(key, true);
+        m_worker->sendKey(key, false);
+    } else {
+        sendCombo({left, key});
+    }
 }
 
 void VncView::sendCombo(const QList<quint32> &keysyms)
@@ -316,6 +364,25 @@ void VncView::key(QKeyEvent *event, bool down)
     if (!m_worker)
         return;
     const quint32 ident = event->nativeScanCode() ? event->nativeScanCode() : quint32(event->key());
+    if (m_swallowed.contains(ident)) {
+        // Забранное нажатие вставки: ни повтор, ни отпускание хосту не уходят.
+        if (!down && !event->isAutoRepeat())
+            m_swallowed.removeOne(ident);
+        return;
+    }
+    if (down && !event->isAutoRepeat() && pasteInterceptor) {
+        const Qt::KeyboardModifiers mods =
+            event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
+        // Клавиша V по виртуальному коду: в русской раскладке key() другой.
+        const quint32 virtualKey = event->nativeVirtualKey();
+        const bool ctrlV = mods == Qt::ControlModifier &&
+                           (event->key() == Qt::Key_V || virtualKey == 0x56 || virtualKey == 0x76);
+        const bool shiftInsert = mods == Qt::ShiftModifier && event->key() == Qt::Key_Insert;
+        if ((ctrlV || shiftInsert) && pasteInterceptor(shiftInsert)) {
+            m_swallowed.append(ident);
+            return;
+        }
+    }
     std::optional<quint32> keysym;
     const auto found = std::find_if(m_pressed.begin(), m_pressed.end(),
                                     [ident](const QPair<quint32, quint32> &item) { return item.first == ident; });
@@ -428,6 +495,7 @@ VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid,
 {
     setAttribute(Qt::WA_DeleteOnClose);
     setWindowIcon(icons::icon(QStringLiteral("menu_vnc")));
+    setAcceptDrops(true);
     m_titleName = name.trimmed().isEmpty() ? host : name.trimmed();
     m_registryKey = viewerKey(iid, host, veyon);
     if (direct) {
@@ -448,6 +516,7 @@ VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid,
     m_clipboard = stored(QStringLiteral("clipboard"), true).toBool();
 
     m_view = new VncView;
+    m_view->pasteInterceptor = [this](bool shiftInsert) { return pasteLocalFiles(shiftInsert); };
     m_view->cycleScreensWithTab = veyon;
     connect(m_view, &VncView::screenCycleRequested, this, &VncViewerWindow::cycleScreen);
     m_view->fit = stored(QStringLiteral("fit"), true).toBool();
@@ -510,7 +579,8 @@ VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid,
     connect(m_screenTimer, &QTimer::timeout, this, &VncViewerWindow::detectScreens);
     m_reconnectClock.start();
 
-    connect(QGuiApplication::clipboard(), &QClipboard::dataChanged, this, [this] { sendLocalClipboard(false); });
+    stage->placeToasts = [this] { placeToasts(); };
+    connect(QGuiApplication::clipboard(), &QClipboard::dataChanged, this, &VncViewerWindow::onLocalClipboardChanged);
 
     applyScaleMode();
     setControl(control);
@@ -525,6 +595,13 @@ VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid,
 VncViewerWindow::~VncViewerWindow()
 {
     stopWorker();
+    // Плашки - дочерние виджеты окна и удаляются после его полей: их сигналы окну больше не нужны.
+    for (const QPointer<TransferToast> &toast : std::as_const(m_toastOrder)) {
+        if (toast)
+            toast->disconnect(this);
+    }
+    if (auto *stage = static_cast<Stage *>(centralWidget()))
+        stage->placeToasts = nullptr;
 }
 
 QVariant VncViewerWindow::stored(const QString &key, const QVariant &fallback) const
@@ -615,8 +692,11 @@ void VncViewerWindow::setControl(bool control)
     m_view->applyCursor();
     if (m_worker && m_connected) {
         m_worker->setCursorShape(control);
-        if (control)
+        if (control) {
             sendLocalClipboard(true);
+            if (m_offer && !m_fetchId && m_offer->bytes <= AutoFetchBytes)
+                startFetch(*m_offer);
+        }
     }
     updateTitle();
 }
@@ -876,6 +956,18 @@ void VncViewerWindow::connectWorker()
         if (worker == m_worker)
             onRemoteClipboard(text);
     });
+    connect(worker, &vnc::VncViewerWorker::filesAvailable, this, [this, worker](bool available, const QString &) {
+        if (worker == m_worker)
+            onFilesAvailable(available);
+    });
+    connect(worker, &vnc::VncViewerWorker::filesOffered, this, [this, worker](const vnc::FilesOffer &offer) {
+        if (worker == m_worker)
+            onFilesOffered(offer);
+    });
+    connect(worker, &vnc::VncViewerWorker::transferChanged, this, [this, worker](const vnc::TransferStatus &status) {
+        if (worker == m_worker)
+            onTransferChanged(status);
+    });
     connect(worker, &vnc::VncViewerWorker::bell, this, [] { QApplication::beep(); });
     connect(worker, &vnc::VncViewerWorker::failed, this, [this, worker](const QString &message, bool needPassword) {
         if (worker == m_worker)
@@ -914,6 +1006,7 @@ void VncViewerWindow::stopWorker()
     vnc::VncViewerWorker *worker = m_worker.data();
     m_worker = nullptr;
     m_connected = false;
+    abortTransfers(QStringLiteral("Соединение с хостом прервано"));
     // Виджет отвязывается всегда: поток мог завершиться сам (обрыв, отказ сервера).
     if (m_view)
         m_view->setWorker(nullptr);
@@ -1165,12 +1258,17 @@ void VncViewerWindow::onRemoteClipboard(const QString &text)
         return;
     m_lastRemoteClip = text;
     m_lastSentClip = text;
+    // Буфер хоста сменился: переданных файлов в нём больше нет, вставка передаст их снова.
+    m_pushedFiles.clear();
     QGuiApplication::clipboard()->setText(text);
 }
 
 void VncViewerWindow::sendLocalClipboard(bool force)
 {
     if (!m_worker || !m_connected || !m_clipboard || !m_control)
+        return;
+    // Файлы в буфере идут на хост файлами, а не списком путей текстом.
+    if (!localClipboardFiles().isEmpty())
         return;
     const QString text = QGuiApplication::clipboard()->text();
     if (text.isEmpty() || (!force && (text == m_lastRemoteClip || text == m_lastSentClip)))
@@ -1179,6 +1277,311 @@ void VncViewerWindow::sendLocalClipboard(bool force)
         return;
     m_lastSentClip = text;
     m_worker->sendClipboard(text);
+}
+
+void VncViewerWindow::onLocalClipboardChanged()
+{
+    // Файлы уходят на хост только по вставке в окне (pasteLocalFiles) или перетаскиванием.
+    if (!localClipboardFiles().isEmpty())
+        return;
+    sendLocalClipboard(false);
+}
+
+bool VncViewerWindow::pasteLocalFiles(bool shiftInsert)
+{
+    if (!m_worker || !m_connected || !m_clipboard || !m_control || !m_filesAvailable)
+        return false;
+    const QStringList files = localClipboardFiles();
+    if (files.isEmpty())
+        return false;
+    QStringList key = files;
+    key.sort();
+    // Скопированные с хоста и уже переданные файлы есть в буфере хоста: вставка идёт сразу.
+    if (key == m_ownFiles || (key == m_pushedFiles && !m_pushId))
+        return false;
+    // Передача уже идёт: вставка выполнится после неё.
+    if (!m_pushId)
+        startPush(files);
+    m_pasteAfterPush = shiftInsert;
+    return true;
+}
+
+void VncViewerWindow::startPush(const QStringList &files)
+{
+    QStringList key = files;
+    key.sort();
+    m_pushedFiles = key;
+    m_pushId = m_nextTransfer++;
+    vnc::TransferStatus status;
+    status.id = m_pushId;
+    status.push = true;
+    onTransferChanged(status);
+    m_worker->pushFiles(m_pushId, files);
+}
+
+QString VncViewerWindow::dropRefusal() const
+{
+    if (m_veyon)
+        return QStringLiteral("Через Veyon файлы на хост не передаются.");
+    if (!m_worker || !m_connected)
+        return QStringLiteral("Нет соединения с хостом.");
+    if (!m_control)
+        return QStringLiteral("В режиме просмотра файлы на хост не передаются: включите управление.");
+    if (!m_clipboard)
+        return QStringLiteral("Обмен буфером обмена с хостом выключен на панели окна.");
+    if (!m_filesAvailable)
+        return QStringLiteral("Сервер VNC хоста не принимает файлы: нужен kmsvnc 0.0.6-16 или новее "
+                              "и пользователь, вошедший в систему на хосте.");
+    if (m_pushId)
+        return QStringLiteral("Дождитесь окончания передачи файлов на хост.");
+    return {};
+}
+
+void VncViewerWindow::dropFiles(const QStringList &files)
+{
+    if (files.isEmpty())
+        return;
+    const QString refusal = dropRefusal();
+    if (!refusal.isEmpty()) {
+        vnc::TransferStatus status;
+        status.id = m_nextTransfer++;
+        status.push = true;
+        status.state = vnc::TransferStatus::Failed;
+        status.error = refusal;
+        onTransferChanged(status);
+        return;
+    }
+    // Перетаскивание - явная просьба: те же файлы уходят снова, даже если уже были переданы.
+    startPush(files);
+}
+
+void VncViewerWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+    // Принимаются любые файлы этого компьютера: если передать нельзя, причину покажет плашка.
+    if (!m_closing && !localFiles(event->mimeData()).isEmpty()) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        return;
+    }
+    event->ignore();
+}
+
+void VncViewerWindow::dragMoveEvent(QDragMoveEvent *event)
+{
+    if (!m_closing && !localFiles(event->mimeData()).isEmpty()) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        return;
+    }
+    event->ignore();
+}
+
+void VncViewerWindow::dropEvent(QDropEvent *event)
+{
+    const QStringList files = localFiles(event->mimeData());
+    if (m_closing || files.isEmpty()) {
+        event->ignore();
+        return;
+    }
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+    dropFiles(files);
+}
+
+void VncViewerWindow::onFilesAvailable(bool available)
+{
+    m_filesAvailable = available;
+    if (!available) {
+        m_offer.reset();
+        if (m_offerToast)
+            m_offerToast->hide();
+        return;
+    }
+}
+
+void VncViewerWindow::onFilesOffered(const vnc::FilesOffer &offer)
+{
+    // Буфер хоста сменился: переданных отсюда файлов в нём больше нет.
+    m_pushedFiles.clear();
+    if (m_offerToast) {
+        m_offerToast->hide();
+        m_offerToast->deleteLater();
+    }
+    if (offer.files <= 0 && offer.dirs <= 0) {
+        // Файлов в буфере хоста больше нет (или их не удалось прочитать).
+        m_offer.reset();
+        if (!offer.error.isEmpty() && m_clipboard && m_control) {
+            vnc::TransferStatus status;
+            status.id = m_nextTransfer++;
+            status.push = false;
+            status.state = vnc::TransferStatus::Failed;
+            status.error = vnc::filesErrorText(offer.error, offer.name, {});
+            onTransferChanged(status);
+        }
+        return;
+    }
+    m_offer = offer;
+    if (!m_clipboard || !m_control)
+        return;
+    if (offer.bytes <= AutoFetchBytes) {
+        startFetch(offer);
+        return;
+    }
+    auto *toast = new TransferToast(centralWidget());
+    m_offerToast = toast;
+    m_toastOrder.append(toast);
+    connect(toast, &TransferToast::actionClicked, this, [this, toast] {
+        toast->hide();
+        toast->deleteLater();
+        if (m_offer)
+            startFetch(*m_offer);
+    });
+    connect(toast, &TransferToast::dismissed, toast, &QObject::deleteLater);
+    connect(toast, &QObject::destroyed, this, [this] { QTimer::singleShot(0, this, [this] { placeToasts(); }); });
+    toast->showOffer(offer);
+    placeToasts();
+}
+
+void VncViewerWindow::startFetch(const vnc::FilesOffer &offer)
+{
+    if (!m_worker || !m_connected)
+        return;
+    // Новое копирование на хосте заменяет прежнее: недокачанное отменяется.
+    if (m_fetchId)
+        m_worker->cancelTransfer(m_fetchId);
+    m_fetchId = m_nextTransfer++;
+    vnc::TransferStatus status;
+    status.id = m_fetchId;
+    status.push = false;
+    status.files = offer.files;
+    status.dirs = offer.dirs;
+    status.bytes = offer.bytes;
+    onTransferChanged(status);
+    m_worker->fetchFiles(m_fetchId, offer.id);
+}
+
+TransferToast *VncViewerWindow::toastFor(int id)
+{
+    if (TransferToast *toast = m_toasts.value(id))
+        return toast;
+    auto *toast = new TransferToast(centralWidget());
+    m_toasts.insert(id, toast);
+    m_toastOrder.append(toast);
+    connect(toast, &TransferToast::closeClicked, this, [this, id](bool running) {
+        if (running && m_worker)
+            m_worker->cancelTransfer(id);
+        focusView();
+    });
+    connect(toast, &TransferToast::dismissed, toast, &QObject::deleteLater);
+    connect(toast, &QObject::destroyed, this, [this, id] {
+        m_toasts.remove(id);
+        QTimer::singleShot(0, this, [this] { placeToasts(); });
+    });
+    return toast;
+}
+
+void VncViewerWindow::onTransferChanged(const vnc::TransferStatus &status)
+{
+    TransferToast *toast = toastFor(status.id);
+    toast->showStatus(status);
+    placeToasts();
+    if (!status.finished())
+        return;
+    if (status.id == m_pushId) {
+        m_pushId = 0;
+        const std::optional<bool> paste = std::exchange(m_pasteAfterPush, std::nullopt);
+        // Неудачная передача повторится при следующей вставке.
+        if (status.state != vnc::TransferStatus::Done) {
+            m_pushedFiles.clear();
+        } else if (paste) {
+            m_view->sendPaste(*paste);
+            toast->setDetail(QStringLiteral("%1, %2. Вставлено на хосте.")
+                                 .arg(formatTransferCount(status.files, status.dirs), formatTransferBytes(status.bytes)));
+        }
+    }
+    if (status.id == m_fetchId) {
+        m_fetchId = 0;
+        if (status.state == vnc::TransferStatus::Done) {
+            m_offer.reset();
+            if (m_clipboard)
+                setClipboardFiles(status.paths);
+        }
+    }
+}
+
+void VncViewerWindow::setClipboardFiles(const QStringList &paths)
+{
+    QList<QUrl> urls;
+    QByteArray gnome("copy");
+    for (const QString &path : paths) {
+        const QUrl url = QUrl::fromLocalFile(QDir::fromNativeSeparators(path));
+        urls.append(url);
+        gnome += '\n' + url.toEncoded();
+    }
+    auto *mime = new QMimeData;
+    mime->setUrls(urls);
+    // Проводник Windows: копировать, а не перемещать; файловые менеджеры GNOME и KDE - то же.
+    mime->setData(QStringLiteral("application/x-qt-windows-mime;value=\"Preferred DropEffect\""),
+                  QByteArray("\x01\x00\x00\x00", 4));
+    mime->setData(QStringLiteral("x-special/gnome-copied-files"), gnome);
+    QStringList key;
+    for (const QUrl &url : std::as_const(urls))
+        key.append(url.toLocalFile());
+    key.sort();
+    m_ownFiles = key;
+    QGuiApplication::clipboard()->setMimeData(mime);
+}
+
+void VncViewerWindow::abortTransfers(const QString &reason)
+{
+    for (auto it = m_toasts.cbegin(); it != m_toasts.cend(); ++it) {
+        TransferToast *toast = it.value();
+        if (!toast || !toast->isRunning())
+            continue;
+        vnc::TransferStatus status;
+        status.id = it.key();
+        status.push = it.key() == m_pushId;
+        status.state = vnc::TransferStatus::Failed;
+        status.error = reason;
+        toast->showStatus(status);
+    }
+    m_pushId = 0;
+    m_fetchId = 0;
+    m_pushedFiles.clear();
+    m_filesAvailable = false;
+    m_offer.reset();
+    if (m_offerToast)
+        m_offerToast->hide();
+    placeToasts();
+}
+
+void VncViewerWindow::placeToasts()
+{
+    auto *stage = centralWidget();
+    if (!stage)
+        return;
+    m_toastOrder.removeIf([](const QPointer<TransferToast> &toast) { return toast.isNull(); });
+    // Плашки передач - в правом нижнем углу, новые выше прежних.
+    int bottom = stage->height() - 16;
+    for (const QPointer<TransferToast> &toast : std::as_const(m_toastOrder)) {
+        if (!toast->isVisible())
+            continue;
+        toast->adjustSize();
+        bottom -= toast->height();
+        toast->move(qMax(8, stage->width() - toast->width() - 16), qMax(8, bottom));
+        toast->raise();
+        bottom -= 8;
+    }
+}
+
+QList<TransferToast *> VncViewerWindow::transferToasts() const
+{
+    QList<TransferToast *> out;
+    for (const QPointer<TransferToast> &toast : m_toastOrder) {
+        if (toast && toast->isVisible())
+            out.append(toast);
+    }
+    return out;
 }
 
 // --- Снимок ---------------------------------------------------------------------------------

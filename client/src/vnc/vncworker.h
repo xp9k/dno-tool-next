@@ -9,6 +9,7 @@
 // потока (stop() или обрыв) он удаляется в GUI-потоке, поэтому QPointer на него в окне
 // надёжен.
 
+#include "vnc/clipfiles.h"
 #include "vnc/rfb.h"
 
 #include <QElapsedTimer>
@@ -90,6 +91,10 @@ public:
     // Движение без смены кнопок заменяет предыдущее неотправленное.
     void sendPointer(int mask, int x, int y);
     void sendClipboard(const QString &text);
+    // Файлы через буфер обмена kmsvnc; id задаёт окно, ход приходит сигналом transferChanged.
+    void pushFiles(int id, const QStringList &paths);
+    void fetchFiles(int id, quint32 offer);
+    void cancelTransfer(int id);
     // Форма курсора отдельно (управление) или в кадре (просмотр).
     void setCursorShape(bool enabled);
     void setQuality(int quality);
@@ -109,6 +114,11 @@ signals:
     void cursorChanged(const QImage &image, int hotX, int hotY);  // пустой QImage - курсора нет
     void pointerMoved(int x, int y);
     void clipboardReceived(const QString &text);
+    // kmsvnc: можно ли передавать файлы (есть сеанс пользователя), предложение файлов с хоста
+    // (files 0 - файлов в буфере хоста больше нет) и ход передачи.
+    void filesAvailable(bool available, const QString &user);
+    void filesOffered(const dno::vnc::FilesOffer &offer);
+    void transferChanged(const dno::vnc::TransferStatus &status);
     void bell();
     void stats(double fps, double kbps);
     void failed(const QString &message, bool needPassword);
@@ -120,13 +130,16 @@ signals:
     void veyonScreens(const QStringList &names, const QList<QRect> &geometries);
 
 private:
-    enum class Kind { Raw, Clipboard, Full, Scale, DesktopSize, CursorShape, Quality, Codec, Fps };
+    enum class Kind { Raw, Clipboard, Full, Scale, DesktopSize, CursorShape, Quality, Codec, Fps, PushFiles, FetchFiles,
+                      CancelTransfer };
     struct OutItem {
         Kind kind;
         QByteArray data;
         QString text;
         int value = 0;
         QSize size = {};
+        QStringList paths = {};
+        quint32 offer = 0;
     };
 
     void run();
@@ -170,6 +183,7 @@ private:
     std::unique_ptr<RfbHandshake> m_handshake;
     std::unique_ptr<RfbStreamParser> m_parser;
     ExtClipboardState m_clipboard;
+    ClipboardFiles m_files;
     bool m_streaming = false;
     bool m_finished = false;
 

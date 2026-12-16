@@ -59,6 +59,7 @@ add_library(dnoclient STATIC
     # Протокол VNC
     src/vnc/keymap.h src/vnc/keymap.cpp
     src/vnc/rfb.h src/vnc/rfb.cpp
+    src/vnc/clipfiles.h src/vnc/clipfiles.cpp
     src/vnc/vncworker.h src/vnc/vncworker.cpp
     # Модули XM
     src/audio/xmmodule.h src/audio/xmmodule.cpp
@@ -154,6 +155,7 @@ add_library(dnoclient STATIC
     # Окно VNC
     src/ui/vnc/vncviewer.h src/ui/vnc/vncviewer.cpp
     src/ui/vnc/vncviewerpanel.h src/ui/vnc/vncviewerpanel.cpp
+    src/ui/vnc/transfertoast.h src/ui/vnc/transfertoast.cpp
     # Камеры и FFmpeg
     src/ui/cameras/camerapreview.h src/ui/cameras/camerapreview.cpp
     src/ui/cameras/cameravideo.h src/ui/cameras/cameravideo.cpp
