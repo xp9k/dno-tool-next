@@ -144,7 +144,7 @@ AgentsDialog::AgentsDialog(CoreConnection *connection, QWidget *parent)
     if (connection && !connection->canManageMachine()) {
         setWindowTitle(windowTitle() + QStringLiteral(" (только просмотр)"));
         m_tasks->setManageEnabled(false);
-        auto lock = [this] { lockForViewing(this, {m_close, m_pendingOnly}); };
+        auto lock = [this] { lockForViewing(this, {m_close, m_showAll, m_search}); };
         connect(this, &AgentsDialog::loaded, this, lock);
         lock();
     }
@@ -158,9 +158,17 @@ QWidget *AgentsDialog::buildAgentsTab()
         "Агент хоста сам присылает ядру сведения о компьютере и держит запись хоста в актуальном виде (адрес, MAC). "
         "Агент, установленный мастером, привязан к своему хосту сразу; установленный пакетом dno-agent с ключом "
         "ручной установки ждёт одобрения.")));
-    m_pendingOnly = new QCheckBox(QStringLiteral("Только ожидающие одобрения"));
-    connect(m_pendingOnly, &QCheckBox::toggled, this, &AgentsDialog::fillTable);
-    layout->addWidget(m_pendingOnly);
+    auto *filters = new QHBoxLayout;
+    m_search = new QLineEdit;
+    m_search->setPlaceholderText(QStringLiteral("Поиск: хост, компьютер, состояние, адрес, примечание"));
+    m_search->setClearButtonEnabled(true);
+    connect(m_search, &QLineEdit::textChanged, this, &AgentsDialog::fillTable);
+    filters->addWidget(m_search, 1);
+    m_showAll = new QCheckBox(QStringLiteral("Показать все"));
+    m_showAll->setToolTip(QStringLiteral("Без отметки видны только агенты, ожидающие одобрения"));
+    connect(m_showAll, &QCheckBox::toggled, this, &AgentsDialog::fillTable);
+    filters->addWidget(m_showAll);
+    layout->addLayout(filters);
     m_table = new QTableWidget(0, ColCount);
     m_table->setHorizontalHeaderLabels({QStringLiteral("Хост"), QStringLiteral("Компьютер"), QStringLiteral("Состояние"),
                                         QStringLiteral("Адрес"), QStringLiteral("Версия"), QStringLiteral("Примечание")});
@@ -368,10 +376,11 @@ void AgentsDialog::fillTable()
     const QString selected = selectedItem().value(QStringLiteral("agent_id")).toString();
     m_table->setSortingEnabled(false);
     m_table->setRowCount(0);
+    const QString needle = m_search->text().trimmed();
     for (const QJsonValue &value : m_items) {
         const QJsonObject item = value.toObject();
         const QString state = item.value(QStringLiteral("state")).toString();
-        if (m_pendingOnly->isChecked() && state != QLatin1String("pending"))
+        if (!m_showAll->isChecked() && state != QLatin1String("pending"))
             continue;
         const int row = m_table->rowCount();
         m_table->insertRow(row);
@@ -390,6 +399,10 @@ void AgentsDialog::fillTable()
         const QStringList cells{host.isEmpty() ? QStringLiteral("-") : host, item.value(QStringLiteral("hostname")).toString(),
                                 agents::stateText(item, m_now), item.value(QStringLiteral("address")).toString(),
                                 item.value(QStringLiteral("version")).toString(), note};
+        if (!needle.isEmpty() && !cells.join(QLatin1Char('\n')).contains(needle, Qt::CaseInsensitive)) {
+            m_table->removeRow(row);
+            continue;
+        }
         for (int column = 0; column < ColCount; ++column) {
             auto *cell = new QTableWidgetItem(cells.value(column));
             cell->setData(AgentIdRole, item.value(QStringLiteral("agent_id")).toString());

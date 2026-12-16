@@ -35,6 +35,8 @@
 #include "ui/tools/resourcemonitor.h"
 #include "ui/settings/webserverdialog.h"
 #include "ui/settings/agentsdialog.h"
+
+#include <QCheckBox>
 #include "ui/common/viewstate.h"
 #include <QTabWidget>
 #include <QLineEdit>
@@ -343,7 +345,11 @@ void openSnapshotDialog(dno::MainWindow &window, const QString &spec)
         // «Агенты хостов» на вкладке arg.
         dno::AgentsDialog *agents = window.openAgents(false);
         const int tab = arg.toInt();
-        QObject::connect(agents, &dno::AgentsDialog::loaded, agents, [agents, tab] { agents->tabs()->setCurrentIndex(tab); });
+        QObject::connect(agents, &dno::AgentsDialog::loaded, agents, [agents, tab] {
+            // В снимке видны все агенты, а не только ожидающие одобрения.
+            agents->showAll()->setChecked(true);
+            agents->tabs()->setCurrentIndex(tab);
+        });
     } else if (name == QLatin1String("monitor")) {
         window.openResourceMonitor();
     } else if (name == QLatin1String("webserver")) {

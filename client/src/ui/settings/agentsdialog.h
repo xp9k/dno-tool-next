@@ -59,7 +59,8 @@ public:
     QTabWidget *tabs() const { return m_tabs; }
     QTableWidget *table() const { return m_table; }
     AgentTasksWidget *tasksTab() const { return m_tasks; }
-    QCheckBox *pendingOnly() const { return m_pendingOnly; }
+    QCheckBox *showAll() const { return m_showAll; }
+    QLineEdit *searchEdit() const { return m_search; }
     QLabel *errorLabel() const { return m_error; }
     QLabel *serverStatus() const { return m_serverStatus; }
     QPushButton *toggleButton() const { return m_toggle; }
@@ -119,7 +120,8 @@ private:
     AgentTasksWidget *m_tasks = nullptr;
     QLabel *m_error = nullptr;
     QTableWidget *m_table = nullptr;
-    QCheckBox *m_pendingOnly = nullptr;
+    QCheckBox *m_showAll = nullptr;
+    QLineEdit *m_search = nullptr;
     QPushButton *m_approveButton = nullptr;
     QPushButton *m_rejectButton = nullptr;
     QPushButton *m_forgetButton = nullptr;

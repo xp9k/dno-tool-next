@@ -31,6 +31,7 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStyle>
 #include <QTableWidget>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -553,6 +554,7 @@ AgentTasksWidget::AgentTasksWidget(CoreConnection *connection, QWidget *parent) 
     connect(m_add, &QPushButton::clicked, this, &AgentTasksWidget::addRun);
     // Как в главном окне: слева хосты (хосты выбранного запуска деревом), справа запуски и результат.
     auto *split = new QSplitter(Qt::Horizontal);
+    m_split = split;
     auto *right = new QSplitter(Qt::Vertical);
     auto *runsBox = new QWidget;
     auto *runsLayout = new QVBoxLayout(runsBox);
@@ -658,8 +660,12 @@ AgentTasksWidget::AgentTasksWidget(CoreConnection *connection, QWidget *parent) 
     right->setStretchFactor(1, 3);
     split->addWidget(right);
     split->setStretchFactor(0, 2);
-    split->setStretchFactor(1, 5);
+    split->setStretchFactor(1, 3);
+    split->setSizes({360, 540});
+    split->setChildrenCollapsible(false);
     layout->addWidget(split, 1);
+    // Раскрытая папка может не помещаться в прежнюю ширину дерева.
+    connect(m_jobs, &QTreeWidget::itemExpanded, this, &AgentTasksWidget::fitJobsWidth);
 
     m_status = new QLabel;
     m_status->setWordWrap(true);
@@ -852,6 +858,22 @@ QStringList AgentTasksWidget::jobIds() const
     return ids;
 }
 
+void AgentTasksWidget::fitJobsWidth()
+{
+    // Первый столбец растягивается и при узком дереве сжимается до обрезанных имён: дерево расширяется
+    // под содержимое (не больше 60% окна), уже заданную человеком большую ширину не уменьшает.
+    const QList<int> sizes = m_split->sizes();
+    const int total = sizes.value(0) + sizes.value(1);
+    if (total <= 0)
+        return;
+    const QAbstractItemView *view = m_jobs;
+    const int needed = view->sizeHintForColumn(0) + m_jobs->columnWidth(1) + m_jobs->columnWidth(2)
+                       + 2 * m_jobs->frameWidth() + m_jobs->style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+    const int width = std::min(needed, total * 3 / 5);
+    if (width > sizes.value(0))
+        m_split->setSizes({width, total - width});
+}
+
 void AgentTasksWidget::fillJobs(const QJsonObject &run)
 {
     const QString keep = m_jobId;
@@ -922,6 +944,7 @@ void AgentTasksWidget::fillJobs(const QJsonObject &run)
                 (*it)->setExpanded(true);
         m_jobs->resizeColumnToContents(1);
         m_jobs->resizeColumnToContents(2);
+        fitJobsWidth();
         // Выбор сохраняется; иначе первый хост вне папок (содержимое папок само не раскрывается).
         if (!select)
             select = firstTop;

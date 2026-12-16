@@ -18,6 +18,7 @@ class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
+class QSplitter;
 class QTableWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -146,6 +147,7 @@ private:
     void fillRuns(const QJsonArray &items);
     void loadRun(const QString &runId);
     void fillJobs(const QJsonObject &run);
+    void fitJobsWidth();
     void loadOutput(bool reset);
     void showStatus(const QString &text, bool error = false);
     void updateButtons();
@@ -167,6 +169,7 @@ private:
 
     QPushButton *m_add = nullptr;
     QTableWidget *m_runs = nullptr;
+    QSplitter *m_split = nullptr;
     QTreeWidget *m_jobs = nullptr;
     QHash<QString, QStringList> m_hostFolders;
     QPushButton *m_editHosts = nullptr;
