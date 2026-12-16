@@ -47,6 +47,15 @@ class ListenerConfig:
     port: int = recovery_keys.DEFAULT_PORT
 
 
+def console_password(document: dict[str, Any]) -> str:
+    """Хэш пароля консоли Recovery, загруженного вручную (пусто - без пароля): уходит в recovery.conf хостов."""
+    from core.secrets import is_password_hash
+
+    section = document.get(SECTION) if isinstance(document.get(SECTION), dict) else {}
+    value = section.get("console_password", "")
+    return value if is_password_hash(value) else ""
+
+
 def load_config(document: dict[str, Any]) -> ListenerConfig:
     section = document.get(SECTION) if isinstance(document.get(SECTION), dict) else {}
     enabled = section.get("listen_enabled", True)

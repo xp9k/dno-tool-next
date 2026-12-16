@@ -430,11 +430,13 @@ class Console:
             elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
                 offset = max(0, offset + (capacity if key == curses.KEY_NPAGE else -capacity))
 
-    def ask(self, title: str, hints: tuple[str, ...] = (), error: str = "", initial: str = "") -> str:
+    def ask(self, title: str, hints: tuple[str, ...] = (), error: str = "", initial: str = "",
+            secret: bool = False) -> str:
+        """Строка ввода; secret - пароль: вместо символов звёздочки, пробелы по краям не обрезаются."""
         value = initial
         self.screen.timeout(-1)
         while True:
-            self.header("Подключение к серверу" if hints else "Ввод параметров")
+            self.header("Вход в консоль" if secret else "Подключение к серверу" if hints else "Ввод параметров")
             row = 2
             for n, hint in enumerate(hints):
                 for part in textwrap.wrap(hint, max(1, self.w - 4)):
@@ -443,14 +445,15 @@ class Console:
             row = min(row + 1, self.h - 7)
             self.put(row, 2, title, self.bright)
             width = max(1, self.w - 5)
-            self.put(row + 2, 2, (value[-width:] + "_").ljust(width + 1), self.title)
+            shown = "*" * len(value) if secret else value
+            self.put(row + 2, 2, (shown[-width:] + "_").ljust(width + 1), self.title)
             self.put(row + 4, 2, error, self.warn)
             self.put(self.h - 1, 0, "  Enter  Продолжить    Esc  Отмена    Ctrl+U  Очистить".ljust(self.w), self.bar)
             key = self.screen.get_wch()
             if key == "\x1b":
                 raise Back
             if key in ("\n", "\r", curses.KEY_ENTER):
-                return value.strip()
+                return value if secret else value.strip()
             if key in ("\b", "\x7f", curses.KEY_BACKSPACE):
                 value = value[:-1]
             elif key == "\x15":

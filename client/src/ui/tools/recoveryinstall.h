@@ -7,6 +7,7 @@
 #include <QStringList>
 
 class QLabel;
+class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
 
@@ -16,6 +17,8 @@ class CoreConnection;
 class DeviceTreeView;
 
 // Страница «Рекавери» окна дисков. Цель содержит PARTUUID и признак исправления только загрузки.
+// Здесь же пароль консоли Recovery, загруженного на хосте вручную (recovery.console_password, ядро хранит
+// хэш): изменённый пароль сохраняется перед проверкой или установкой, затем хосты проверяются заново.
 class RecoveryInstallDialog : public QDialog
 {
     Q_OBJECT
@@ -26,6 +29,10 @@ public:
     QLabel *status() const { return m_status; }
     bool isRunning() const { return !m_pending.isEmpty() || !m_active.isEmpty(); }
     QString runId(const QString &iid) const { return m_active.key(iid); }
+    QLineEdit *passwordEdit() const { return m_password; }
+    QLineEdit *repeatEdit() const { return m_repeat; }
+    // Пароль введён и ещё не сохранён в ядре.
+    bool passwordModified() const;
 
 signals:
     void runningChanged();
@@ -38,6 +45,8 @@ private:
     QStringList selected(bool eligibleOnly) const;
     void updateButtons();
     void start(bool install);
+    void run(bool install);
+    void loadPassword();
     void dispatch();
     void finish(const QString &run, const QJsonObject &result);
     void setCell(const QString &iid, Column column, const QString &text);
@@ -49,6 +58,9 @@ private:
     QPushButton *m_check;
     QPushButton *m_install;
     QPlainTextEdit *m_log;
+    QLineEdit *m_password = nullptr;
+    QLineEdit *m_repeat = nullptr;
+    bool m_savingPassword = false;
     QHash<QString, QJsonObject> m_targets;
     QHash<QString, QString> m_active;
     QStringList m_pending;

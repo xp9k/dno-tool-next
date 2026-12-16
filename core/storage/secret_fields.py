@@ -6,7 +6,8 @@
 секретом добавляется сюда, и его сразу понимают перенос, экспорт и импорт.
 
 Столбцы таблиц с обратимыми секретами: credentials.secret, nodes.secret,
-ssh_keys.private_key (перешифровывает rewrap_rows). Хэши паролей входа (web_users.password_hash)
+ssh_keys.private_key (перешифровывает rewrap_rows). Хэш пароля консоли Recovery (recovery.console_password)
+переносится как есть, экспорт без пароля его вырезает (strip_settings). Хэши паролей входа (web_users.password_hash)
 и токенов агентов хостов (agents.token_hash) не зависят от ключа: переносятся как есть, экспорт
 без пароля их вырезает (strip_rows).
 """
@@ -106,6 +107,10 @@ def strip_settings(document: dict[str, Any]) -> dict[str, Any]:
     for container, key, _purpose in secret_fields(data):
         if container.get(key):
             container[key] = ""
+    # Хэш пароля консоли Recovery от ключа не зависит, но в экспорт без паролей не идёт.
+    recovery = data.get("recovery")
+    if isinstance(recovery, dict) and recovery.get("console_password"):
+        recovery["console_password"] = ""
     return data
 
 

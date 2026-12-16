@@ -267,7 +267,10 @@ class PartitionService:
 
     def agent_items(self) -> dict[str, Any]:
         listener = self.recovery_listener
-        return {"items": self.agents.items(), "listener": listener.status() if listener is not None else None}
+        from core.hosts.partitions.recovery_server import console_password
+
+        return {"items": self.agents.items(), "listener": listener.status() if listener is not None else None,
+                "console_password": bool(console_password(self._settings()))}
 
     def preview(self, body: dict[str, Any]) -> dict[str, Any]:
         iid = body.get("iid")
@@ -856,6 +859,12 @@ class PartitionService:
 
         return load_config(self._settings()).port
 
+    def _recovery_password(self) -> str:
+        """Хэш пароля консоли для recovery.conf: консоль спрашивает его только при ручной загрузке."""
+        from core.hosts.partitions.recovery_server import console_password
+
+        return console_password(self._settings())
+
     def claim_recovery(self, status: dict[str, Any], peer: str, sock: Any, reader: Any) -> bool:
         """Соединение с общего слушателя достаётся сеансу оператора, который ждёт этот хост на общем порту
         («Обратное подключение» или его повтор после обрыва): оператор ведёт хост сам."""
@@ -952,7 +961,7 @@ class PartitionService:
         try:
             if connection:
                 params = dict(action="boot", peer=peer, port=link.request["port"],
-                              public_key_cert=recovery_keys.public_certificate())
+                              public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password())
                 # Перезапуск программы в промежутке между BootNext и первым ответом не теряет хост.
                 self._save_recovery(session, force=True)
                 reply = connection.run_script(["recovery", _encode(params)], timeout=120)
@@ -1137,7 +1146,7 @@ class PartitionService:
             return
         if action in ("install", "status"):
             params.update(peer=self._recovery_address(self._core_address(connection)), port=self._recovery_port(),
-                          public_key_cert=recovery_keys.public_certificate())
+                          public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password())
         if action == "install" and run.body.get("boot_only"):
             self._state(run, "preparing", "Проверка образа и добавление DNO Recovery в меню UEFI")
             params.update(action="boot_entry", esp_partuuid=run.body["esp_partuuid"], sha256=recovery_image.SHA256)

@@ -38,6 +38,29 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         self.operator = False
         # Восстановление или сохранение образа, начатое с этой консоли: номер итога, разделы, объём, начало.
         self.job: dict[str, Any] | None = None
+        # В профиле есть пароль консоли: инструменты открываются после его ввода (вход оператора - без него).
+        self.locked = False
+
+    def unlock(self, cancel: bool = False) -> bool:
+        """Пароль консоли из профиля (хэш ядра). cancel - Esc отменяет ввод, иначе экран ждёт верный пароль."""
+        stored = self.profile.get("password", "")
+        error = ""
+        while stored:
+            try:
+                value = self.ask("Пароль консоли:", ("Recovery загружен вручную. Инструменты консоли защищены паролем, "
+                                                     "который задан на сервере.",), error, secret=True)
+            except Back:
+                if cancel:
+                    return False
+                error = ""
+                continue
+            if host.check_console_password(stored, value):
+                agent.record("Консоль открыта паролем")
+                break
+            agent.record("Неверный пароль консоли")
+            error = "Неверный пароль"
+        self.locked = False
+        return True
 
     def reboot(self) -> None:
         if agent.lock.locked() or host.lease_holder():
@@ -81,7 +104,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                 self.choose("Журнал", agent.journal[::-1] or ["Пусто"], section="Журнал операций")
             elif action == 1:
                 if self.choose("Перейти в обычный режим? Локальные инструменты меняют диски наравне с оператором.",
-                               ["Отмена", "Обычный режим"], section="Сеанс оператора") == 1:
+                               ["Отмена", "Обычный режим"], section="Сеанс оператора") == 1 and self.unlock(cancel=True):
                     self.operator = False
                     agent.record("Обычный режим консоли")
             elif self.choose("Перезагрузить компьютер? Сеанс оператора завершится.",
@@ -97,6 +120,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
     def run(self) -> None:
         try:
             self.profile = cfg = agent.boot_request()
+            self.locked = bool(cfg.get("password"))
             if cfg:
                 net = cfg["network"]
                 if net:
@@ -119,6 +143,9 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         while True:
             if self.operator:
                 self.operator_screen()
+                continue
+            if self.locked:
+                self.unlock()
                 continue
             i = self.choose("Обслуживание", [title for title, _ in TOOLS], True)
             try:

@@ -109,6 +109,9 @@ _VALIDATORS: dict[str, dict[str, Callable[[Any], Any]] | Callable[[Any], Any]] =
     "recovery": {
         "listen_enabled": lambda v: _bool(v, "recovery.listen_enabled"),
         "listen_port": lambda v: _int(v, 1, 65535, "recovery.listen_port"),
+        # Пароль консоли Recovery, загруженного на хосте вручную: в config.conf и в recovery.conf хостов
+        # лежит только хэш scrypt (hash_password), «********» оставляет прежний, пусто - без пароля.
+        "console_password": lambda v: _str(v, "recovery.console_password", 256),
     },
     "log": {
         "level": lambda v: _choice(v, logging_setup.LEVELS, "log.level"),
@@ -313,6 +316,11 @@ class SettingsStore:
                 validated[key] = section
             else:
                 validated[key] = rule(value)
+        recovery = validated.get("recovery")
+        if recovery and "console_password" in recovery:
+            plain = recovery.pop("console_password")
+            if plain != PASSWORD_UNCHANGED:
+                recovery["console_password"] = secrets.hash_password(plain) if plain else ""
         with self._lock:
             data = self._read()
             for key, value in validated.items():

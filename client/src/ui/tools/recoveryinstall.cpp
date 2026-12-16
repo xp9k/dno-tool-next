@@ -8,6 +8,7 @@
 
 #include <QApplication>
 #include <QCloseEvent>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -48,6 +49,24 @@ RecoveryInstallDialog::RecoveryInstallDialog(CoreConnection *connection, const Q
     row->addWidget(m_check);
     row->addWidget(m_install);
     layout->addLayout(row);
+    // Пароль консоли: нужен только при ручной загрузке Recovery (меню UEFI), вход оператора его не спрашивает.
+    auto *passwordRow = new QHBoxLayout;
+    passwordRow->addWidget(new QLabel(QStringLiteral("Пароль консоли:")));
+    m_password = new QLineEdit;
+    m_password->setObjectName(QStringLiteral("recoveryPassword"));
+    m_password->setEchoMode(QLineEdit::Password);
+    m_password->setPlaceholderText(QStringLiteral("Без пароля"));
+    passwordRow->addWidget(m_password, 1);
+    passwordRow->addWidget(new QLabel(QStringLiteral("Повтор:")));
+    m_repeat = new QLineEdit;
+    m_repeat->setObjectName(QStringLiteral("recoveryPasswordRepeat"));
+    m_repeat->setEchoMode(QLineEdit::Password);
+    passwordRow->addWidget(m_repeat, 1);
+    layout->addLayout(passwordRow);
+    layout->addWidget(new HintLabel(QStringLiteral(
+        "Пароль спрашивает консоль Recovery, загруженного на хосте вручную (меню загрузки UEFI); загрузка по запросу "
+        "оператора и пустой пароль его не спрашивают. Пароль записывается в recovery.conf хостов хэшем при установке. "
+        "Изменённый пароль сохраняется перед проверкой, хосты с прежним паролем получают «Обновить настройки и UEFI».")));
     auto *split = new QSplitter(Qt::Vertical);
     m_tree = new DeviceTreeView;
     m_tree->setReadOnly(true);
@@ -74,12 +93,40 @@ RecoveryInstallDialog::RecoveryInstallDialog(CoreConnection *connection, const Q
     connect(m_tree, &DeviceTreeView::checkedChanged, this, &RecoveryInstallDialog::updateButtons);
     connect(m_check, &QPushButton::clicked, this, [this] { start(false); });
     connect(m_install, &QPushButton::clicked, this, [this] { start(true); });
+    connect(m_password, &QLineEdit::textEdited, this, &RecoveryInstallDialog::updateButtons);
+    connect(m_repeat, &QLineEdit::textEdited, this, &RecoveryInstallDialog::updateButtons);
     connect(connection, &CoreConnection::stateChanged, this, [this](CoreConnection::State state) {
         if (state != CoreConnection::State::Connected)
             connectionLost();
     });
     connect(connection, &CoreConnection::resyncRequired, this, &RecoveryInstallDialog::connectionLost);
     updateButtons();
+    loadPassword();
+}
+
+void RecoveryInstallDialog::loadPassword()
+{
+    m_connection->get(QStringLiteral("/partitions/agents"), this, [this](const ApiResult &result) {
+        if (!result.ok)
+            return;
+        const bool manage = m_connection->canManageMachine();
+        m_password->setReadOnly(!manage);
+        m_repeat->setReadOnly(!manage);
+        if (!manage)
+            m_password->setToolTip(QStringLiteral("Менять пароль может только администратор"));
+        if (passwordModified())
+            return;
+        // Сохранённый пароль ядро не отдаёт: маска, которую ядро понимает как «оставить прежний».
+        const QString shown = result.object().value(QStringLiteral("console_password")).toBool()
+                                  ? QStringLiteral("********") : QString();
+        m_password->setText(shown);
+        m_repeat->setText(shown);
+    });
+}
+
+bool RecoveryInstallDialog::passwordModified() const
+{
+    return m_password->isModified() || m_repeat->isModified();
 }
 
 QStringList RecoveryInstallDialog::selected(bool eligibleOnly) const
@@ -94,13 +141,21 @@ QStringList RecoveryInstallDialog::selected(bool eligibleOnly) const
 
 void RecoveryInstallDialog::updateButtons()
 {
-    const bool running = isRunning();
+    const bool running = isRunning() || m_savingPassword;
     m_tree->setEnabled(!running);
+    m_password->setEnabled(!running);
+    m_repeat->setEnabled(!running);
     const int count = selected(false).size();
     const int ready = selected(true).size();
     m_check->setEnabled(!running && count > 0);
-    m_install->setEnabled(!running && ready > 0);
-    if (!running)
+    // Новый пароль ещё не проверен на хостах: сначала проверка, затем установка.
+    m_install->setEnabled(!running && ready > 0 && !passwordModified());
+    if (m_savingPassword)
+        m_status->setText(QStringLiteral("Сохранение пароля консоли..."));
+    else if (!running && passwordModified())
+        m_status->setText(QStringLiteral("Пароль консоли изменён. Нажмите «Проверить хосты»: пароль сохранится, "
+                                         "хосты с прежним паролем будут готовы к обновлению."));
+    else if (!running)
         m_status->setText(QStringLiteral("Отмечено %1. К установке готовы %2.").arg(count).arg(ready));
     else
         m_status->setText(QStringLiteral("%1. Завершено %2 из %3. Ошибок %4.")
@@ -126,9 +181,44 @@ void RecoveryInstallDialog::setCell(const QString &iid, Column column, const QSt
 
 void RecoveryInstallDialog::start(bool install)
 {
-    const auto hosts = selected(install);
-    if (isRunning() || hosts.isEmpty())
+    if (isRunning() || m_savingPassword || selected(install).isEmpty())
         return;
+    if (!passwordModified()) {
+        run(install);
+        return;
+    }
+    if (m_password->text() != m_repeat->text()) {
+        QMessageBox::warning(this, windowTitle(), QStringLiteral("Пароль консоли и его повтор не совпадают."));
+        return;
+    }
+    // Прежние итоги проверки сделаны со старым паролем: после сохранения хосты проверяются заново.
+    m_savingPassword = true;
+    updateButtons();
+    const QJsonObject body{{QStringLiteral("recovery"),
+                            QJsonObject{{QStringLiteral("console_password"), m_password->text()}}}};
+    m_connection->request("PATCH", QStringLiteral("/settings"), body, {}, this, [this](const ApiResult &result) {
+        m_savingPassword = false;
+        if (!result.ok) {
+            updateButtons();
+            m_status->setText(QStringLiteral("Пароль консоли не сохранён: %1").arg(result.message));
+            return;
+        }
+        m_password->setModified(false);
+        m_repeat->setModified(false);
+        m_log->appendPlainText(m_password->text().isEmpty() ? QStringLiteral("Пароль консоли Recovery снят.")
+                                                            : QStringLiteral("Пароль консоли Recovery сохранён."));
+        loadPassword();
+        run(false);
+    });
+}
+
+void RecoveryInstallDialog::run(bool install)
+{
+    const auto hosts = selected(install);
+    if (isRunning() || hosts.isEmpty()) {
+        updateButtons();
+        return;
+    }
     if (install) {
         QStringList names;
         for (const auto &iid : hosts)

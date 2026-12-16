@@ -7732,7 +7732,10 @@ def read_recovery_conf(path):
         if net:
             net.update(peer=peer, dhcp=doc.getboolean("network", "dhcp"), dns=net.get("dns", "").split(),
                        prefix=doc.getint("network", "prefix"))
-        return dict(peer=peer, port=port, public_key_cert=cert, network=net,
+        password = doc.get("console", "password", fallback="").strip()
+        if len(password) > 512:
+            raise ValueError("Неверный пароль консоли")
+        return dict(peer=peer, port=port, public_key_cert=cert, network=net, password=password,
                     root=dict(doc["root"]) if doc.has_section("root") else {},
                     expires=doc.getint("session", "expires", fallback=0),
                     rtc=doc.getint("session", "rtc", fallback=0))
@@ -7753,6 +7756,8 @@ def write_recovery_conf(path, cfg):
         doc["network"]["dns"] = " ".join(net["dns"])
     if cfg.get("root"):
         doc["root"] = cfg["root"]
+    if cfg.get("password"):
+        doc["console"] = {"password": cfg["password"]}
     if cfg.get("expires"):
         doc["session"] = {"expires": str(cfg["expires"])}
         if cfg.get("rtc"):
@@ -7768,6 +7773,22 @@ def write_recovery_conf(path, cfg):
     finally:
         if os.path.isfile(tmp):
             os.unlink(tmp)
+
+
+def check_console_password(stored, plain):
+    """Пароль консоли Recovery, загруженного вручную, по хэшу ядра (scrypt$n$r$p$соль$хэш)."""
+    import hmac
+
+    try:
+        algo, n, r, p, salt, digest = stored.split("$")
+        if algo != "scrypt" or not plain:
+            return False
+        expected = base64.b64decode(digest)
+        actual = hashlib.scrypt(plain.encode("utf-8"), salt=base64.b64decode(salt), n=int(n), r=int(r), p=int(p),
+                                dklen=len(expected), maxmem=128 * 1024 * 1024)
+    except (ValueError, TypeError, AttributeError, MemoryError):
+        return False
+    return hmac.compare_digest(actual, expected)
 
 
 def rtc_seconds():
@@ -7787,7 +7808,7 @@ def rtc_seconds():
 def recovery_config(params, automatic=False):
     """Профиль хоста и открытая часть ключа оператора. Временный вход разрешает только BootNext."""
     cfg = dict(peer=params["peer"], port=params["port"], public_key_cert=params["public_key_cert"],
-               root=agent_root_info())
+               password=params.get("password", ""), root=agent_root_info())
     try:
         cfg["network"] = recovery_network(params["peer"])
     except OpError as error:
@@ -7862,7 +7883,8 @@ def recovery(params):
             try:
                 saved = read_recovery_conf(config)
                 configured = (meta.get("config_version") == 1 and saved["public_key_cert"] == params.get("public_key_cert")
-                              and saved["peer"] == params.get("peer") and saved["port"] == params.get("port"))
+                              and saved["peer"] == params.get("peer") and saved["port"] == params.get("port")
+                              and saved.get("password", "") == params.get("password", ""))
             except OpError:
                 pass
         current = configured and len(entries) == 1 and entries[0]["active"] and entries[0]["in_order"]

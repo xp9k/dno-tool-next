@@ -70,6 +70,27 @@ try:
 except Back:
     pass
 
+# Ручная загрузка с паролем в профиле: Esc не обходит ввод, неверный пароль не открывает консоль,
+# символы на экране скрыты. Из сеанса оператора Esc отменяет переход в обычный режим.
+import base64
+import hashlib
+
+salt = b"0123456789abcdef"
+digest = hashlib.scrypt(b"ok", salt=salt, n=2**14, r=8, p=1, dklen=32)
+stored = "scrypt$16384$8$1$%s$%s" % (base64.b64encode(salt).decode(), base64.b64encode(digest).decode())
+ui = console(80, 25, ["\x1b", "b", "a", "d", "\n", "o", "k", "\n"])
+ui.profile["password"] = stored
+ui.locked = True
+original_put = ui.put
+shown = []
+ui.put = lambda y, x, text, style=0, limit=None: (shown.append(text), original_put(y, x, text, style, limit))[1]
+assert ui.unlock() and not ui.locked
+assert not any("ok_" in text or "bad" in text for text in shown) and any("**_" in text for text in shown)
+ui = console(80, 25, ["\x1b"])
+ui.profile["password"] = stored
+assert ui.unlock(cancel=True) is False
+assert not menu.host.check_console_password(stored, "") and not menu.host.check_console_password("broken", "ok")
+
 # Консоль сама набирает ядро по профилю и рядом принимает прямое подключение (F3 больше нет).
 with patch.object(menu.agent, "start") as start:
     ui = console(80, 25)
