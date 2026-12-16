@@ -3,6 +3,7 @@
 #include "core/coreconnection.h"
 #include "protocol/paths.h"
 #include "ui/common/hintlabel.h"
+#include "ui/common/viewstate.h"
 #include "ui/common/icons.h"
 
 #include <QClipboard>
@@ -94,7 +95,107 @@ QString encoded(const QString &name)
     return QString::fromLatin1(QUrl::toPercentEncoding(name));
 }
 
+const char excludedKeysView[] = "ssh_keys";
+
+QStringList excludedKeys()
+{
+    return ViewState().get(QLatin1String(excludedKeysView), QStringLiteral("excluded")).toStringList();
+}
+
+void setKeyExcluded(const QString &fingerprint, bool excluded)
+{
+    if (fingerprint.isEmpty())
+        return;
+    QStringList list = excludedKeys();
+    list.removeAll(fingerprint);
+    if (excluded)
+        list.append(fingerprint);
+    ViewState().set(QLatin1String(excludedKeysView), QStringLiteral("excluded"), list);
+}
+
+// Закрытые ключи каталога в порядке выбора ключа по умолчанию: первый в пустом хранилище им и становится.
+QStringList privateKeyNames(const QString &dir)
+{
+    QStringList names;
+    for (const QString &name : QDir(dir).entryList(QDir::Files, QDir::Name))
+        if (!name.endsWith(QLatin1String(".pub")) && !keyTypeForName(name).isEmpty())
+            names.append(name);
+    int front = 0;
+    for (const char *preferred : {"id_ed25519", "id_rsa", "id_ecdsa"}) {
+        const int index = names.indexOf(QLatin1String(preferred));
+        if (index >= 0)
+            names.move(index, front++);
+    }
+    return names;
+}
+
+struct KeySync
+{
+    CoreConnection *connection = nullptr;
+    QStringList pending;  // ещё не проверенные файлы
+    QSet<QString> fingerprints;
+    QSet<QString> names;  // имена, занятые в хранилище
+};
+
+constexpr char keySyncRunning[] = "dnoKeySync";
+
+// По одному ключу: следующий после ответа ядра. Нечитаемый ключ и ключ с паролем пропускаются.
+void syncNextKey(const std::shared_ptr<KeySync> &state)
+{
+    CoreConnection *connection = state->connection;
+    while (!state->pending.isEmpty()) {
+        const QString name = state->pending.takeFirst();
+        const QString path = paths::userSshDir() + QLatin1Char('/') + name;
+        const QString known = publicFingerprint(path + QStringLiteral(".pub"));
+        if (!known.isEmpty() && (state->fingerprints.contains(known) || excludedKeys().contains(known)))
+            continue;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QString text = QString::fromUtf8(file.readAll());
+        connection->request(QByteArrayLiteral("POST"), QStringLiteral("/ssh/key-info"),
+                            QJsonObject{{QStringLiteral("private"), text}}, {}, connection,
+                            [state, name, text](const ApiResult &info) {
+                                const QString fingerprint = info.object().value(QStringLiteral("fingerprint")).toString();
+                                if (!info.ok || fingerprint.isEmpty() || state->fingerprints.contains(fingerprint)
+                                    || excludedKeys().contains(fingerprint)) {
+                                    syncNextKey(state);
+                                    return;
+                                }
+                                state->fingerprints.insert(fingerprint);
+                                QJsonObject body{{QStringLiteral("private"), text}};
+                                if (!state->names.contains(name))
+                                    body.insert(QStringLiteral("name"), name);
+                                state->connection->request(QByteArrayLiteral("POST"), QStringLiteral("/ssh/keys/content"), body, {},
+                                                           state->connection, [state](const ApiResult &) { syncNextKey(state); });
+                            });
+        return;
+    }
+    connection->setProperty(keySyncRunning, false);
+}
+
 } // namespace
+
+void syncUserKeys(CoreConnection *connection)
+{
+    if (connection->property(keySyncRunning).toBool())
+        return;
+    connection->setProperty(keySyncRunning, true);
+    connection->get(QStringLiteral("/ssh/keys"), connection, [connection](const ApiResult &result) {
+        if (!result.ok || !result.object().value(QStringLiteral("core_store")).toBool()) {
+            connection->setProperty(keySyncRunning, false);
+            return;
+        }
+        auto state = std::make_shared<KeySync>();
+        state->connection = connection;
+        state->pending = privateKeyNames(paths::userSshDir());
+        for (const QJsonValue &value : result.object().value(QStringLiteral("keys")).toArray()) {
+            state->fingerprints.insert(value.toObject().value(QStringLiteral("fingerprint")).toString());
+            state->names.insert(value.toObject().value(QStringLiteral("name")).toString());
+        }
+        syncNextKey(state);
+    });
+}
 
 SshKeysWidget::SshKeysWidget(CoreConnection *connection, QWidget *parent) : QWidget(parent), m_connection(connection)
 {
@@ -229,9 +330,8 @@ void SshKeysWidget::updateSourceLabel()
 {
     m_source->setVisible(m_extended);
     m_source->setText(m_coreStore
-                          ? QStringLiteral("Ядро системных данных пользуется только ключами из своего хранилища, а не из ~/.ssh. "
-                                           "В таблице ваши ключи из %1 и ключи ядра: ключ с галочкой «Доступно ядру» "
-                                           "скопирован в хранилище ядра, без галочки ядро его не видит.")
+                          ? QStringLiteral("Ключи из %1 копируются в хранилище ядра сами: ими пользуются служба, веб-сервер "
+                                           "и ноды. Снятая галочка «Доступно ядру» убирает ключ из хранилища.")
                                 .arg(QDir::toNativeSeparators(m_sshDir))
                           : QStringLiteral("Ключи, которыми ядро подключается к хостам. Это файлы в каталоге %1 "
                                            "(пользовательские данные).")
@@ -272,6 +372,8 @@ void SshKeysWidget::reload()
                     m_coreDefault = key.toObject().value(QStringLiteral("name")).toString();
             buildRows();
             resolveFingerprints();
+            // Новый файл в ~/.ssh: скопируется и придёт событием core_keys.changed.
+            syncUserKeys(m_connection);
         }
         updateSourceLabel();
         fillTable();
@@ -455,12 +557,17 @@ void SshKeysWidget::setCoreAvailable(int row, bool available)
     if (!available) {
         if (coreName.isEmpty())
             return;
+        // Отпечаток ключа ядра посчитан по закрытой части, .pub пользователя может ей не соответствовать.
+        for (const QJsonValue &value : std::as_const(m_coreKeys))
+            if (value.toObject().value(QStringLiteral("name")).toString() == coreName)
+                setKeyExcluded(value.toObject().value(QStringLiteral("fingerprint")).toString(), true);
         m_connection->request(QByteArrayLiteral("DELETE"), QStringLiteral("/ssh/keys/%1").arg(encoded(coreName)), QJsonValue(),
                               {}, this, done);
         return;
     }
     if (!coreName.isEmpty())
         return;
+    setKeyExcluded(key.value(QStringLiteral("fingerprint")).toString(), false);
     const QString name = key.value(QStringLiteral("name")).toString();
     QFile file(userKeyPath(name));
     if (!file.open(QIODevice::ReadOnly)) {

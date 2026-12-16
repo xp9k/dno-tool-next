@@ -746,7 +746,17 @@ void WizardSshPage::collect(WizardContext &ctx)
     // Ключ берёт ядро: открытый извлекается из закрытого, если его файла нет.
     ctx.sshPublicKey.clear();
     ctx.sshKeyError.clear();
-    const QString name = selectedKeyName();
+    QString name = selectedKeyName();
+    const int row = m_keys->table()->currentRow();
+    if (m_keys->coreStore() && row >= 0 && row < m_keys->keys().size()) {
+        // Имя файла пользователя ядру не передаётся: под ним в хранилище может лежать другой ключ.
+        name = m_keys->keys().at(row).toObject().value(QStringLiteral("core_name")).toString();
+        if (name.isEmpty()) {
+            ctx.sshPrivateKeyPath.clear();
+            ctx.sshKeyError = QStringLiteral("Выбранный ключ не доступен ядру: поставьте галочку «Доступно ядру».");
+            return;
+        }
+    }
     bool done = false;
     QEventLoop loop;
     m_connection->request("POST", QStringLiteral("/setup/ssh-public"), QJsonObject{{QStringLiteral("name"), name}}, {}, this,

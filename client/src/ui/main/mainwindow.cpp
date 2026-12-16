@@ -272,6 +272,10 @@ MainWindow::MainWindow(CoreConnection *connection, const UiSettings &settings, Q
     connect(&m_reloadTimer, &QTimer::timeout, this, &MainWindow::reload);
 
     connect(m_connection, &CoreConnection::stateChanged, this, &MainWindow::onState);
+    connect(m_connection, &CoreConnection::stateChanged, this, [this] {
+        if (m_connection->isConnected())
+            syncUserKeys(m_connection);
+    });
     connect(m_connection, &CoreConnection::notice, this,
             [this](const QString &text) { showStatus(QStringLiteral("⚠ %1").arg(text), QStringLiteral("error")); });
     connect(m_connection, &CoreConnection::resyncRequired, this, &MainWindow::reload);

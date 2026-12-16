@@ -89,10 +89,14 @@ void adoptForThread()
     setThreadGroups(groupsOf(*user));
     ::setfsgid(user->gid);
     ::setfsuid(user->uid);
-    if (static_cast<unsigned>(::setfsuid(static_cast<uid_t>(-1))) == user->uid)
+    if (static_cast<unsigned>(::setfsuid(static_cast<uid_t>(-1))) == user->uid) {
         t_adopted = user;
-    else
+        // sudo и pkexec без окружения сеанса оставляют HOME=/root: ключи SSH, профиль и диалоги
+        // файлов искались бы в каталоге root, который пользователю не читается.
+        qputenv("HOME", user->home.toLocal8Bit());
+    } else {
         ::setfsgid(0);
+    }
 }
 
 RootFsScope::RootFsScope()
