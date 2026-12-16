@@ -26,6 +26,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSaveFile>
+#include <QScrollArea>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTimer>
@@ -111,7 +112,7 @@ AgentsDialog::AgentsDialog(CoreConnection *connection, QWidget *parent)
 {
     setSizeGripEnabled(true);
     setWindowTitle(QStringLiteral("Агенты хостов"));
-    resize(900, 560);
+    resize(900, 720);
     auto *layout = new QVBoxLayout(this);
     m_error = new QLabel;
     m_error->setWordWrap(true);
@@ -122,7 +123,11 @@ AgentsDialog::AgentsDialog(CoreConnection *connection, QWidget *parent)
     m_tasks = new AgentTasksWidget(connection);
     m_tabs->addTab(m_tasks, QStringLiteral("Задачи"));
     m_tabs->addTab(buildAgentsTab(), QStringLiteral("Агенты"));
-    m_tabs->addTab(buildServerTab(), QStringLiteral("Сервер"));
+    auto *serverScroll = new QScrollArea;
+    serverScroll->setFrameShape(QFrame::NoFrame);
+    serverScroll->setWidgetResizable(true);
+    serverScroll->setWidget(buildServerTab());
+    m_tabs->addTab(serverScroll, QStringLiteral("Сервер"));
     layout->addWidget(m_tabs, 1);
     auto *buttons = new QHBoxLayout;
     m_save = new QPushButton(QStringLiteral("Сохранить"));
@@ -270,11 +275,22 @@ QWidget *AgentsDialog::buildServerTab()
     m_fingerprint->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_fingerprint->setWordWrap(true);
     keyLayout->addWidget(m_fingerprint);
-    keyLayout->addWidget(new HintLabel(QStringLiteral(
-        "Пакет dno-agent (кнопка ниже, тот же ставит мастер) на хосте: sudo dnf install ./dno-agent-<версия>-1.noarch.rpm, "
-        "затем sudo dno-agent enroll '<ключ>'. "
-        "Для массовой установки положите ключ в /etc/dno-agent/enroll.key до установки пакета. "
-        "Агент с этим ключом ждёт одобрения на вкладке «Агенты».")));
+    auto *steps = new HintLabel(QStringLiteral(
+        "<ol style='margin: 0; -qt-list-indent: 1;'>"
+        "<li>Проверьте, что сервер агентов запущен, а его порт на этой машине доступен с хоста.</li>"
+        "<li>Нажмите «Сохранить пакет dno-agent…» и перенесите файл на хост.</li>"
+        "<li>Нажмите «Копировать ключ». В ключе есть секрет регистрации: не публикуйте его.</li>"
+        "<li>На хосте, в папке с пакетом, установите его:<br><code>sudo dnf install ./dno-agent-*.noarch.rpm</code></li>"
+        "<li>Зарегистрируйте агента, вставив ключ вместо &lt;ключ&gt;:<br><code>sudo dno-agent enroll '&lt;ключ&gt;'</code></li>"
+        "<li>На вкладке «Агенты» выберите новую запись и нажмите «Одобрить и привязать…».</li>"
+        "<li>Убедитесь, что состояние стало «На связи». Если нет, на хосте выполните:<br>"
+        "<code>systemctl status dno-agent.service</code><br><code>journalctl -u dno-agent.service -n 50</code></li>"
+        "</ol>"
+        "<p style='margin-bottom: 0;'>Массовая установка: вместо шага 5 до установки пакета запишите ключ в файл "
+        "<code>/etc/dno-agent/enroll.key</code> (доступ только администратору).</p>"));
+    steps->setTextFormat(Qt::RichText);
+    steps->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    keyLayout->addWidget(steps);
     m_enrollKey = new QLineEdit;
     m_enrollKey->setReadOnly(true);
     m_enrollKey->setEchoMode(QLineEdit::Password);
