@@ -15,6 +15,7 @@
 
 class QCheckBox;
 class QLabel;
+class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
 class QTableWidget;
@@ -59,6 +60,9 @@ public:
     QTreeWidget *hostTree() const { return m_hosts; }
     QTreeWidget *taskTree() const { return m_tasks; }
     QCheckBox *onlyAvailableCheck() const { return m_onlyAvailable; }
+    QCheckBox *onlyOnlineCheck() const { return m_onlyOnline; }
+    QLineEdit *hostSearch() const { return m_hostSearch; }
+    QLineEdit *taskSearch() const { return m_taskSearch; }
     QPushButton *okButton() const { return m_ok; }
 
 private:
@@ -66,6 +70,7 @@ private:
     void fillTasks(const QJsonArray &tree, QTreeWidgetItem *parent);
     void hostChecked(QTreeWidgetItem *item, int column);
     void applyFilter();
+    void applyTaskFilter();
     void update();
 
     void applyPreset();
@@ -77,6 +82,9 @@ private:
     QTreeWidget *m_hosts = nullptr;
     QTreeWidget *m_tasks = nullptr;
     QCheckBox *m_onlyAvailable = nullptr;
+    QCheckBox *m_onlyOnline = nullptr;
+    QLineEdit *m_hostSearch = nullptr;
+    QLineEdit *m_taskSearch = nullptr;
     QLabel *m_taskNote = nullptr;
     QLabel *m_summary = nullptr;
     QPushButton *m_ok = nullptr;

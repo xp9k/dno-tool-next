@@ -3,6 +3,7 @@
 #include "core/sessionuser.h"
 #include "ui/common/hintlabel.h"
 #include "ui/common/machinelock.h"
+#include "ui/main/devicetree.h"
 #include "ui/settings/agenttasks.h"
 
 #include <QApplication>
@@ -27,6 +28,9 @@
 #include <QSaveFile>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QTimer>
+#include <QFont>
+#include <QStandardItem>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -306,8 +310,10 @@ void AgentsDialog::reload()
             return;
         }
         m_connection->get(QStringLiteral("/hosts"), this, [this, document = result.object()](const ApiResult &hosts) {
-            if (hosts.ok)
-                m_hosts = agents::flattenHosts(hosts.object().value(QStringLiteral("tree")).toArray());
+            if (hosts.ok) {
+                m_hostTree = hosts.object().value(QStringLiteral("tree")).toArray();
+                m_hosts = agents::flattenHosts(m_hostTree);
+            }
             applyDocument(document);
             if (!m_loaded) {
                 m_loaded = true;
@@ -516,37 +522,91 @@ void AgentsDialog::approveSelected()
     dialog.setWindowTitle(QStringLiteral("Привязка агента «%1»").arg(item.value(QStringLiteral("hostname")).toString()));
     auto *layout = new QVBoxLayout(&dialog);
     auto *bindRadio = new QRadioButton(QStringLiteral("Привязать к хосту:"));
-    auto *hostCombo = new QComboBox;
-    QSet<QString> listed;
+    // Хосты - деревом с радиокнопками: подсказки ядра выделены жирным, хосты с агентом подписаны.
+    auto *search = new QLineEdit;
+    search->setPlaceholderText(QStringLiteral("Поиск хоста"));
+    search->setClearButtonEnabled(true);
+    auto *tree = new DeviceTreeView;
+    tree->setReadOnly(true);
+    tree->setSingleCheck(true);
+    tree->loadSnapshot(m_hostTree);
+    tree->setMinimumSize(360, 260);
+    QStringList hints;
+    QString preferred;
+    QSet<QString> suggested;
     for (const QJsonValue &value : item.value(QStringLiteral("suggestions")).toArray()) {
         const QJsonObject suggestion = value.toObject();
         const QString iid = suggestion.value(QStringLiteral("iid")).toString();
-        hostCombo->addItem(QStringLiteral("%1 (%2) - %3").arg(suggestion.value(QStringLiteral("name")).toString(),
-                                                              suggestion.value(QStringLiteral("host")).toString(),
-                                                              agents::reasonText(suggestion.value(QStringLiteral("reason")).toString())),
-                           iid);
-        listed.insert(iid);
+        const QString reason = agents::reasonText(suggestion.value(QStringLiteral("reason")).toString());
+        if (QStandardItem *hostItem = tree->hostItem(iid)) {
+            QFont font = hostItem->font();
+            font.setBold(true);
+            hostItem->setFont(font);
+            hostItem->setToolTip(QStringLiteral("Подходит: %1").arg(reason));
+            if (preferred.isEmpty())
+                preferred = iid;
+            suggested.insert(iid);
+        }
+        hints << QStringLiteral("%1 (%2) - %3").arg(suggestion.value(QStringLiteral("name")).toString(),
+                                                    suggestion.value(QStringLiteral("host")).toString(), reason);
     }
-    for (const agents::HostChoice &host : m_hosts) {
-        if (listed.contains(host.iid) || host.iid.isEmpty())
-            continue;
-        const QString path = host.folder.isEmpty() ? QString() : host.folder.join(QStringLiteral(" / ")) + QStringLiteral(" / ");
-        hostCombo->addItem(QStringLiteral("%1%2 (%3)%4").arg(path, host.name, host.host,
-                                                             bound.contains(host.iid) ? QStringLiteral(" - есть агент") : QString()),
-                           host.iid);
+    for (const QString &iid : std::as_const(bound)) {
+        if (QStandardItem *hostItem = tree->hostItem(iid)) {
+            hostItem->setText(hostItem->text() + QStringLiteral(" - есть агент"));
+            hostItem->setToolTip(QStringLiteral("К хосту привязан другой агент: привязка заменит его"));
+        }
     }
     const QString current = item.value(QStringLiteral("host_iid")).toString();
-    if (!current.isEmpty())
-        hostCombo->setCurrentIndex(std::max(0, hostCombo->findData(current)));
+    if (!current.isEmpty() && tree->hostItem(current))
+        preferred = current;
+    if (QStandardItem *hostItem = tree->hostItem(preferred)) {
+        hostItem->setCheckState(Qt::Checked);
+        for (QStandardItem *parent = hostItem->parent(); parent; parent = parent->parent())
+            tree->expand(parent->index());
+        tree->setCurrentIndex(hostItem->index());
+        QTimer::singleShot(0, tree, [tree, index = QPersistentModelIndex(hostItem->index())] {
+            if (index.isValid())
+                tree->scrollTo(index);
+        });
+    }
+    const bool haveHosts = !m_hosts.isEmpty();
     auto *createRadio = new QRadioButton(QStringLiteral("Создать хост в корне дерева:"));
     auto *nameEdit = new QLineEdit(item.value(QStringLiteral("hostname")).toString().section(QLatin1Char('.'), 0, 0));
     auto *group = new QButtonGroup(&dialog);
     group->addButton(bindRadio);
     group->addButton(createRadio);
-    (hostCombo->count() ? bindRadio : createRadio)->setChecked(true);
-    bindRadio->setEnabled(hostCombo->count() > 0);
+    (haveHosts ? bindRadio : createRadio)->setChecked(true);
+    bindRadio->setEnabled(haveHosts);
     layout->addWidget(bindRadio);
-    layout->addWidget(hostCombo);
+    if (!hints.isEmpty())
+        layout->addWidget(new HintLabel(QStringLiteral("Подходят по отчёту агента: %1").arg(hints.join(QStringLiteral("; ")))));
+    auto *onlySuggested = new QCheckBox(QStringLiteral("Только подходящие"));
+    onlySuggested->setToolTip(QStringLiteral("Хосты, которые ядро нашло по адресам, MAC и имени из отчёта агента"));
+    onlySuggested->setEnabled(!suggested.isEmpty());
+    auto *onlyFree = new QCheckBox(QStringLiteral("Только без агента"));
+    onlyFree->setToolTip(QStringLiteral("Скрыть хосты, к которым привязан другой агент"));
+    auto *filters = new QHBoxLayout;
+    filters->addWidget(search, 1);
+    filters->addWidget(onlySuggested);
+    filters->addWidget(onlyFree);
+    const auto refilter = [=] {
+        const bool bySuggestion = onlySuggested->isChecked();
+        const bool byFree = onlyFree->isChecked();
+        if (bySuggestion || byFree)
+            // Отмеченный хост виден всегда: иначе выбор пропал бы из вида.
+            tree->setHostFilter([=](const QString &iid, const QJsonObject &) {
+                return iid == tree->singleCheckedIid()
+                       || ((!bySuggestion || suggested.contains(iid)) && (!byFree || !bound.contains(iid)));
+            });
+        else
+            tree->setHostFilter({});
+        tree->applyFilter(search->text());
+    };
+    connect(search, &QLineEdit::textChanged, &dialog, refilter);
+    connect(onlySuggested, &QCheckBox::toggled, &dialog, refilter);
+    connect(onlyFree, &QCheckBox::toggled, &dialog, refilter);
+    layout->addLayout(filters);
+    layout->addWidget(tree, 1);
     layout->addWidget(createRadio);
     layout->addWidget(nameEdit);
     layout->addWidget(new HintLabel(QStringLiteral(
@@ -555,10 +615,25 @@ void AgentsDialog::approveSelected()
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons);
+    const auto sync = [=] {
+        const bool binding = bindRadio->isChecked();
+        search->setEnabled(binding);
+        onlySuggested->setEnabled(binding && !suggested.isEmpty());
+        onlyFree->setEnabled(binding);
+        tree->setEnabled(binding);
+        nameEdit->setEnabled(!binding);
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(binding ? !tree->singleCheckedIid().isEmpty()
+                                                                  : !nameEdit->text().trimmed().isEmpty());
+    };
+    connect(bindRadio, &QRadioButton::toggled, &dialog, sync);
+    connect(tree, &DeviceTreeView::checkedChanged, &dialog, sync);
+    connect(nameEdit, &QLineEdit::textChanged, &dialog, sync);
+    sync();
+    dialog.resize(520, 560);
     if (dialog.exec() != QDialog::Accepted)
         return;
     if (bindRadio->isChecked())
-        approve(agentId, hostCombo->currentData().toString());
+        approve(agentId, tree->singleCheckedIid());
     else
         approve(agentId, QString(), nameEdit->text().trimmed());
 }

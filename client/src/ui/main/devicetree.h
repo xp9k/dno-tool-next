@@ -84,6 +84,10 @@ public:
     QHash<QString, QString> hostPaths() const;
     void setStatuses(const QHash<QString, bool> &statuses);
     void applyFilter(const QString &text);
+    // Дополнительный отбор хостов для applyFilter (флажки окон): false - хост скрыт, папки без
+    // видимых хостов тоже. Пусто - без отбора. После смены условий - applyFilter заново.
+    using HostFilter = std::function<bool(const QString &iid, const QJsonObject &host)>;
+    void setHostFilter(HostFilter filter) { m_hostFilter = std::move(filter); }
     QStringList expandedPaths() const;
     void setExpandedPaths(const QStringList &paths);
     QStandardItemModel *treeModel() const { return m_model; }
@@ -186,6 +190,7 @@ private:
     QStandardItemModel *m_model;
     QHash<QString, bool> m_statuses;
     HostIconProvider m_iconProvider;
+    HostFilter m_hostFilter;
     bool m_cascading = false;
     // Идёт перенос перетаскиванием (сброс и удаление исходных строк): строки модели ещё не
     // согласованы, отметки и сохранение - после него (m_moved: сброс состоялся).

@@ -7,6 +7,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <algorithm>
 #include <functional>
 #include <QBrush>
 #include <QCheckBox>
@@ -22,6 +23,7 @@
 #include <QTreeWidgetItemIterator>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -150,6 +152,9 @@ void setupTable(QTableWidget *table)
 
 constexpr int IidRole = Qt::UserRole;
 constexpr int ParamsRole = Qt::UserRole + 1;
+// Адрес хоста и признак «агент на связи» для отбора.
+constexpr int AddressRole = Qt::UserRole + 2;
+constexpr int OnlineRole = Qt::UserRole + 3;
 
 } // namespace
 
@@ -170,6 +175,10 @@ AgentRunDialog::AgentRunDialog(CoreConnection *connection, const QJsonArray &age
     auto *leftLayout = new QVBoxLayout(left);
     leftLayout->setContentsMargins(0, 0, 0, 0);
     leftLayout->addWidget(new QLabel(QStringLiteral("Хосты")));
+    m_hostSearch = new QLineEdit;
+    m_hostSearch->setPlaceholderText(QStringLiteral("Поиск хоста: имя или адрес"));
+    m_hostSearch->setClearButtonEnabled(true);
+    leftLayout->addWidget(m_hostSearch);
     m_hosts = new QTreeWidget;
     m_hosts->setHeaderHidden(true);
     leftLayout->addWidget(m_hosts, 1);
@@ -177,12 +186,19 @@ AgentRunDialog::AgentRunDialog(CoreConnection *connection, const QJsonArray &age
     m_onlyAvailable->setChecked(true);
     m_onlyAvailable->setToolTip(QStringLiteral("Скрыть хосты без агента или без разрешения «Агент выполняет задачи»"));
     leftLayout->addWidget(m_onlyAvailable);
+    m_onlyOnline = new QCheckBox(QStringLiteral("Только агенты на связи"));
+    m_onlyOnline->setToolTip(QStringLiteral("Скрыть хосты, агент которых сейчас не на связи"));
+    leftLayout->addWidget(m_onlyOnline);
     split->addWidget(left);
     auto *right = new QWidget;
     m_taskPane = right;
     auto *rightLayout = new QVBoxLayout(right);
     rightLayout->setContentsMargins(0, 0, 0, 0);
     rightLayout->addWidget(new QLabel(QStringLiteral("Задача")));
+    m_taskSearch = new QLineEdit;
+    m_taskSearch->setPlaceholderText(QStringLiteral("Поиск задачи"));
+    m_taskSearch->setClearButtonEnabled(true);
+    rightLayout->addWidget(m_taskSearch);
     m_tasks = new QTreeWidget;
     m_tasks->setHeaderHidden(true);
     rightLayout->addWidget(m_tasks, 1);
@@ -209,6 +225,9 @@ AgentRunDialog::AgentRunDialog(CoreConnection *connection, const QJsonArray &age
             accept();
     });
     connect(m_onlyAvailable, &QCheckBox::toggled, this, &AgentRunDialog::applyFilter);
+    connect(m_onlyOnline, &QCheckBox::toggled, this, &AgentRunDialog::applyFilter);
+    connect(m_hostSearch, &QLineEdit::textChanged, this, &AgentRunDialog::applyFilter);
+    connect(m_taskSearch, &QLineEdit::textChanged, this, &AgentRunDialog::applyTaskFilter);
 
     if (connection) {
         connection->get(QStringLiteral("/hosts"), this, [this, connection](const ApiResult &hosts) {
@@ -232,6 +251,7 @@ void AgentRunDialog::populate(const QJsonArray &hostTree, const QJsonArray &task
     fillTasks(taskTree, nullptr);
     applyPreset();
     applyFilter();
+    applyTaskFilter();
     update();
 }
 
@@ -299,6 +319,7 @@ void AgentRunDialog::fillHosts(const QJsonArray &tree, QTreeWidgetItem *parent)
         auto *item = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(m_hosts);
         const QString iid = object.value(QStringLiteral("iid")).toString();
         item->setText(0, object.value(QStringLiteral("name")).toString());
+        item->setData(0, AddressRole, object.value(QStringLiteral("host")).toString());
         const QJsonObject agent = m_agents.value(iid);
         QString reason;
         if (agent.isEmpty())
@@ -307,6 +328,7 @@ void AgentRunDialog::fillHosts(const QJsonArray &tree, QTreeWidgetItem *parent)
             reason = QStringLiteral("У агента не включено «Агент выполняет задачи» (вкладка «Агент» свойств хоста)");
         if (reason.isEmpty()) {
             const bool online = agent.value(QStringLiteral("online")).toBool();
+            item->setData(0, OnlineRole, online);
             item->setIcon(0, icons::icon(online ? QStringLiteral("online") : QStringLiteral("offline")));
             item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
             item->setCheckState(0, Qt::Unchecked);
@@ -366,23 +388,58 @@ void collectHosts(QTreeWidgetItem *item, QList<QTreeWidgetItem *> &out)
         collectHosts(item->child(i), out);
 }
 
-// Папка скрыта, если в ней нечего показать; хост без возможности запуска - при включённом фильтре.
-bool hideBranch(QTreeWidgetItem *item, bool onlyAvailable)
+// Условия отбора хостов окна.
+struct HostFilter {
+    QString needle;
+    bool onlyAvailable = false;
+    bool onlyOnline = false;
+};
+
+// Папка скрыта, если в ней нечего показать; хост - если не проходит отбор. Папка, имя которой
+// совпало с поиском, показывает все свои хосты (остальные условия действуют).
+bool hideBranch(QTreeWidgetItem *item, const HostFilter &filter, bool folderMatched = false)
 {
-    if (item->childCount() == 0 && item->data(0, ParamsRole).toBool()) {
-        item->setHidden(onlyAvailable);
-        return onlyAvailable;
+    if (item->childCount() == 0 && (isHost(item) || item->data(0, ParamsRole).toBool())) {
+        const bool available = isHost(item);
+        const bool matched = folderMatched || filter.needle.isEmpty()
+                             || item->text(0).toLower().contains(filter.needle)
+                             || item->data(0, AddressRole).toString().toLower().contains(filter.needle);
+        const bool hide = !matched || (filter.onlyAvailable && !available)
+                          || (filter.onlyOnline && !(available && item->data(0, OnlineRole).toBool()));
+        item->setHidden(hide);
+        return hide;
     }
-    if (isHost(item)) {
-        item->setHidden(false);
-        return false;
-    }
+    const bool matched = folderMatched || (!filter.needle.isEmpty() && item->text(0).toLower().contains(filter.needle));
     bool allHidden = true;
     for (int i = 0; i < item->childCount(); ++i)
-        if (!hideBranch(item->child(i), onlyAvailable))
+        if (!hideBranch(item->child(i), filter, matched))
             allHidden = false;
-    const bool hide = onlyAvailable && allHidden;
+    const bool filtering = filter.onlyAvailable || filter.onlyOnline || !filter.needle.isEmpty();
+    const bool hide = filtering && allHidden;
     item->setHidden(hide);
+    if (!hide && !filter.needle.isEmpty())
+        item->setExpanded(true);
+    return hide;
+}
+
+// Задачи по имени и описанию; папка с совпавшим именем показывает все свои задачи.
+bool hideTask(QTreeWidgetItem *item, const QString &needle, bool folderMatched = false)
+{
+    if (!item->data(0, IidRole).toString().isEmpty()) {
+        const bool hide = !folderMatched && !needle.isEmpty() && !item->text(0).toLower().contains(needle)
+                          && !item->toolTip(0).toLower().contains(needle);
+        item->setHidden(hide);
+        return hide;
+    }
+    const bool matched = folderMatched || (!needle.isEmpty() && item->text(0).toLower().contains(needle));
+    bool allHidden = true;
+    for (int i = 0; i < item->childCount(); ++i)
+        if (!hideTask(item->child(i), needle, matched))
+            allHidden = false;
+    const bool hide = !needle.isEmpty() && allHidden;
+    item->setHidden(hide);
+    if (!hide && !needle.isEmpty())
+        item->setExpanded(true);
     return hide;
 }
 
@@ -390,8 +447,16 @@ bool hideBranch(QTreeWidgetItem *item, bool onlyAvailable)
 
 void AgentRunDialog::applyFilter()
 {
+    const HostFilter filter{m_hostSearch->text().trimmed().toLower(), m_onlyAvailable->isChecked(), m_onlyOnline->isChecked()};
     for (int i = 0; i < m_hosts->topLevelItemCount(); ++i)
-        hideBranch(m_hosts->topLevelItem(i), m_onlyAvailable->isChecked());
+        hideBranch(m_hosts->topLevelItem(i), filter);
+}
+
+void AgentRunDialog::applyTaskFilter()
+{
+    const QString needle = m_taskSearch->text().trimmed().toLower();
+    for (int i = 0; i < m_tasks->topLevelItemCount(); ++i)
+        hideTask(m_tasks->topLevelItem(i), needle);
 }
 
 void AgentRunDialog::hostChecked(QTreeWidgetItem *item, int column)
@@ -403,6 +468,9 @@ void AgentRunDialog::hostChecked(QTreeWidgetItem *item, int column)
         // Папка: состояние переходит на все её доступные хосты.
         QList<QTreeWidgetItem *> hosts;
         collectHosts(item, hosts);
+        // Отбор окна: папка отмечает только видимые хосты.
+        hosts.erase(std::remove_if(hosts.begin(), hosts.end(), [](QTreeWidgetItem *host) { return host->isHidden(); }),
+                    hosts.end());
         const Qt::CheckState state = item->checkState(0) == Qt::Unchecked ? Qt::Unchecked : Qt::Checked;
         for (QTreeWidgetItem *host : hosts)
             host->setCheckState(0, state);

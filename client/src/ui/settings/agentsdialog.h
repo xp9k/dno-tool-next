@@ -112,6 +112,8 @@ private:
     double m_now = 0;
     QJsonArray m_items;
     QList<agents::HostChoice> m_hosts;
+    // Дерево `GET /hosts` для окна привязки.
+    QJsonArray m_hostTree;
 
     QTabWidget *m_tabs = nullptr;
     AgentTasksWidget *m_tasks = nullptr;

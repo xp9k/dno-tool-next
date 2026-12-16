@@ -712,13 +712,14 @@ bool DeviceTreeView::filterItem(QStandardItem *item, const QString &needle)
         bool anyChild = false;
         for (int row = 0; row < item->rowCount(); ++row)
             anyChild = filterItem(item->child(row), needle) || anyChild;
-        visible = needle.isEmpty() || anyChild || item->text().toLower().contains(needle);
-        if (!needle.isEmpty() && anyChild)
+        visible = anyChild || (!m_hostFilter && (needle.isEmpty() || item->text().toLower().contains(needle)));
+        if ((!needle.isEmpty() || m_hostFilter) && anyChild)
             setExpanded(item->index(), true);
     } else {
         const QJsonObject host = hostJson(item);
-        visible = needle.isEmpty() || item->text().toLower().contains(needle)
-                  || host.value(QStringLiteral("host")).toString().toLower().contains(needle);
+        visible = (needle.isEmpty() || item->text().toLower().contains(needle)
+                   || host.value(QStringLiteral("host")).toString().toLower().contains(needle))
+                  && (!m_hostFilter || m_hostFilter(item->data(IidRole).toString(), host));
     }
     const QModelIndex index = item->index();
     setRowHidden(index.row(), index.parent(), !visible);
