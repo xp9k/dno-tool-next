@@ -250,7 +250,8 @@ def device_of(runtime: Any, iid: str) -> Any:
 
 def register_tool_routes(app: FastAPI, runtime: Any, current_session: Any, secure_session: Any,
                          public_url: Any) -> None:
-    """Инструменты рабочего стола: файлы, карточка устройства, сканер, пинг, ресурсы, камеры."""
+    """Инструменты рабочего стола: файлы, карточка устройства, сканер, пинг, ресурсы, камеры, задания агентов."""
+    from core.web.agent_jobs_api import install_agent_jobs_routes
     from core.web.camera_api import install_camera_routes
     from core.web.desktop_api import install_desktop_routes
     from core.web.device_info_api import install_device_info_routes
@@ -269,5 +270,6 @@ def register_tool_routes(app: FastAPI, runtime: Any, current_session: Any, secur
         install_desktop_routes(app, runtime, current_session, lambda: runtime.settings.thread_count),
         install_scanner_routes(app, runtime, current_session),
         install_camera_routes(app, runtime, current_session),
+        install_agent_jobs_routes(app, runtime, current_session),
     ]
     app.state.on_shutdown.extend(shutdowns)

@@ -7,6 +7,7 @@
         ['pinger', 'Пингер', 'menu_ping'],
         ['cameras', 'Камеры ЕЦХД', 'camera'],
         ['resources', 'Ресурсы', 'menu_monitoring'],
+        ['agent-jobs', 'Задания агентов', 'agent_jobs'],
         // Окна хоста открываются только с карточки устройства, в Dock видны, пока открыты.
         ['device-info', 'Сведения', 'menu_info', true],
         ['terminal', 'Терминал', 'menu_terminal', true],

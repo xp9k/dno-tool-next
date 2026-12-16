@@ -1,0 +1,70 @@
+"""Задания агентов в браузере: запуски задач на агентах хостов, итог по хостам и вывод команд.
+
+Окно только читает запуски, отменяет идущие и повторяет запуск на тех же агентах (повтор - новый запуск с
+теми же шагами, подписывает ядро). Новые запуски и разрешение выполнять задачи - в программе.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from pydantic import BaseModel, ConfigDict
+
+from core.errors import CoreError
+from core.web.auth import Session
+
+PREFIX = "/api/tools/agent-jobs"
+
+
+class RetryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    only_failed: bool = True
+
+
+def install_agent_jobs_routes(app: FastAPI, runtime: Any,
+                              current_session: Callable[..., Session]) -> Callable[[], None]:
+    """Маршруты окна «Задания агентов»; возвращает остановку (держать нечего)."""
+
+    def jobs() -> Any:
+        service = getattr(runtime, "agents", None)
+        if service is None:
+            raise HTTPException(503, "Агенты хостов недоступны")
+        return service.jobs
+
+    def call(fn: Callable[..., Any], *args: Any) -> Any:
+        try:
+            return fn(*args)
+        except CoreError as error:
+            raise HTTPException(error.status, error.message) from None
+
+    @app.get(f"{PREFIX}/runs")
+    def agent_runs(_session: Session = Depends(current_session)) -> dict:
+        """Запуски, новые выше, с именами хостов; `now` - время ядра (длительность идущих заданий)."""
+        service = jobs()
+        items = call(service.runs)
+        names = call(service.host_names, [item["run_id"] for item in items])
+        for item in items:
+            item["hosts"] = names.get(item["run_id"], [])
+        return {"items": items, "now": time.time()}
+
+    @app.get(f"{PREFIX}/runs/{{run_id}}")
+    def agent_run(run_id: str, _session: Session = Depends(current_session)) -> dict:
+        return {**call(jobs().run, run_id), "now": time.time()}
+
+    @app.get(f"{PREFIX}/jobs/{{job_id}}/output")
+    def agent_job_output(job_id: str, since: int = Query(0, ge=0),
+                         _session: Session = Depends(current_session)) -> dict:
+        return call(jobs().output, job_id, since)
+
+    @app.post(f"{PREFIX}/runs/{{run_id}}/cancel")
+    def agent_run_cancel(run_id: str, _session: Session = Depends(current_session)) -> dict:
+        return {"cancelled": call(jobs().cancel, run_id)}
+
+    @app.post(f"{PREFIX}/runs/{{run_id}}/retry")
+    def agent_run_retry(run_id: str, payload: RetryRequest, _session: Session = Depends(current_session)) -> dict:
+        return call(jobs().retry, run_id, payload.only_failed)
+
+    return lambda: None

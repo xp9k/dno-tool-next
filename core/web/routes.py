@@ -42,8 +42,8 @@ LIVE_CHECK_SEC = 5.0
 VEYON_ICON_FEATURES = ("lock", "unlock", "powerdown", "reboot", "logoff", "lock_input", "unlock_input", "login",
                        "website", "start_app", "message", "power_on", "restart_service")
 DESKTOP_ICONS = (
-    "menu_hosts", "menu_scanner", "menu_ping", "camera", "menu_monitoring", "menu_info", "menu_terminal", "menu_sftp",
-    "folder", "menu_import", "menu_export", "menu_delete", "menu_camera_view", "menu_camera_record",
+    "menu_hosts", "menu_scanner", "menu_ping", "camera", "menu_monitoring", "agent_jobs", "menu_info", "menu_terminal",
+    "menu_sftp", "folder", "menu_import", "menu_export", "menu_delete", "menu_camera_view", "menu_camera_record",
     "menu_camera_stop", "menu_abort", "command_ssh", "command_local", "command_sftp", "command_background",
     "command_desktop_session", "menu_refresh", "menu_up", "menu_add_folder", "menu_upload", "menu_download",
     "menu_rename", "menu_save", "camera_view_list", "camera_view_1", "camera_view_4", "camera_view_6",

@@ -288,6 +288,17 @@ class AgentJobs:
         return {**run, "steps": steps, "jobs": jobs, "counts": counts, "total": len(jobs),
                 "state": self._state(counts)}
 
+    def host_names(self, run_ids: list[str]) -> dict[str, list[str]]:
+        """Имена хостов запусков по алфавиту (подпись и поиск в списке запусков)."""
+        found: dict[str, list[str]] = {run_id: [] for run_id in run_ids}
+        for start in range(0, len(run_ids), 400):
+            part = run_ids[start:start + 400]
+            for run_id, name in self._db.query(
+                    f"SELECT run_id, host_name FROM agent_jobs WHERE run_id IN ({', '.join('?' * len(part))}) "
+                    "ORDER BY host_name COLLATE NOCASE, rowid", tuple(part)):
+                found[run_id].append(name or "")
+        return found
+
     def output(self, job_id: str, since: int = 0) -> dict[str, Any]:
         """Вывод задания после порции `since` (клиент дочитывает по номеру)."""
         found = self._db.query("SELECT last_seq, truncated, status FROM agent_jobs WHERE job_id=?", (job_id,))
