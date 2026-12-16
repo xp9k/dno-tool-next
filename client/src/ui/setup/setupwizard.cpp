@@ -441,16 +441,8 @@ void WizardHostsPage::openScanner()
 {
     // Своё окно сканера мастера: отмеченные хосты попадают в черновик, а не в список программы.
     IPScannerDialog dialog(m_connection, this);
-    m_scanner = &dialog;
     connect(&dialog, &IPScannerDialog::devicesExported, this, &WizardHostsPage::importDevices);
     dialog.exec();
-    m_scanner = nullptr;
-}
-
-void WizardHostsPage::handleEvent(const QString &type, const QJsonObject &data)
-{
-    if (m_scanner)
-        m_scanner->handleEvent(type, data);
 }
 
 void WizardHostsPage::importDevices(const QList<QJsonObject> &devices)
@@ -1071,12 +1063,9 @@ SetupWizardDialog::SetupWizardDialog(CoreConnection *connection, CoreData *data,
     m_draft->setSettings(data->settings());
     m_draft->setCredentials(data->credentialSet());
     buildUi();
-    // События сканера мастера (его окно своё, не окно главного окна).
     connect(connection, &CoreConnection::eventReceived, this, [this](const QJsonObject &event) {
         const QString type = event.value(QStringLiteral("type")).toString();
-        if (type.startsWith(QLatin1String("scan.")))
-            m_hosts->handleEvent(type, event.value(QStringLiteral("data")).toObject());
-        else if (type.startsWith(QLatin1String("setup.install.")))
+        if (type.startsWith(QLatin1String("setup.install.")))
             m_install->handleEvent(type, event.value(QStringLiteral("data")).toObject());
     });
     // Данные прежней версии найдены - первый шаг «Миграция». Найденное отмечается для переноса, только

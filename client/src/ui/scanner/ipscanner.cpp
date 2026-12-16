@@ -799,6 +799,14 @@ IPScannerDialog::IPScannerDialog(CoreConnection *connection, QWidget *parent) : 
     setSizeGripEnabled(true);
     setWindowTitle(QStringLiteral("Сканер хостов"));
     initUi();
+    // Окно само слушает ядро: его открывают главное окно, настройки камер и мастер настройки.
+    connect(m_connection, &CoreConnection::eventReceived, this, [this](const QJsonObject &event) {
+        handleEvent(event.value(QStringLiteral("type")).toString(), event.value(QStringLiteral("data")).toObject());
+    });
+    connect(m_connection, &CoreConnection::stateChanged, this, [this](CoreConnection::State state) {
+        if (state != CoreConnection::State::Connected)
+            connectionLost();
+    });
     loadSettings(false);
 }
 
@@ -1722,6 +1730,14 @@ void IPScannerDialog::closeEvent(QCloseEvent *event)
             }
             m_closingAfterAbort = true;
             cancelScan();
+        } else if (m_scanInProgress) {
+            // Повторное закрытие: итога отмены нет, окно его больше не ждёт.
+            m_closingAfterAbort = false;
+            m_scanId.clear();
+            m_outcome = QStringLiteral("cancelled");
+            finishScanUi();
+            event->accept();
+            return;
         }
         // Окно закроется по завершении скана в ядре.
         event->ignore();

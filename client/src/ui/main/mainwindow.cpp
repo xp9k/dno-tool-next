@@ -1685,9 +1685,6 @@ void MainWindow::onEvent(const QJsonObject &event)
         }
     } else if (type == QLatin1String(protocol::event::FeatureResult)) {
         m_features->handleEvent(data);
-    } else if (type.startsWith(QLatin1String("scan."))) {
-        if (m_scannerDialog)
-            m_scannerDialog->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("sftp.")) || type.startsWith(QLatin1String("terminal."))) {
         for (const QPointer<SftpDialog> &dialog : m_sftpDialogs) {
             if (dialog)
@@ -1708,8 +1705,6 @@ void MainWindow::onState(CoreConnection::State state, const QString &text)
     m_treeToolbar->addDevice->setEnabled(online);
     m_treeToolbar->addRange->setEnabled(online);
     m_treeToolbar->sort->setEnabled(online);
-    if (!online && m_scannerDialog)
-        m_scannerDialog->connectionLost();
     if (!online) {
         for (const QPointer<SftpDialog> &dialog : m_sftpDialogs) {
             if (dialog)

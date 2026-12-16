@@ -33,7 +33,6 @@ class CredentialSelector;
 class CoreConnection;
 class CoreData;
 class DeviceTreeView;
-class IPScannerDialog;
 class SshKeysWidget;
 class VeyonConfigWidget;
 class VncConfigWidget;
@@ -130,8 +129,6 @@ public:
     QToolButton *helpButton() const { return m_help; }
     // Импорт отмеченных хостов сканера в выделенную папку (иначе в корень).
     void importDevices(const QList<QJsonObject> &devices);
-    // Событие ядра для окна сканера мастера.
-    void handleEvent(const QString &type, const QJsonObject &data);
 
 private:
     void showCredentialsHelp();
@@ -151,7 +148,6 @@ private:
     QPushButton *m_addFolder;
     QPushButton *m_clear;
     DeviceTreeView *m_tree;
-    QPointer<IPScannerDialog> m_scanner;
 };
 
 class WizardCommandsPage : public WizardPage
