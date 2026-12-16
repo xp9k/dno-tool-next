@@ -53,6 +53,7 @@ add_library(dnoclient STATIC
     src/core/brokerclient.h src/core/brokerclient.cpp
     src/core/storagelocation.h src/core/storagelocation.cpp
     src/core/sessionuser.h src/core/sessionuser.cpp
+    src/core/singleinstance.h src/core/singleinstance.cpp
     src/core/tooldata.h src/core/tooldata.cpp
     src/core/discovery.h src/core/discovery.cpp
     # Протокол VNC

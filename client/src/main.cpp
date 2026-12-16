@@ -2,6 +2,7 @@
 
 #include "core/corelauncher.h"
 #include "core/sessionuser.h"
+#include "core/singleinstance.h"
 #include "core/storagelocation.h"
 #include "core/coreconnection.h"
 #include "protocol/paths.h"
@@ -737,13 +738,21 @@ static int runApp(int argc, char *argv[])
     // вида окон QSettings).
     QLockFile lock(dno::paths::dnoToolLockFile(base));
     lock.setStaleLockTime(0);
-    if (!parser.isSet(snapshot) && !lock.tryLock(parser.isSet(waitLock) ? 15'000 : 0)) {
-        qint64 pid = 0;
-        QString host, appName;
-        lock.getLockInfo(&pid, &host, &appName);
-        QMessageBox::warning(nullptr, QStringLiteral("DNO Tool"),
-                             QStringLiteral("Программа уже запущена (PID %1).").arg(pid));
-        return 1;
+    // Повторный запуск показывает окно работающего: оно могло быть спрятано в трей.
+    dno::SingleInstance instance(dno::paths::dnoToolLockFile(base));
+    if (!parser.isSet(snapshot)) {
+        if (!dno::SingleInstance::acquire(lock, parser.isSet(waitLock) ? 15'000 : 0)) {
+            if (instance.requestShow())
+                return 0;
+            qint64 pid = 0;
+            QString host, appName;
+            lock.getLockInfo(&pid, &host, &appName);
+            QMessageBox::warning(nullptr, QStringLiteral("DNO Tool"),
+                                 QStringLiteral("Программа уже запущена (PID %1), но не отвечает. "
+                                                "Завершите этот процесс и запустите программу снова.").arg(pid));
+            return 1;
+        }
+        instance.listen();
     }
 
     // Данные - пользовательские или системные (системные - только с правами администратора).
@@ -770,6 +779,12 @@ static int runApp(int argc, char *argv[])
     dno::CoreConnection connection(storage.base, launcher);
     dno::MainWindow window(&connection, settings);
     window.show();
+    QObject::connect(&instance, &dno::SingleInstance::showRequested, &window, [&window] {
+        window.setWindowState(window.windowState() & ~Qt::WindowMinimized);
+        window.show();
+        window.raise();
+        window.activateWindow();
+    });
     window.setStorageNotice(storage.reason);
     connection.start();
 
