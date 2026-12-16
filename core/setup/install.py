@@ -288,7 +288,7 @@ class SetupInstallService:
             raise Invalid("Сервер агентов не запущен: включите его на шаге «Агент» или в окне «Агенты хостов»")
         agents = self._runtime.agents
         name, package = bundled_package()
-        return AgentPlan(issue_ticket=agents.issue_ticket, core_addresses=agents.core_addresses,
+        return AgentPlan(issue_ticket=lambda iid: agents.issue_ticket(iid, "установка мастером настройки"), core_addresses=agents.core_addresses,
                          wait_report=agents.wait_report, port=agents.config().listen_port,
                          fingerprint=agents.fingerprint(), package_name=name, package=package,
                          version=__version__)

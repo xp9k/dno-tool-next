@@ -1,7 +1,7 @@
 """Агенты хостов: регистрация, отчёты, привязка к хостам и защита от дублей.
 
 Регистрация (`enroll`): по одноразовому тикету мастера - агент сразу привязан к хосту, для
-которого тикет выдан; по секрету ключа ручной установки - агент ждёт одобрения. Без тикета или
+которого тикет выдан, с отметками `update_host` и `allow_jobs`; по секрету ключа ручной установки - агент ждёт одобрения. Без тикета или
 секрета регистрации нет. Токен агента хранится хэшем.
 
 Дубли:
@@ -17,7 +17,7 @@
 5. Номер отчёта (`seq`, время агента в мс) отбрасывает повторы и старые отчёты.
 
 Запись хоста по отчёту - только при отметке привязки `update_host` (вкладка «Агент» свойств хоста,
-по умолчанию выключена): адрес меняется, только если это IP, которого у
+включена при привязке тикетом, иначе выключена): адрес меняется, только если это IP, которого у
 агента больше нет, новый адрес - адрес отправителя и он есть среди адресов агента (без NAT), и ни
 у какого другого хоста этого адреса нет; имя DNS в адресе и подпись хоста не трогаются. MAC
 заполняется, если пуст, и меняется на MAC интерфейса связи, если прежний агенту не принадлежит.
@@ -188,6 +188,14 @@ def same_machine(row: dict[str, Any], ident: Identity) -> bool | None:
     if row.get("machine_id") and ident.machine_id:
         return row["machine_id"] == ident.machine_id
     return None
+
+
+_UPDATE_NOTES = ("Адрес ", "Запись хоста не обновлена")
+
+
+def _without_update_note(note: str) -> str:
+    """Комментарий агента без предупреждения правки хоста (оно пишется заново по отчёту)."""
+    return "" if note.startswith(_UPDATE_NOTES) else note
 
 
 def _description(ident: Identity) -> dict[str, Any]:
@@ -364,22 +372,22 @@ class AgentService:
 
     # --- Тикеты мастера ---------------------------------------------------------------
 
-    def issue_ticket(self, host_iid: str) -> str:
-        """Одноразовый тикет регистрации агента на хосте (мастер настройки)."""
+    def issue_ticket(self, host_iid: str, reason: str = "тикет из окна «Агенты хостов»") -> str:
+        """Одноразовый тикет регистрации агента на хосте; reason попадает в комментарий привязки."""
         self._hosts.get(host_iid)
         ticket = secrets.random_token(24)
         now = time.time()
         with self._lock:
             self._tickets = {key: value for key, value in self._tickets.items() if value[1] > now}
-            self._tickets[secrets.hash_token(ticket)] = (host_iid, now + TICKET_TTL_SEC)
+            self._tickets[secrets.hash_token(ticket)] = (host_iid, now + TICKET_TTL_SEC, reason)
         return ticket
 
-    def _take_ticket(self, ticket: str) -> str | None:
+    def _take_ticket(self, ticket: str) -> tuple[str, str] | None:
         with self._lock:
             found = self._tickets.pop(secrets.hash_token(ticket), None)
         if found is None or found[1] < time.time():
             return None
-        return found[0]
+        return found[0], found[2]
 
     # --- Регистрация ------------------------------------------------------------------
 
@@ -392,14 +400,20 @@ class AgentService:
         token = secrets.random_token(32)
         now = time.time()
         if isinstance(ticket, str) and ticket:
-            host_iid = self._take_ticket(ticket)
-            if host_iid is None:
+            taken = self._take_ticket(ticket)
+            if taken is None:
                 raise Unauthorized("Тикет регистрации агента недействителен или истёк")
+            host_iid, reason = taken
             try:
-                self._hosts.get(host_iid)
+                host = self._hosts.get(host_iid)
             except NotFound:
                 raise Unauthorized("Хост тикета удалён") from None
-            agent_id = self._enroll_bound(host_iid, ident, token, now)
+            note = (f"Привязан автоматически {time.strftime('%d.%m.%Y %H:%M', time.localtime(now))}: "
+                    f"{reason}, тикет хоста «{host.get('name') or host_iid}»; включены выполнение задач "
+                    f"и обновление адреса и MAC")
+            agent_id = self._enroll_bound(host_iid, ident, token, now, note)
+            log.info("Агенты: агент %s (%s) привязан к хосту %s автоматически (%s), включены задачи "
+                     "и обновление адреса и MAC", agent_id, ident.hostname or peer, host_iid, reason)
         elif isinstance(secret, str) and secret:
             expected = self.config().enroll_secret
             if not expected or not hmac.compare_digest(secret.encode(), expected.encode()):
@@ -412,20 +426,21 @@ class AgentService:
         log.info("Агенты: зарегистрирован агент %s (%s)", agent_id, ident.hostname or peer)
         return {"agent_id": agent_id, "token": token, "config": self.agent_config()}
 
-    def _enroll_bound(self, host_iid: str, ident: Identity, token: str, now: float) -> str:
+    def _enroll_bound(self, host_iid: str, ident: Identity, token: str, now: float, note: str) -> str:
         with self._lock, self._db.transaction() as conn:
             existing = tables.find(conn, "host_iid=?", (host_iid,))
             row = existing[0] if existing else None
             if row is None:
                 row = next((item for item in tables.read_rows(conn) if same_machine(item, ident)), None)
+            # Привязка тикетом мастера сразу включает обе отметки: агент выполняет задачи и
+            # обновляет адрес и MAC своего хоста (оператор может снять их на вкладке «Агент»).
             values = {**_description(ident), "token_hash": secrets.hash_token(token), "host_iid": host_iid,
-                      "state": "approved", "note": ""}
+                      "state": "approved", "note": note, "update_host": True, "allow_jobs": True}
             if row is not None:
                 if row["host_iid"] not in (None, host_iid):
                     # Машина была привязана к другому хосту: ссылка переходит на хост тикета.
                     log.info("Агенты: агент %s переходит к хосту %s", row["agent_id"], host_iid)
-                same_host = row["host_iid"] == host_iid
-                tables.update_row(conn, row["agent_id"], {**values, "update_host": row["update_host"] and same_host})
+                tables.update_row(conn, row["agent_id"], values)
                 return row["agent_id"]
             agent_id = uuid.uuid4().hex
             tables.insert_row(conn, {**values, "agent_id": agent_id, "origin": "wizard", "last_seen": now})
@@ -548,6 +563,8 @@ class AgentService:
                 log.info("Агенты: запись хоста %s обновлена по отчёту агента: %s", host["iid"], sorted(changes))
             except CoreError as error:
                 note = f"Запись хоста не обновлена: {error.message}"
+        # Предупреждение правки заменяет только прежнее предупреждение, комментарий привязки остаётся.
+        note = note or _without_update_note(row["note"])
         if note != row["note"]:
             with self._lock, self._db.transaction() as conn:
                 tables.update_row(conn, row["agent_id"], {"note": note})
@@ -729,7 +746,7 @@ class AgentService:
         if enabled and not (row["state"] == "approved" and row["host_iid"]):
             raise Invalid("Агент не привязан к хосту")
         with self._lock, self._db.transaction() as conn:
-            tables.update_row(conn, agent_id, {"update_host": enabled, "note": "" if not enabled else row["note"]})
+            tables.update_row(conn, agent_id, {"update_host": enabled, "note": row["note"] if enabled else _without_update_note(row["note"])})
         self._mark(agent_id)
         self.flush_events()
 
