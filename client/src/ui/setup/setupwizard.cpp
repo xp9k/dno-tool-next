@@ -1054,9 +1054,9 @@ SetupWizardDialog::SetupWizardDialog(CoreConnection *connection, CoreData *data,
     setWindowTitle(QStringLiteral("Мастер настройки DNO Tool"));
     resize(960, 760);
     setMinimumSize(760, 520);
-    // Агент хоста - по выбору человека, остальные сервисы отмечены сразу.
+    // Все сервисы отмечены сразу.
     for (const WizardService &service : wizardServices())
-        m_ctx.services.insert(service.key, service.key != QLatin1String("agent"));
+        m_ctx.services.insert(service.key, true);
     // Черновик учётных данных и настроек: окно учётных данных и выбор работают с ним.
     m_draft = new CoreData(connection, this);
     m_draft->setDraft(true);
@@ -1370,28 +1370,30 @@ QWidget *SetupWizardDialog::buildServicesPage()
         check->setChecked(m_ctx.services.value(service.key, true));
         connect(check, &QCheckBox::toggled, this, &SetupWizardDialog::onServicesChanged);
         m_serviceChecks.insert(service.key, check);
-        layout->addWidget(check);
+        if (service.key != QLatin1String("vnc")) {
+            layout->addWidget(check);
+            continue;
+        }
+        // Выбор VNC-сервера - в строке флажка VNC, пояснение к выбору - сразу под ней.
+        auto *serverRow = new QHBoxLayout;
+        serverRow->addWidget(check);
+        m_vncServerCombo = new QComboBox;
+        for (const auto &[key, label] : VncConfigWidget::serverChoices(QString()))
+            m_vncServerCombo->addItem(label, key);
+        m_vncServerCombo->setToolTip(QStringLiteral("Какой VNC-сервер установить на хосты"));
+        connect(m_vncServerCombo, &QComboBox::currentIndexChanged, this, [this] {
+            m_ctx.vncServer = m_vncServerCombo->currentData().toString();
+            updateVncGuide();
+        });
+        serverRow->addWidget(m_vncServerCombo);
+        serverRow->addStretch();
+        layout->addLayout(serverRow);
+        m_vncGuide = new QLabel;
+        m_vncGuide->setWordWrap(true);
+        m_vncGuide->setTextFormat(Qt::RichText);
+        m_vncGuide->setContentsMargins(20, 0, 0, 0);
+        layout->addWidget(m_vncGuide);
     }
-    auto *serverRow = new QHBoxLayout;
-    serverRow->setContentsMargins(20, 0, 0, 0);
-    serverRow->addWidget(new QLabel(QStringLiteral("VNC-сервер:")));
-    m_vncServerCombo = new QComboBox;
-    for (const auto &[key, label] : VncConfigWidget::serverChoices(QString()))
-        m_vncServerCombo->addItem(label, key);
-    m_vncServerCombo->setToolTip(QStringLiteral("Какой VNC-сервер установить на хосты"));
-    connect(m_vncServerCombo, &QComboBox::currentIndexChanged, this, [this] {
-        m_ctx.vncServer = m_vncServerCombo->currentData().toString();
-        updateVncGuide();
-    });
-    serverRow->addWidget(m_vncServerCombo);
-    serverRow->addStretch();
-    layout->addLayout(serverRow);
-    // Когда выбирать сервер и чем он ограничен - сразу под выбором.
-    m_vncGuide = new QLabel;
-    m_vncGuide->setWordWrap(true);
-    m_vncGuide->setTextFormat(Qt::RichText);
-    m_vncGuide->setContentsMargins(20, 0, 0, 0);
-    layout->addWidget(m_vncGuide);
     updateVncGuide();
     layout->addStretch();
     return page;
