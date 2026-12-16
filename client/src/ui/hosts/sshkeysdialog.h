@@ -26,8 +26,7 @@ void syncUserKeys(CoreConnection *connection);
 // Импорт, Извлечь public, По умолчанию, Просмотр known_hosts: окно «Управление SSH ключами», шаг мастера
 // «SSH-ключи» и страница «Ключи SSH» окна «Настройки ядра».
 // Источник один, его знает ядро: файлы ~/.ssh пользователя (пользовательские данные) или хранилище ключей
-// ядра (системные данные). Клиент ~/.ssh не читает и не пишет: файлы для импорта отправляются содержимым,
-// экспорт приходит содержимым. Расширенные действия (setExtendedActions): «Вставить текст…», «Копировать
+// ядра (системные данные). Ядру ключи отправляются содержимым, экспорт приходит содержимым. Расширенные действия (setExtendedActions): «Вставить текст…», «Копировать
 // public» и строка про источник ключей.
 class SshKeysWidget : public QWidget
 {
@@ -123,10 +122,12 @@ public:
     void reload();
 
 private:
+    void fill(const QJsonArray &entries);
     void save(const QJsonArray &entries);
 
     CoreConnection *m_connection;
     QTableWidget *m_table;
+    bool m_userFile = false;  // ядро системных данных: known_hosts пользователя читает и пишет клиент
 };
 
 } // namespace dno

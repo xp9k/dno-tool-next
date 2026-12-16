@@ -129,6 +129,72 @@ QStringList privateKeyNames(const QString &dir)
     return names;
 }
 
+QString userKnownHostsPath()
+{
+    return paths::userSshDir() + QStringLiteral("/known_hosts");
+}
+
+// Запись known_hosts из строки файла; комментарии, пометки @... и неполные строки - nullopt.
+std::optional<QJsonObject> knownHostEntry(const QByteArray &line)
+{
+    const QByteArray text = line.simplified();
+    if (text.isEmpty() || text.startsWith('#') || text.startsWith('@'))
+        return std::nullopt;
+    const QList<QByteArray> parts = text.split(' ');
+    if (parts.size() < 3)
+        return std::nullopt;
+    return QJsonObject{{QStringLiteral("host"), QString::fromUtf8(parts.at(0))},
+                       {QStringLiteral("type"), QString::fromUtf8(parts.at(1))},
+                       {QStringLiteral("key"), QString::fromUtf8(parts.at(2))}};
+}
+
+// Записи known_hosts пользователя; файла нет - пусто, файл не читается - nullopt.
+std::optional<QJsonArray> userKnownHosts()
+{
+    QFile file(userKnownHostsPath());
+    if (!file.exists())
+        return QJsonArray{};
+    if (!file.open(QIODevice::ReadOnly))
+        return std::nullopt;
+    QJsonArray entries;
+    while (!file.atEnd())
+        if (const auto entry = knownHostEntry(file.readLine()))
+            entries.append(*entry);
+    return entries;
+}
+
+// Оставить в файле пользователя только записи kept; прочие строки (комментарии, @cert-authority) не меняются.
+bool keepUserKnownHosts(QJsonArray kept, QString *error)
+{
+    QFile source(userKnownHostsPath());
+    if (!source.exists())
+        return true;
+    if (!source.open(QIODevice::ReadOnly)) {
+        *error = source.errorString();
+        return false;
+    }
+    QByteArray data;
+    while (!source.atEnd()) {
+        const QByteArray line = source.readLine();
+        if (const auto entry = knownHostEntry(line)) {
+            int index = 0;
+            while (index < kept.size() && kept.at(index).toObject() != *entry)
+                ++index;
+            if (index == kept.size())
+                continue;
+            kept.removeAt(index);
+        }
+        data += line;
+    }
+    source.close();
+    QSaveFile file(userKnownHostsPath());
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+        *error = file.errorString();
+        return false;
+    }
+    return true;
+}
+
 struct KeySync
 {
     CoreConnection *connection = nullptr;
@@ -1062,25 +1128,46 @@ KnownHostsDialog::KnownHostsDialog(CoreConnection *connection, QWidget *parent) 
 
 void KnownHostsDialog::reload()
 {
-    m_connection->get(QStringLiteral("/ssh/known-hosts"), this, [this](const ApiResult &result) {
+    m_connection->get(QStringLiteral("/ssh/keys"), this, [this](const ApiResult &result) {
         if (!result.ok)
             return;
-        const QJsonArray entries = result.object().value(QStringLiteral("entries")).toArray();
-        m_table->setRowCount(static_cast<int>(entries.size()));
-        for (int i = 0; i < entries.size(); ++i) {
-            const QJsonObject entry = entries.at(i).toObject();
-            m_table->setItem(i, 0, new QTableWidgetItem(entry.value(QStringLiteral("host")).toString()));
-            m_table->setItem(i, 1, new QTableWidgetItem(entry.value(QStringLiteral("type")).toString()));
-            m_table->setItem(i, 2, new QTableWidgetItem(entry.value(QStringLiteral("key")).toString()));
+        // Ядро системных данных ~/.ssh не читает: окно показывает и правит файл пользователя само.
+        m_userFile = result.object().value(QStringLiteral("core_store")).toBool();
+        if (m_userFile) {
+            if (const auto entries = userKnownHosts())
+                fill(*entries);
+            return;
         }
-        // Как в окне SSH-ключей: данные пришли после фокуса, текущая ячейка - как при фокусе.
-        if (m_table->hasFocus() && !m_table->currentIndex().isValid() && m_table->rowCount() > 0)
-            m_table->selectionModel()->setCurrentIndex(m_table->model()->index(0, 0), QItemSelectionModel::NoUpdate);
+        m_connection->get(QStringLiteral("/ssh/known-hosts"), this, [this](const ApiResult &listed) {
+            if (listed.ok)
+                fill(listed.object().value(QStringLiteral("entries")).toArray());
+        });
     });
+}
+
+void KnownHostsDialog::fill(const QJsonArray &entries)
+{
+    m_table->setRowCount(static_cast<int>(entries.size()));
+    for (int i = 0; i < entries.size(); ++i) {
+        const QJsonObject entry = entries.at(i).toObject();
+        m_table->setItem(i, 0, new QTableWidgetItem(entry.value(QStringLiteral("host")).toString()));
+        m_table->setItem(i, 1, new QTableWidgetItem(entry.value(QStringLiteral("type")).toString()));
+        m_table->setItem(i, 2, new QTableWidgetItem(entry.value(QStringLiteral("key")).toString()));
+    }
+    // Как в окне SSH-ключей: данные пришли после фокуса, текущая ячейка - как при фокусе.
+    if (m_table->hasFocus() && !m_table->currentIndex().isValid() && m_table->rowCount() > 0)
+        m_table->selectionModel()->setCurrentIndex(m_table->model()->index(0, 0), QItemSelectionModel::NoUpdate);
 }
 
 void KnownHostsDialog::save(const QJsonArray &entries)
 {
+    if (m_userFile) {
+        QString error;
+        if (!keepUserKnownHosts(entries, &error))
+            QMessageBox::critical(this, QStringLiteral("Ошибка"), error);
+        reload();
+        return;
+    }
     m_connection->request(QByteArrayLiteral("PUT"), QStringLiteral("/ssh/known-hosts"),
                           QJsonObject{{QStringLiteral("entries"), entries}}, {}, this, [this](const ApiResult &result) {
                               if (!result.ok)
