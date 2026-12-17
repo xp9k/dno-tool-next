@@ -86,10 +86,30 @@
         return formatDuration(Math.max(0, end - job.started), { milliseconds: false });
     }
     const count = (counts, names) => names.reduce((sum, name) => sum + (counts?.[name] || 0), 0);
-    function hostsLine(names) {
-        if (!names?.length) return 'нет хостов';
-        const shown = names.slice(0, 3).join(', ');
-        return names.length > 3 ? shown + ' и ещё ' + (names.length - 3) : shown;
+    // Путь хоста значками: папки сверху вниз, затем хост, между ними «›»; trail - [папка..., имя].
+    function hostTrail(trail, fallback) {
+        const parts = trail?.length ? trail : [fallback || '-'];
+        const node = el('span', 'host-trail');
+        parts.forEach((name, index) => {
+            const host = index === parts.length - 1;
+            if (index) node.append(el('span', 'host-trail-sep', '›'));
+            const part = el('span', host ? 'host-trail-host' : 'host-trail-folder');
+            part.append(D.icon(host ? 'default' : 'folder'), el('span', '', name));
+            node.append(part);
+        });
+        return node;
+    }
+    // Строка хостов карточки: первые три пути значками, остальные числом.
+    function hostsLine(trails) {
+        const node = el('div', 'agent-run-hosts');
+        if (!trails?.length) { node.textContent = 'нет хостов'; return node; }
+        trails.slice(0, 3).forEach((trail, index) => {
+            if (index) node.append(', ');
+            node.append(hostTrail(trail));
+        });
+        if (trails.length > 3) node.append(' и ещё ' + (trails.length - 3));
+        node.title = trails.map(trail => trail.join(' / ')).join('\n');
+        return node;
     }
     function summary(item) {
         const c = item.counts || {}, parts = ['успешно ' + count(c, ['done']) + ' из ' + item.total];
@@ -150,8 +170,7 @@
         top.append(el('span', 'agent-run-name', item.task_name || 'Без названия'), chip(RUN_STATES, item.state));
         const meta = el('div', 'agent-run-meta', when(item.created) + (item.author ? ' · ' + item.author : ''));
         meta.title = fullDate(item.created);
-        const hosts = el('div', 'agent-run-hosts', hostsLine(item.hosts));
-        hosts.title = (item.hosts || []).join(', ');
+        const hosts = hostsLine(item.host_trails || (item.hosts || []).map(name => [name]));
         node.replaceChildren(top, meta, hosts, bar(item.counts, item.total), el('div', 'agent-run-summary', summary(item)));
         node.setAttribute('aria-current', String(item.run_id === selectedRun));
         node.setAttribute('aria-label', (item.task_name || 'Без названия') + ', ' + (RUN_STATES[item.state]?.[0] || item.state) + ', ' + when(item.created));
@@ -236,9 +255,7 @@
         } else {
             next.append(el('span', '', 'Не запускается: выключено'));
         }
-        const names = (item.hosts || []).map(host => host.path || host.name);
-        const hosts = el('div', 'agent-run-hosts', hostsLine(names));
-        hosts.title = names.join(', ');
+        const hosts = hostsLine((item.hosts || []).map(host => host.trail || [host.name]));
         node.append(top, rule, next, hosts);
         if (item.last_error) {
             node.append(el('div', 'agent-schedule-error', item.last_error));
@@ -425,7 +442,9 @@
             row.dataset.key = job.job_id;
             row.classList.toggle('selected', job.job_id === selectedJob);
             row.setAttribute('aria-selected', String(job.job_id === selectedJob));
-            const host = el('td', 'agent-host', job.host_path || job.host_name || job.host_iid || '-');
+            const host = el('td', 'agent-host');
+            host.append(hostTrail(job.host_trail, job.host_name || job.host_iid));
+            host.title = job.host_path || job.host_name || '';
             const state = el('td');
             state.append(chip(JOB_STATES, job.status));
             const code = el('td', 'agent-code', job.exit_code == null ? '-' : String(job.exit_code));
@@ -472,7 +491,8 @@
         const job = currentJob();
         outputBox.hidden = !job;
         if (!job) return;
-        outputTitle.textContent = 'Вывод: ' + (job.host_path || job.host_name || job.host_iid || '');
+        outputTitle.replaceChildren('Вывод: ', hostTrail(job.host_trail, job.host_name || job.host_iid));
+        outputTitle.title = 'Вывод: ' + (job.host_path || job.host_name || '');
         copy.disabled = save.disabled = !output.text;
         const notes = [];
         if (!output.text) {

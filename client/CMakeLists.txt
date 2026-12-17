@@ -75,6 +75,8 @@ add_library(dnoclient STATIC
     src/ui/common/centeredcheck.h src/ui/common/centeredcheck.cpp
     src/ui/common/combodelegate.h
     src/ui/common/combodelegate.cpp
+    src/ui/common/hostpathdelegate.h
+    src/ui/common/hostpathdelegate.cpp
     src/ui/common/progressdelegate.h src/ui/common/progressdelegate.cpp
     src/ui/common/flowprogress.h src/ui/common/flowprogress.cpp
     src/ui/common/radioindicator.h src/ui/common/radioindicator.cpp

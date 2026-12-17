@@ -315,18 +315,19 @@ class AgentJobs:
         return {**run, "steps": steps, "jobs": jobs, "counts": counts, "total": len(jobs),
                 "state": self._state(counts)}
 
-    def host_names(self, run_ids: list[str], paths: dict[str, str] | None = None) -> dict[str, list[str]]:
-        """Имена хостов запусков по алфавиту (подпись и поиск в списке запусков); `paths` - полные пути хостов
-        по iid, вместо имени, сохранённого в задании."""
-        found: dict[str, list[str]] = {run_id: [] for run_id in run_ids}
+    def host_names(self, run_ids: list[str],
+                   trails: dict[str, list[str]] | None = None) -> dict[str, list[list[str]]]:
+        """Хосты запусков по алфавиту пути (подпись и поиск в списке запусков): путь списком, папки и имя;
+        `trails` - пути хостов по дереву по iid, без пути - имя, сохранённое в задании."""
+        found: dict[str, list[list[str]]] = {run_id: [] for run_id in run_ids}
         for start in range(0, len(run_ids), 400):
             part = run_ids[start:start + 400]
             for run_id, iid, name in self._db.query(
                     f"SELECT run_id, host_iid, host_name FROM agent_jobs WHERE run_id IN ({', '.join('?' * len(part))}) "
                     "ORDER BY rowid", tuple(part)):
-                found[run_id].append((paths or {}).get(iid or "") or name or "")
+                found[run_id].append(list((trails or {}).get(iid or "") or [name or ""]))
         for names in found.values():
-            names.sort(key=str.casefold)
+            names.sort(key=lambda trail: " / ".join(trail).casefold())
         return found
 
     def output(self, job_id: str, since: int = 0) -> dict[str, Any]:

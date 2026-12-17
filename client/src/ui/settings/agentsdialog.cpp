@@ -2,6 +2,7 @@
 #include "core/coreconnection.h"
 #include "core/sessionuser.h"
 #include "ui/common/hintlabel.h"
+#include "ui/common/hostpathdelegate.h"
 #include "ui/common/machinelock.h"
 #include "ui/main/devicetree.h"
 #include "ui/settings/agenttasks.h"
@@ -99,6 +100,7 @@ QString reasonText(const QString &reason)
 namespace {
 
 constexpr int AgentIdRole = Qt::UserRole + 1;
+constexpr int HostTrailRole = Qt::UserRole + 2; // путь хоста по дереву: папки и имя (HostPathDelegate)
 
 QString formatTime(double seconds)
 {
@@ -175,6 +177,7 @@ QWidget *AgentsDialog::buildAgentsTab()
     m_table->setHorizontalHeaderLabels({QStringLiteral("Хост"), QStringLiteral("Компьютер"), QStringLiteral("Состояние"),
                                         QStringLiteral("Адрес"), QStringLiteral("Версия"), QStringLiteral("Примечание")});
     m_table->horizontalHeader()->setSectionResizeMode(ColNote, QHeaderView::Stretch);
+    m_table->setItemDelegateForColumn(ColHost, new HostPathDelegate(HostTrailRole, m_table));
     m_table->verticalHeader()->setVisible(false);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -416,14 +419,18 @@ void AgentsDialog::fillTable()
             continue;
         const int row = m_table->rowCount();
         m_table->insertRow(row);
-        // Хост - полным путём по дереву: «Папка / Подпапка / Имя».
+        // Хост - полным путём по дереву: значками папок и хоста, текстом «Папка / Подпапка / Имя» (поиск, сортировка).
         QString host = item.value(QStringLiteral("host_name")).toString();
+        QStringList trail;
         const QString hostIid = item.value(QStringLiteral("host_iid")).toString();
         for (const agents::HostChoice &choice : std::as_const(m_hosts))
             if (!hostIid.isEmpty() && choice.iid == hostIid) {
-                host = (QStringList(choice.folder) << choice.name).join(QStringLiteral(" / "));
+                trail = QStringList(choice.folder) << choice.name;
+                host = trail.join(QStringLiteral(" / "));
                 break;
             }
+        if (trail.isEmpty() && !host.isEmpty())
+            trail << host;
         QString note = item.value(QStringLiteral("note")).toString();
         if (item.value(QStringLiteral("outdated")).toBool())
             note = QStringLiteral("Скрипт агента устарел: переустановите агента") + (note.isEmpty() ? QString() : QStringLiteral("; ") + note);
@@ -457,6 +464,10 @@ void AgentsDialog::fillTable()
                                                        nic.value(QStringLiteral("mac")).toString());
         }
         m_table->item(row, ColMachine)->setToolTip(tooltip.join(QLatin1Char('\n')));
+        if (!trail.isEmpty()) {
+            m_table->item(row, ColHost)->setData(HostTrailRole, trail);
+            m_table->item(row, ColHost)->setToolTip(host);
+        }
         if (state == QLatin1String("pending"))
             m_table->item(row, ColState)->setForeground(QColor(0xd3, 0x54, 0x00));
         else if (item.value(QStringLiteral("online")).toBool())

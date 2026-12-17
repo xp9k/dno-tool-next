@@ -137,20 +137,24 @@ class HostStore:
         with self._lock:
             return [copy.deepcopy(h.data) for h in self._iter_hosts(self._tree)]
 
-    def host_paths(self) -> dict[str, str]:
-        """Полный путь хоста для подписей: «Папка / Подпапка / Имя»."""
-        paths: dict[str, str] = {}
+    def host_trails(self) -> dict[str, list[str]]:
+        """Путь хоста по дереву списком: папки сверху вниз, последним - имя хоста."""
+        trails: dict[str, list[str]] = {}
 
         def walk(nodes: list[Node], prefix: list[str]) -> None:
             for node in nodes:
                 if isinstance(node, HostEntry):
-                    paths[node.iid] = " / ".join([*prefix, node.data.get("name") or node.iid])
+                    trails[node.iid] = [*prefix, node.data.get("name") or node.iid]
                 else:
                     walk(node.children, [*prefix, node.name])
 
         with self._lock:
             walk(self._tree, [])
-        return paths
+        return trails
+
+    def host_paths(self) -> dict[str, str]:
+        """Полный путь хоста для подписей: «Папка / Подпапка / Имя»."""
+        return {iid: " / ".join(trail) for iid, trail in self.host_trails().items()}
 
     @classmethod
     def _iter_hosts(cls, nodes: list[Node]) -> Iterator[HostEntry]:

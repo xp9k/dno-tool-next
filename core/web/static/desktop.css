@@ -464,6 +464,12 @@ html[data-desktop-theme="light"] .tool-agent-jobs { --job-ok: #167a45; --job-bad
 .agent-run-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-run-meta, .agent-run-hosts, .agent-run-summary { font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-run-hosts { color: var(--text); opacity: .85; }
+.host-trail { display: inline; white-space: nowrap; }
+.host-trail-folder, .host-trail-host { white-space: nowrap; }
+.host-trail .app-icon { width: 14px; height: 14px; margin-right: 3px; vertical-align: -2px; }
+.host-trail-folder { color: var(--text-dim); }
+.host-trail-sep { margin: 0 4px; color: var(--text-dim); opacity: .7; }
+.agent-jobs-table .host-trail .app-icon, .agent-output-title .host-trail .app-icon { width: 16px; height: 16px; vertical-align: -3px; }
 .agent-bar { display: flex; gap: 2px; height: 5px; border-radius: 3px; overflow: hidden; background: var(--bg-elev); }
 .agent-bar span { flex: 1 1 0; min-width: 4px; }
 .agent-bar .ok { background: var(--job-ok); } .agent-bar .bad { background: var(--job-bad); } .agent-bar .warn { background: var(--job-warn); }

@@ -40,10 +40,10 @@ def install_agent_jobs_routes(app: FastAPI, runtime: Any,
             raise HTTPException(503, "Агенты хостов недоступны")
         return found
 
-    def host_paths() -> dict[str, str]:
-        """Полные пути хостов «Папка / Имя» для подписей."""
+    def host_trails() -> dict[str, list[str]]:
+        """Пути хостов по дереву: папки и имя (страница рисует их значками)."""
         store = getattr(runtime, "store", None)
-        return store.host_paths() if store is not None else {}
+        return store.host_trails() if store is not None else {}
 
     def jobs() -> Any:
         return service().jobs
@@ -56,21 +56,27 @@ def install_agent_jobs_routes(app: FastAPI, runtime: Any,
 
     @app.get(f"{PREFIX}/runs")
     def agent_runs(_session: Session = Depends(current_session)) -> dict:
-        """Запуски, новые выше, с именами хостов; `now` - время ядра (длительность идущих заданий)."""
+        """Запуски, новые выше, с хостами: `hosts` - пути строкой «Папка / Имя» (поиск), `host_trails` - те же
+        пути списками; `now` - время ядра (длительность идущих заданий)."""
         service = jobs()
         items = call(service.runs)
-        names = call(service.host_names, [item["run_id"] for item in items], host_paths())
+        names = call(service.host_names, [item["run_id"] for item in items], host_trails())
         for item in items:
-            item["hosts"] = names.get(item["run_id"], [])
+            trails = names.get(item["run_id"], [])
+            item["hosts"] = [" / ".join(trail) for trail in trails]
+            item["host_trails"] = trails
         return {"items": items, "now": time.time()}
 
     @app.get(f"{PREFIX}/runs/{{run_id}}")
     def agent_run(run_id: str, _session: Session = Depends(current_session)) -> dict:
-        """Запуск; у заданий `host_path` - полный путь хоста по дереву (хост удалён - имя из задания)."""
+        """Запуск; у заданий `host_trail` - путь хоста по дереву списком, `host_path` - он же строкой
+        (хост удалён - имя из задания)."""
         run = call(jobs().run, run_id)
-        paths = host_paths()
+        trails = host_trails()
         for job in run["jobs"]:
-            job["host_path"] = paths.get(job.get("host_iid") or "") or job.get("host_name") or ""
+            trail = trails.get(job.get("host_iid") or "") or [job.get("host_name") or ""]
+            job["host_trail"] = trail
+            job["host_path"] = " / ".join(trail)
         return {**run, "now": time.time()}
 
     @app.get(f"{PREFIX}/jobs/{{job_id}}/output")
@@ -88,12 +94,14 @@ def install_agent_jobs_routes(app: FastAPI, runtime: Any,
 
     @app.get(f"{PREFIX}/schedules")
     def agent_schedules(_session: Session = Depends(current_session)) -> dict:
-        """Расписания (как `GET /agents/schedules` ядра, у хостов ещё `path` - полный путь) и `now` - время ядра."""
+        """Расписания (как `GET /agents/schedules` ядра, у хостов ещё `trail` - путь по дереву списком и `path` -
+        он же строкой) и `now` - время ядра."""
         items = call(service().schedules.items)
-        paths = host_paths()
+        trails = host_trails()
         for item in items:
             for host in item["hosts"]:
-                host["path"] = paths.get(host["iid"]) or host["name"]
+                host["trail"] = trails.get(host["iid"]) or [host["name"]]
+                host["path"] = " / ".join(host["trail"])
         return {"items": items, "now": time.time()}
 
     @app.post(f"{PREFIX}/schedules/{{schedule_id}}/run")

@@ -48,6 +48,7 @@ DESKTOP_ICONS = (
     "command_desktop_session", "menu_refresh", "menu_up", "menu_add_folder", "menu_upload", "menu_download",
     "menu_rename", "menu_save", "camera_view_list", "camera_view_1", "camera_view_4", "camera_view_6",
     "camera_view_6_focus", "camera_view_9", "camera_view_16", "scan_ping", "scan_analyze", "online", "offline",
+    "default",
 )
 # Поля хоста, которые получает браузер (только отображение и выбор).
 HOST_PUBLIC_FIELDS = ("iid", "name", "host")
