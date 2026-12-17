@@ -42,6 +42,8 @@ QList<HostChoice> flattenHosts(const QJsonArray &tree, const QStringList &folder
 QString stateText(const QJsonObject &item, double now);
 // Подпись причины совпадения подсказки привязки.
 QString reasonText(const QString &reason);
+// Подсказки ячеек строки агента по столбцам AgentsDialog::Column; hostPath - путь хоста по дереву или пусто.
+QStringList cellToolTips(const QJsonObject &item, const QString &hostPath);
 } // namespace agents
 
 class AgentsDialog : public QDialog

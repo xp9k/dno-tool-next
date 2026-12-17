@@ -95,12 +95,7 @@ QString reasonText(const QString &reason)
     return reason;
 }
 
-} // namespace agents
-
 namespace {
-
-constexpr int AgentIdRole = Qt::UserRole + 1;
-constexpr int HostTrailRole = Qt::UserRole + 2; // путь хоста по дереву: папки и имя (HostPathDelegate)
 
 QString formatTime(double seconds)
 {
@@ -108,6 +103,127 @@ QString formatTime(double seconds)
         return QString();
     return QDateTime::fromMSecsSinceEpoch(qint64(seconds * 1000)).toString(QStringLiteral("dd.MM.yyyy HH:mm:ss"));
 }
+
+QString yesNo(bool value)
+{
+    return value ? QStringLiteral("да") : QStringLiteral("нет");
+}
+
+} // namespace
+
+QStringList cellToolTips(const QJsonObject &item, const QString &hostPath)
+{
+    const QString state = item.value(QStringLiteral("state")).toString();
+    const bool removed = item.value(QStringLiteral("host_removed")).toBool();
+    const double lastSeen = item.value(QStringLiteral("last_seen")).toDouble();
+    const QString lastText = lastSeen > 0 ? formatTime(lastSeen) : QStringLiteral("не было");
+
+    // Хост: путь, адрес хоста и отметки привязки.
+    QStringList host;
+    if (!hostPath.isEmpty()) {
+        host << hostPath;
+        const QString address = item.value(QStringLiteral("host_address")).toString();
+        if (!address.isEmpty())
+            host << QStringLiteral("Адрес хоста: %1").arg(address);
+        host << QStringLiteral("Агент выполняет задачи: %1").arg(yesNo(item.value(QStringLiteral("allow_jobs")).toBool()))
+             << QStringLiteral("Агент обновляет адрес и MAC хоста: %1").arg(yesNo(item.value(QStringLiteral("update_host")).toBool()));
+    } else if (removed) {
+        host << QStringLiteral("Хост, к которому был привязан агент, удалён");
+        host << QStringLiteral("Привязать к другому хосту: «Одобрить и привязать…»");
+    } else {
+        host << QStringLiteral("Агент не привязан к хосту");
+        host << QStringLiteral("Привязать: «Одобрить и привязать…»");
+    }
+
+    // Компьютер: имя из отчёта и интерфейсы.
+    QStringList machine{QStringLiteral("Имя компьютера из отчёта агента: %1")
+                            .arg(item.value(QStringLiteral("hostname")).toString().isEmpty() ? QStringLiteral("-")
+                                                                                             : item.value(QStringLiteral("hostname")).toString())};
+    const QJsonArray interfaces = item.value(QStringLiteral("interfaces")).toArray();
+    if (!interfaces.isEmpty()) {
+        machine << QStringLiteral("Интерфейсы:");
+        for (const QJsonValue &entry : interfaces) {
+            const QJsonObject nic = entry.toObject();
+            QStringList parts;
+            for (const char *key : {"address", "mac"}) {
+                const QString value = nic.value(QLatin1String(key)).toString();
+                if (!value.isEmpty())
+                    parts << value;
+            }
+            machine << QStringLiteral("  %1: %2").arg(nic.value(QStringLiteral("name")).toString(),
+                                                     parts.isEmpty() ? QStringLiteral("-") : parts.join(QLatin1Char(' ')));
+        }
+    }
+
+    // Состояние: что оно значит и что делать.
+    QStringList status;
+    if (state == QLatin1String("rejected"))
+        status << QStringLiteral("Агент отклонён: его отчёты принимаются, но базу не меняют");
+    else if (removed)
+        status << QStringLiteral("Хост агента удалён: агент ждёт привязки к другому хосту");
+    else if (state == QLatin1String("pending"))
+        status << QStringLiteral("Агент зарегистрирован, но не привязан к хосту: одобрите его и выберите хост");
+    else if (item.value(QStringLiteral("online")).toBool())
+        status << QStringLiteral("Агент присылает отчёты вовремя");
+    else if (lastSeen > 0)
+        status << QStringLiteral("Отчётов нет дольше трёх тактов: хост выключен, нет сети или служба dno-agent остановлена");
+    else
+        status << QStringLiteral("Агент одобрен, но ещё не прислал ни одного отчёта");
+    status << QStringLiteral("Последний отчёт: %1").arg(lastText);
+    const QString origin = item.value(QStringLiteral("origin")).toString();
+    if (origin == QLatin1String("wizard"))
+        status << QStringLiteral("Установлен мастером настройки");
+    else if (origin == QLatin1String("manual"))
+        status << QStringLiteral("Установлен вручную по ключу регистрации");
+    else if (origin == QLatin1String("clone"))
+        status << QStringLiteral("Копия другого агента (тот же ключ на другой машине)");
+
+    // Адрес: откуда пришёл отчёт.
+    QStringList address{QStringLiteral("Адрес, с которого пришёл последний отчёт")};
+    const QString routeMac = item.value(QStringLiteral("route_mac")).toString();
+    if (!routeMac.isEmpty())
+        address << QStringLiteral("MAC интерфейса связи с ядром: %1").arg(routeMac);
+
+    // Версия скрипта агента.
+    QStringList version{QStringLiteral("Версия агента: %1").arg(item.value(QStringLiteral("version")).toString().isEmpty()
+                                                                    ? QStringLiteral("-")
+                                                                    : item.value(QStringLiteral("version")).toString())};
+    version << (item.value(QStringLiteral("outdated")).toBool()
+                    ? QStringLiteral("Скрипт агента отличается от скрипта этого ядра: переустановите агента")
+                    : QStringLiteral("Скрипт агента совпадает со скриптом этого ядра"));
+
+    // Примечание целиком: столбец обрезает длинный текст.
+    QStringList note;
+    const QString noteText = item.value(QStringLiteral("note")).toString();
+    if (item.value(QStringLiteral("outdated")).toBool())
+        note << QStringLiteral("Скрипт агента устарел: переустановите агента");
+    const QJsonArray suggestions = item.value(QStringLiteral("suggestions")).toArray();
+    if (!suggestions.isEmpty())
+        note << QStringLiteral("Похож на хосты (для привязки):");
+    for (const QJsonValue &entry : suggestions) {
+        const QJsonObject suggestion = entry.toObject();
+        note << QStringLiteral("  %1 (%2)").arg(suggestion.value(QStringLiteral("name")).toString(),
+                                               reasonText(suggestion.value(QStringLiteral("reason")).toString()));
+    }
+    if (!noteText.isEmpty())
+        note << noteText;
+
+    QStringList result(AgentsDialog::ColCount);
+    result[AgentsDialog::ColHost] = host.join(QLatin1Char('\n'));
+    result[AgentsDialog::ColMachine] = machine.join(QLatin1Char('\n'));
+    result[AgentsDialog::ColState] = status.join(QLatin1Char('\n'));
+    result[AgentsDialog::ColAddress] = address.join(QLatin1Char('\n'));
+    result[AgentsDialog::ColVersion] = version.join(QLatin1Char('\n'));
+    result[AgentsDialog::ColNote] = note.join(QLatin1Char('\n'));
+    return result;
+}
+
+} // namespace agents
+
+namespace {
+
+constexpr int AgentIdRole = Qt::UserRole + 1;
+constexpr int HostTrailRole = Qt::UserRole + 2; // путь хоста по дереву: папки и имя (HostPathDelegate)
 
 } // namespace
 
@@ -449,25 +565,15 @@ void AgentsDialog::fillTable()
             m_table->removeRow(row);
             continue;
         }
+        const QStringList tooltips = agents::cellToolTips(item, trail.isEmpty() ? QString() : host);
         for (int column = 0; column < ColCount; ++column) {
             auto *cell = new QTableWidgetItem(cells.value(column));
             cell->setData(AgentIdRole, item.value(QStringLiteral("agent_id")).toString());
+            cell->setToolTip(tooltips.value(column));
             m_table->setItem(row, column, cell);
         }
-        QStringList tooltip{QStringLiteral("Система: %1").arg(item.value(QStringLiteral("os")).toString()),
-                            QStringLiteral("Последний отчёт: %1").arg(formatTime(item.value(QStringLiteral("last_seen")).toDouble())),
-                            QStringLiteral("Первый отчёт: %1").arg(formatTime(item.value(QStringLiteral("first_seen")).toDouble()))};
-        for (const QJsonValue &entry : item.value(QStringLiteral("interfaces")).toArray()) {
-            const QJsonObject nic = entry.toObject();
-            tooltip << QStringLiteral("%1: %2 %3").arg(nic.value(QStringLiteral("name")).toString(),
-                                                       nic.value(QStringLiteral("address")).toString(),
-                                                       nic.value(QStringLiteral("mac")).toString());
-        }
-        m_table->item(row, ColMachine)->setToolTip(tooltip.join(QLatin1Char('\n')));
-        if (!trail.isEmpty()) {
+        if (!trail.isEmpty())
             m_table->item(row, ColHost)->setData(HostTrailRole, trail);
-            m_table->item(row, ColHost)->setToolTip(host);
-        }
         if (state == QLatin1String("pending"))
             m_table->item(row, ColState)->setForeground(QColor(0xd3, 0x54, 0x00));
         else if (item.value(QStringLiteral("online")).toBool())
