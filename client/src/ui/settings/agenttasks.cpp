@@ -3,6 +3,7 @@
 #include "ui/commands/paramsdialog.h"
 #include "ui/common/hintlabel.h"
 #include "ui/common/icons.h"
+#include "ui/settings/agentschedules.h"
 #include "ui/settings/agentsdialog.h"
 
 #include <QAction>
@@ -14,6 +15,7 @@
 #include <QClipboard>
 #include <QColor>
 #include <QDateTime>
+#include <QDateTimeEdit>
 #include <QDialogButtonBox>
 #include <QSet>
 #include <QFileDialog>
@@ -156,6 +158,11 @@ constexpr int ParamsRole = Qt::UserRole + 1;
 // Адрес хоста и признак «агент на связи» для отбора.
 constexpr int AddressRole = Qt::UserRole + 2;
 constexpr int OnlineRole = Qt::UserRole + 3;
+// Строка списка задач: расписание (true) или запуск.
+constexpr int ScheduleRole = Qt::UserRole + 4;
+
+// Столбцы списка задач.
+enum ListColumn { ColTime, ColTask, ColWhen, ColHosts, ColState, ColCount };
 
 } // namespace
 
@@ -167,8 +174,10 @@ AgentRunDialog::AgentRunDialog(CoreConnection *connection, const QJsonArray &age
     for (const QJsonValue &value : agents) {
         const QJsonObject agent = value.toObject();
         const QString host = agent.value(QStringLiteral("host_iid")).toString();
-        if (!host.isEmpty() && agent.value(QStringLiteral("state")).toString() == QLatin1String("approved"))
+        if (!host.isEmpty() && agent.value(QStringLiteral("state")).toString() == QLatin1String("approved")) {
             m_agents.insert(host, agent);
+            m_hostByAgent.insert(agent.value(QStringLiteral("agent_id")).toString(), host);
+        }
     }
     auto *layout = new QVBoxLayout(this);
     auto *split = new QSplitter(Qt::Horizontal);
@@ -186,10 +195,8 @@ AgentRunDialog::AgentRunDialog(CoreConnection *connection, const QJsonArray &age
     m_onlyAvailable = new QCheckBox(QStringLiteral("Только хосты, которым можно дать задачу"));
     m_onlyAvailable->setChecked(true);
     m_onlyAvailable->setToolTip(QStringLiteral("Скрыть хосты без агента или без разрешения «Агент выполняет задачи»"));
-    leftLayout->addWidget(m_onlyAvailable);
     m_onlyOnline = new QCheckBox(QStringLiteral("Только агенты на связи"));
     m_onlyOnline->setToolTip(QStringLiteral("Скрыть хосты, агент которых сейчас не на связи"));
-    leftLayout->addWidget(m_onlyOnline);
     split->addWidget(left);
     auto *right = new QWidget;
     m_taskPane = right;
@@ -204,20 +211,32 @@ AgentRunDialog::AgentRunDialog(CoreConnection *connection, const QJsonArray &age
     m_tasks->setHeaderHidden(true);
     rightLayout->addWidget(m_tasks, 1);
     m_taskNote = new HintLabel(QString());
-    rightLayout->addWidget(m_taskNote);
     split->addWidget(right);
     split->setStretchFactor(0, 1);
     split->setStretchFactor(1, 1);
     layout->addWidget(split, 1);
+    // Под деревьями одна строка: деревья заканчиваются на одной линии.
+    m_footer = new QWidget;
+    auto *footer = new QHBoxLayout(m_footer);
+    footer->setContentsMargins(0, 0, 0, 0);
+    footer->addWidget(m_onlyAvailable);
+    footer->addWidget(m_onlyOnline);
+    footer->addStretch(1);
     m_summary = new QLabel;
-    layout->addWidget(m_summary);
+    footer->addWidget(m_summary);
+    layout->addWidget(m_footer);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     m_ok = buttons->button(QDialogButtonBox::Ok);
     m_ok->setText(QStringLiteral("Выполнить"));
     buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("Отмена"));
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    layout->addWidget(buttons);
+    // Внизу слева, рядом с кнопками, - строка о параметрах задачи.
+    auto *bottom = new QHBoxLayout;
+    m_taskNote->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    bottom->addWidget(m_taskNote, 1);
+    bottom->addWidget(buttons);
+    layout->addLayout(bottom);
 
     connect(m_hosts, &QTreeWidget::itemChanged, this, &AgentRunDialog::hostChecked);
     connect(m_tasks, &QTreeWidget::itemSelectionChanged, this, &AgentRunDialog::update);
@@ -250,6 +269,7 @@ void AgentRunDialog::populate(const QJsonArray &hostTree, const QJsonArray &task
     }
     m_tasks->clear();
     fillTasks(taskTree, nullptr);
+    applyPresetTask();
     applyPreset();
     applyFilter();
     applyTaskFilter();
@@ -261,9 +281,71 @@ void AgentRunDialog::setFixedTask(const QString &taskName)
     m_fixedTask = taskName;
     setWindowTitle(QStringLiteral("Хосты запуска «%1»").arg(taskName));
     m_taskPane->hide();
+    m_taskNote->hide();
     m_ok->setText(QStringLiteral("Сохранить"));
     resize(420, height());
     update();
+}
+
+void AgentRunDialog::addPanel(QWidget *panel)
+{
+    auto *box = qobject_cast<QVBoxLayout *>(layout());
+    box->insertWidget(box->indexOf(m_footer) + 1, panel);
+    resize(width(), height() + panel->sizeHint().height());
+}
+
+void AgentRunDialog::setOkText(const QString &text)
+{
+    m_ok->setText(text);
+    update();
+}
+
+void AgentRunDialog::setPresetTask(const QString &taskIid)
+{
+    m_presetTask = taskIid;
+    applyPresetTask();
+    update();
+}
+
+void AgentRunDialog::applyPresetTask()
+{
+    if (m_presetTask.isEmpty())
+        return;
+    for (QTreeWidgetItemIterator it(m_tasks); *it; ++it) {
+        if ((*it)->data(0, IidRole).toString() == m_presetTask) {
+            for (QTreeWidgetItem *parent = (*it)->parent(); parent; parent = parent->parent())
+                parent->setExpanded(true);
+            m_tasks->setCurrentItem(*it);
+            return;
+        }
+    }
+}
+
+void AgentRunDialog::setPresetHosts(const QStringList &hostIids)
+{
+    QStringList ids;
+    for (const QString &host : hostIids) {
+        const QString agent = m_agents.value(host).value(QStringLiteral("agent_id")).toString();
+        if (!agent.isEmpty())
+            ids << agent;
+    }
+    setPreset(ids);
+}
+
+QStringList AgentRunDialog::selectedHosts() const
+{
+    QStringList hosts;
+    for (const QString &agent : selectedAgents())
+        hosts << m_hostByAgent.value(agent);
+    return hosts;
+}
+
+QSet<QString> AgentRunDialog::availableHosts() const
+{
+    QSet<QString> hosts;
+    for (const QString &agent : availableAgents())
+        hosts.insert(m_hostByAgent.value(agent));
+    return hosts;
 }
 
 void AgentRunDialog::setPreset(const QStringList &agentIds)
@@ -335,7 +417,7 @@ void AgentRunDialog::fillHosts(const QJsonArray &tree, QTreeWidgetItem *parent)
             item->setCheckState(0, Qt::Unchecked);
             item->setData(0, IidRole, agent.value(QStringLiteral("agent_id")).toString());
             item->setToolTip(0, online ? QStringLiteral("Агент на связи")
-                                       : QStringLiteral("Агент не на связи: задание подождёт его в очереди 15 минут"));
+                                       : QStringLiteral("Агент не на связи: задание подождёт его в очереди"));
         } else {
             item->setIcon(0, icons::icon(QStringLiteral("default")));
             item->setFlags(item->flags() & ~(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable));
@@ -533,11 +615,12 @@ void AgentRunDialog::update()
     const int count = selectedAgents().size();
     const bool haveTask = !m_fixedTask.isEmpty() || !taskIid().isEmpty();
     const QStringList parameters = taskParams();
-    m_taskNote->setText(!haveTask ? QStringLiteral("Выберите задачу из дерева.")
+    m_taskNote->setText(!haveTask ? QStringLiteral("Выберите задачу в дереве задач.")
                                   : parameters.isEmpty()
                                         ? QStringLiteral("У задачи нет параметров.")
-                                        : QStringLiteral("Значения параметров (%1) спросим после «Выполнить».")
-                                              .arg(parameters.size()));
+                                        : QStringLiteral("Параметров у задачи: %1, значения спросим после «%2».")
+                                              .arg(parameters.size())
+                                              .arg(m_ok->text()));
     m_summary->setText(QStringLiteral("Выбрано хостов: %1").arg(count));
     m_ok->setEnabled(count > 0 && haveTask);
 }
@@ -550,7 +633,8 @@ AgentTasksWidget::AgentTasksWidget(CoreConnection *connection, QWidget *parent) 
         "запускает шаги SSH от root. Выполнять задачи могут только агенты с отметкой «Агент выполняет задачи» "
         "(вкладка «Агент» свойств хоста). Файловые и локальные шаги агентам не подходят.")));
     m_add = new QPushButton(QStringLiteral("Добавить…"));
-    m_add->setToolTip(QStringLiteral("Выбрать хосты и задачу, ввести значения параметров и запустить"));
+    m_add->setToolTip(QStringLiteral("Выбрать хосты и задачу и выполнить её сейчас, один раз в заданное время или "
+                                     "периодически"));
     connect(m_add, &QPushButton::clicked, this, &AgentTasksWidget::addRun);
     // Как в главном окне: слева хосты (хосты выбранного запуска деревом), справа запуски и результат.
     auto *split = new QSplitter(Qt::Horizontal);
@@ -559,12 +643,14 @@ AgentTasksWidget::AgentTasksWidget(CoreConnection *connection, QWidget *parent) 
     auto *runsBox = new QWidget;
     auto *runsLayout = new QVBoxLayout(runsBox);
     runsLayout->setContentsMargins(0, 0, 0, 0);
-    runsLayout->addWidget(new QLabel(QStringLiteral("Запуски")));
-    m_runs = new QTableWidget(0, 4);
-    m_runs->setHorizontalHeaderLabels({QStringLiteral("Время"), QStringLiteral("Задача"), QStringLiteral("Хосты"),
-                                       QStringLiteral("Состояние")});
+    runsLayout->addWidget(new QLabel(QStringLiteral("Задачи: запланированные сверху, ниже запуски")));
+    m_runs = new QTableWidget(0, ColCount);
+    m_runs->setHorizontalHeaderLabels({QStringLiteral("Время"), QStringLiteral("Задача"), QStringLiteral("Выполнить"),
+                                       QStringLiteral("Хосты"), QStringLiteral("Состояние")});
+    m_runs->horizontalHeaderItem(ColTime)->setToolTip(
+        QStringLiteral("У запуска - время создания, у запланированной задачи - следующий запуск"));
     setupTable(m_runs);
-    m_runs->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_runs->horizontalHeader()->setSectionResizeMode(ColTask, QHeaderView::Stretch);
     m_runs->horizontalHeader()->setStretchLastSection(false);
     runsLayout->addWidget(m_runs, 1);
     auto *runButtons = new QHBoxLayout;
@@ -572,11 +658,23 @@ AgentTasksWidget::AgentTasksWidget(CoreConnection *connection, QWidget *parent) 
     m_cancel->setToolTip(QStringLiteral("Остановить запуск: невзятые задания снимаются, выполняемые прерываются"));
     m_retry = new QPushButton(QStringLiteral("Повторить на ошибках"));
     m_retry->setToolTip(QStringLiteral("Новый запуск тех же команд на агентах, где была ошибка или отмена"));
-    m_delete = new QPushButton(QStringLiteral("Удалить запуск"));
+    m_delete = new QPushButton(QStringLiteral("Удалить"));
+    m_delete->setToolTip(QStringLiteral("Удалить запуск и вывод его заданий или расписание (его запуски остаются)"));
+    m_editSchedule = new QPushButton(QStringLiteral("Изменить…"));
+    m_editSchedule->setToolTip(QStringLiteral("Хосты, задача, параметры и время запланированной задачи"));
+    m_runNow = new QPushButton(QStringLiteral("Выполнить сейчас"));
+    m_runNow->setToolTip(QStringLiteral("Запустить задачу на хостах расписания сейчас, не меняя его сроков"));
+    m_toggle = new QPushButton(QStringLiteral("Выключить"));
+    connect(m_editSchedule, &QPushButton::clicked, this, &AgentTasksWidget::editSchedule);
+    connect(m_runNow, &QPushButton::clicked, this, &AgentTasksWidget::runScheduleNow);
+    connect(m_toggle, &QPushButton::clicked, this, &AgentTasksWidget::toggleSchedule);
     connect(m_cancel, &QPushButton::clicked, this, &AgentTasksWidget::cancelRun);
     connect(m_retry, &QPushButton::clicked, this, &AgentTasksWidget::retryRun);
     connect(m_delete, &QPushButton::clicked, this, &AgentTasksWidget::deleteRun);
     runButtons->addWidget(m_add);
+    runButtons->addWidget(m_editSchedule);
+    runButtons->addWidget(m_runNow);
+    runButtons->addWidget(m_toggle);
     runButtons->addWidget(m_cancel);
     runButtons->addWidget(m_retry);
     runButtons->addWidget(m_delete);
@@ -671,15 +769,10 @@ AgentTasksWidget::AgentTasksWidget(CoreConnection *connection, QWidget *parent) 
     m_status->setWordWrap(true);
     layout->addWidget(m_status);
 
-    connect(m_runs, &QTableWidget::itemSelectionChanged, this, [this] {
-        const auto rows = m_runs->selectionModel()->selectedRows();
-        if (rows.isEmpty())
-            return;
-        const QString id = m_runs->item(rows.first().row(), 0)->data(IidRole).toString();
-        if (id != m_runId)
-            loadRun(id);
-        else
-            updateButtons();
+    connect(m_runs, &QTableWidget::itemSelectionChanged, this, &AgentTasksWidget::rowSelected);
+    connect(m_runs, &QTableWidget::cellDoubleClicked, this, [this] {
+        if (!m_scheduleId.isEmpty() && m_editSchedule->isEnabled())
+            editSchedule();
     });
     connect(m_jobs, &QTreeWidget::itemSelectionChanged, this, [this] {
         const QString id = selectedJobId();
@@ -727,6 +820,11 @@ void AgentTasksWidget::handleEvent(const QString &type, const QJsonObject &data)
 {
     if (type == QLatin1String("hosts.changed")) {
         loadHosts();
+        loadRuns();
+        return;
+    }
+    if (type == QLatin1String("agents.schedules") || type == QLatin1String("commands.changed")) {
+        loadRuns();
         return;
     }
     if (type != QLatin1String("agents.jobs"))
@@ -738,60 +836,206 @@ void AgentTasksWidget::handleEvent(const QString &type, const QJsonObject &data)
 
 void AgentTasksWidget::loadRuns()
 {
-    m_connection->get(QStringLiteral("/agents/runs"), this, [this](const ApiResult &result) {
-        if (result.ok)
-            fillRuns(result.object().value(QStringLiteral("items")).toArray());
+    const int token = ++m_listToken;
+    // Без соединения (проверка окна в тестах) список строится заново из прежних данных.
+    if (!m_connection) {
+        fillRuns();
+        return;
+    }
+    m_connection->get(QStringLiteral("/agents/runs"), this, [this, token](const ApiResult &runs) {
+        if (token != m_listToken || !runs.ok)
+            return;
+        const QJsonArray runItems = runs.object().value(QStringLiteral("items")).toArray();
+        m_connection->get(QStringLiteral("/agents/schedules"), this, [this, token, runItems](const ApiResult &schedules) {
+            if (token != m_listToken)
+                return;
+            // Запланированные не прочитались: запуски всё равно показываются, причина - строкой состояния.
+            if (!schedules.ok)
+                showStatus(QStringLiteral("Запланированные задачи не прочитаны: %1").arg(schedules.message), true);
+            fillList(runItems, schedules.ok ? schedules.object().value(QStringLiteral("items")).toArray() : QJsonArray());
+        });
     });
 }
 
-void AgentTasksWidget::fillRuns(const QJsonArray &items)
+void AgentTasksWidget::fillList(const QJsonArray &runs, const QJsonArray &schedules)
 {
-    const QSignalBlocker blocker(m_runs);
-    m_runs->setRowCount(0);
+    m_runItems = runs;
+    // Включённые - по ближайшему запуску, выключенные - в конце.
+    QList<QJsonObject> sorted;
+    for (const QJsonValue &value : schedules)
+        sorted << value.toObject();
+    std::stable_sort(sorted.begin(), sorted.end(), [](const QJsonObject &a, const QJsonObject &b) {
+        const double left = a.value(QStringLiteral("next_run")).toDouble();
+        const double right = b.value(QStringLiteral("next_run")).toDouble();
+        if ((left > 0) != (right > 0))
+            return left > 0;
+        return left < right;
+    });
+    m_schedules = QJsonArray();
+    for (const QJsonObject &item : sorted)
+        m_schedules.append(item);
+    fillRuns();
+}
+
+QJsonObject AgentTasksWidget::scheduleObject(const QString &scheduleId) const
+{
+    for (const QJsonValue &value : m_schedules)
+        if (value.toObject().value(QStringLiteral("schedule_id")).toString() == scheduleId)
+            return value.toObject();
+    return QJsonObject();
+}
+
+void AgentTasksWidget::fillRuns()
+{
+    // Строка, которую выбрать: заказанная (новая задача или запуск), иначе прежняя.
+    const QString current = !m_selectAfterLoad.isEmpty() ? m_selectAfterLoad
+                            : !m_scheduleId.isEmpty()   ? QStringLiteral("s:") + m_scheduleId
+                            : !m_runId.isEmpty()        ? QStringLiteral("r:") + m_runId
+                                                        : QString();
     int selectRow = -1;
-    for (const QJsonValue &value : items) {
-        const QJsonObject run = value.toObject();
-        const int row = m_runs->rowCount();
-        m_runs->insertRow(row);
-        const QString id = run.value(QStringLiteral("run_id")).toString();
-        auto *time = new QTableWidgetItem(formatTime(run.value(QStringLiteral("created")).toDouble()));
-        time->setData(IidRole, id);
-        m_runs->setItem(row, 0, time);
-        m_runs->setItem(row, 1, new QTableWidgetItem(run.value(QStringLiteral("task_name")).toString()));
-        const QJsonObject counts = run.value(QStringLiteral("counts")).toObject();
-        m_runs->setItem(row, 2, new QTableWidgetItem(QStringLiteral("%1 из %2")
-                                                         .arg(counts.value(QStringLiteral("done")).toInt())
-                                                         .arg(run.value(QStringLiteral("total")).toInt())));
-        const QString state = run.value(QStringLiteral("state")).toString();
-        m_runs->setItem(row, 3, stateItem(agenttasks::runStateText(state), state == QLatin1String("queued") ? QString() : state));
-        if (id == m_runId || id == m_selectAfterLoad)
-            selectRow = row;
+    {
+        const QSignalBlocker blocker(m_runs);
+        m_runs->setRowCount(0);
+        auto addRow = [this] {
+            const int row = m_runs->rowCount();
+            m_runs->insertRow(row);
+            return row;
+        };
+        auto setItem = [this](int row, int column, QTableWidgetItem *item, const QString &id, bool schedule,
+                              const QString &tip) {
+            item->setData(IidRole, id);
+            item->setData(ScheduleRole, schedule);
+            if (!tip.isEmpty())
+                item->setToolTip(tip);
+            m_runs->setItem(row, column, item);
+        };
+        for (const QJsonValue &value : std::as_const(m_schedules)) {
+            const QJsonObject item = value.toObject();
+            const QString id = item.value(QStringLiteral("schedule_id")).toString();
+            const bool enabled = item.value(QStringLiteral("enabled")).toBool();
+            QStringList names;
+            for (const QJsonValue &host : item.value(QStringLiteral("hosts")).toArray())
+                names << host.toObject().value(QStringLiteral("name")).toString();
+            QStringList tip{QStringLiteral("Хосты: %1").arg(names.join(QStringLiteral(", "))),
+                            QStringLiteral("Ждать агента: %1 мин").arg(item.value(QStringLiteral("wait_min")).toInt())};
+            const double last = item.value(QStringLiteral("last_run")).toDouble();
+            if (last > 0)
+                tip << QStringLiteral("Последний запуск: %1").arg(formatTime(last));
+            const QString skipped = item.value(QStringLiteral("last_skipped")).toString();
+            if (!skipped.isEmpty())
+                tip << QStringLiteral("Пропущены: %1").arg(skipped);
+            const QString tooltip = tip.join(QLatin1Char('\n'));
+            const int row = addRow();
+            const double next = item.value(QStringLiteral("next_run")).toDouble();
+            setItem(row, ColTime, new QTableWidgetItem(enabled && next > 0 ? formatTime(next) : QStringLiteral("-")), id,
+                    true, tooltip);
+            const QString task = item.value(QStringLiteral("task_name")).toString();
+            auto *taskItem = new QTableWidgetItem(task.isEmpty() ? QStringLiteral("(задача не найдена)") : task);
+            setItem(row, ColTask, taskItem, id, true, tooltip);
+            QString rule = agentschedules::ruleText(item);
+            if (!enabled)
+                rule += QStringLiteral(" (выключено)");
+            setItem(row, ColWhen, new QTableWidgetItem(rule), id, true, tooltip);
+            setItem(row, ColHosts, new QTableWidgetItem(QString::number(names.size())), id, true, tooltip);
+            const QString error = item.value(QStringLiteral("last_error")).toString();
+            const QString lastState = item.value(QStringLiteral("last_state")).toString();
+            QTableWidgetItem *state = !error.isEmpty() ? stateItem(error, QStringLiteral("failed"))
+                                      : !enabled        ? stateItem(QStringLiteral("Выключено"), QStringLiteral("cancelled"))
+                                      : !lastState.isEmpty()
+                                          ? stateItem(QStringLiteral("Последний: %1").arg(agenttasks::runStateText(lastState)),
+                                                      lastState == QLatin1String("queued") ? QString() : lastState)
+                                          : stateItem(QStringLiteral("Ожидает"), QString());
+            setItem(row, ColState, state, id, true, error.isEmpty() ? tooltip : error);
+            if (QStringLiteral("s:") + id == current)
+                selectRow = row;
+        }
+        for (const QJsonValue &value : std::as_const(m_runItems)) {
+            const QJsonObject run = value.toObject();
+            const QString id = run.value(QStringLiteral("run_id")).toString();
+            const int row = addRow();
+            setItem(row, ColTime, new QTableWidgetItem(formatTime(run.value(QStringLiteral("created")).toDouble())), id,
+                    false, QString());
+            setItem(row, ColTask, new QTableWidgetItem(run.value(QStringLiteral("task_name")).toString()), id, false,
+                    QString());
+            // Автор запуска: «по расписанию», пользователь веба или пусто (эта программа).
+            const QString author = run.value(QStringLiteral("author")).toString();
+            QString when = QStringLiteral("Однократно");
+            if (author.startsWith(QStringLiteral("по расписанию")))
+                when = author.left(1).toUpper() + author.mid(1);
+            else if (!author.isEmpty())
+                when = QStringLiteral("Однократно (%1)").arg(author);
+            setItem(row, ColWhen, new QTableWidgetItem(when), id, false, QString());
+            const QJsonObject counts = run.value(QStringLiteral("counts")).toObject();
+            setItem(row, ColHosts,
+                    new QTableWidgetItem(QStringLiteral("%1 из %2")
+                                             .arg(counts.value(QStringLiteral("done")).toInt())
+                                             .arg(run.value(QStringLiteral("total")).toInt())),
+                    id, false, QStringLiteral("Выполнено из всех хостов запуска"));
+            const QString state = run.value(QStringLiteral("state")).toString();
+            setItem(row, ColState,
+                    stateItem(agenttasks::runStateText(state), state == QLatin1String("queued") ? QString() : state), id,
+                    false, QString());
+            if (QStringLiteral("r:") + id == current)
+                selectRow = row;
+        }
+        m_runs->resizeColumnToContents(ColTime);
+        m_runs->resizeColumnToContents(ColWhen);
+        m_runs->resizeColumnToContents(ColHosts);
+        m_runs->resizeColumnToContents(ColState);
+        if (selectRow < 0 && current.isEmpty() && m_runs->rowCount() > 0)
+            selectRow = 0;
+        if (selectRow >= 0)
+            m_runs->selectRow(selectRow);
     }
-    m_runs->resizeColumnToContents(0);
-    m_runs->resizeColumnToContents(2);
-    m_runs->resizeColumnToContents(3);
-    if (selectRow >= 0) {
-        const QString id = m_runs->item(selectRow, 0)->data(IidRole).toString();
-        const bool fresh = id != m_runId;
-        m_runs->selectRow(selectRow);
+    if (selectRow >= 0)
         m_selectAfterLoad.clear();
-        if (fresh)
-            loadRun(id);
-    } else if (!items.isEmpty() && m_runId.isEmpty()) {
-        m_runs->selectRow(0);
-        loadRun(m_runs->item(0, 0)->data(IidRole).toString());
-    } else if (!m_runId.isEmpty()) {
+    rowSelected();
+}
+
+void AgentTasksWidget::rowSelected()
+{
+    const auto rows = m_runs->selectionModel()->selectedRows();
+    if (rows.isEmpty()) {
+        m_scheduleId.clear();
+        showRun(QString());
+        return;
+    }
+    const QTableWidgetItem *item = m_runs->item(rows.first().row(), ColTime);
+    const QString id = item->data(IidRole).toString();
+    if (item->data(ScheduleRole).toBool()) {
+        // У расписания ниже показывается его последний запуск.
+        m_scheduleId = id;
+        showRun(scheduleObject(id).value(QStringLiteral("last_run_id")).toString());
+    } else {
+        m_scheduleId.clear();
+        showRun(id);
+    }
+}
+
+void AgentTasksWidget::showRun(const QString &runId)
+{
+    if (runId.isEmpty()) {
         m_runId.clear();
+        ++m_runToken;
         m_runObject = QJsonObject();
+        m_jobId.clear();
         m_jobs->clear();
         m_output->clear();
+    } else if (runId != m_runId) {
+        loadRun(runId);
     }
     updateButtons();
 }
 
 void AgentTasksWidget::selectRun(const QString &runId)
 {
-    m_selectAfterLoad = runId;
+    m_selectAfterLoad = QStringLiteral("r:") + runId;
+    loadRuns();
+}
+
+void AgentTasksWidget::selectSchedule(const QString &scheduleId)
+{
+    m_selectAfterLoad = QStringLiteral("s:") + scheduleId;
     loadRuns();
 }
 
@@ -803,6 +1047,9 @@ void AgentTasksWidget::loadRun(const QString &runId)
     }
     m_runId = runId;
     const int token = ++m_runToken;
+    // Без соединения (проверка окна в тестах) - только список.
+    if (!m_connection)
+        return;
     m_connection->get(QStringLiteral("/agents/runs/%1").arg(runId), this, [this, token, runId](const ApiResult &result) {
         if (token != m_runToken || !result.ok)
             return;
@@ -1016,11 +1263,24 @@ void AgentTasksWidget::updateButtons()
     for (const QString &name : {QStringLiteral("failed"), QStringLiteral("error"), QStringLiteral("expired"),
                                 QStringLiteral("cancelled")})
         bad += counts.value(name).toInt();
+    // Выбрана запланированная задача: свои кнопки, а хосты ниже - её последнего запуска (только просмотр).
+    const bool schedule = !m_scheduleId.isEmpty();
+    const QJsonObject current = schedule ? scheduleObject(m_scheduleId) : QJsonObject();
+    m_editSchedule->setVisible(schedule);
+    m_runNow->setVisible(schedule);
+    m_toggle->setVisible(schedule);
+    m_cancel->setVisible(!schedule);
+    m_retry->setVisible(!schedule);
+    m_editSchedule->setEnabled(m_manage && schedule);
+    m_runNow->setEnabled(m_manage && schedule && !current.value(QStringLiteral("task_name")).toString().isEmpty());
+    m_toggle->setEnabled(m_manage && schedule);
+    m_toggle->setText(current.value(QStringLiteral("enabled")).toBool() ? QStringLiteral("Выключить")
+                                                                         : QStringLiteral("Включить"));
     m_cancel->setEnabled(m_manage && have && active > 0);
     m_retry->setEnabled(m_manage && have && active == 0 && bad > 0);
-    m_delete->setEnabled(m_manage && have && active == 0);
-    m_editHosts->setEnabled(m_manage && have);
-    m_removeHost->setEnabled(m_manage && have && !m_jobId.isEmpty()
+    m_delete->setEnabled(m_manage && (schedule || (have && active == 0)));
+    m_editHosts->setEnabled(m_manage && have && !schedule);
+    m_removeHost->setEnabled(m_manage && have && !schedule && !m_jobId.isEmpty()
                              && m_runObject.value(QStringLiteral("jobs")).toArray().size() > 1);
     for (QAction *action : m_jobs->actions())
         action->setEnabled(action->text() == m_editHosts->text() ? m_editHosts->isEnabled() : m_removeHost->isEnabled());
@@ -1029,23 +1289,78 @@ void AgentTasksWidget::updateButtons()
     m_save->setEnabled(output);
 }
 
-void AgentTasksWidget::addRun()
+QJsonObject AgentTasksWidget::askRun(AgentRunDialog &dialog, AgentWhenPanel *panel, const QJsonObject &oldParams,
+                                     const QString &oldTask, const QStringList &oldHosts)
 {
-    AgentRunDialog dialog(m_connection, m_agents, this);
-    if (dialog.exec() != QDialog::Accepted)
-        return;
+    for (;;) {
+        if (dialog.exec() != QDialog::Accepted)
+            return QJsonObject();
+        const QJsonObject when = panel->values();
+        // Прошедшее время «один раз» ядро отклонит: окно остаётся открытым с выбором.
+        if (when.value(QStringLiteral("kind")).toString() == QLatin1String("once")
+            && when.value(QStringLiteral("run_at")).toDouble() <= double(QDateTime::currentSecsSinceEpoch())) {
+            if (!m_quiet)
+                QMessageBox::warning(&dialog, QStringLiteral("Запланировать"),
+                                     QStringLiteral("Время запуска уже прошло: укажите время в будущем."));
+            panel->onceEdit()->setFocus();
+            continue;
+        }
+        break;
+    }
     QJsonObject params;
     const QStringList parameters = dialog.taskParams();
     if (!parameters.isEmpty()) {
         ParameterInputDialog input(parameters, this);
+        // Правка расписания той же задачи: прежние значения подставлены.
+        if (dialog.taskIid() == oldTask)
+            for (const QString &name : parameters)
+                if (QLineEdit *field = input.field(name); field && oldParams.contains(name))
+                    field->setText(oldParams.value(name).toString());
         if (input.exec() != QDialog::Accepted)
-            return;
+            return QJsonObject();
         params = input.data();
     }
-    startTask(dialog.taskIid(), dialog.selectedAgents(), params);
+    QJsonObject body = panel->values();
+    body.insert(QStringLiteral("task_iid"), dialog.taskIid());
+    body.insert(QStringLiteral("params"), params);
+    body.insert(QStringLiteral("agent_ids"), QJsonArray::fromStringList(dialog.selectedAgents()));
+    // Хосты расписания, которых окно не показывает (агент отвязан или задачи запрещены), остаются в нём.
+    QStringList hosts = dialog.selectedHosts();
+    const QSet<QString> available = dialog.availableHosts();
+    for (const QString &host : oldHosts)
+        if (!available.contains(host) && !hosts.contains(host))
+            hosts << host;
+    body.insert(QStringLiteral("host_iids"), QJsonArray::fromStringList(hosts));
+    return body;
 }
 
-void AgentTasksWidget::startTask(const QString &taskIid, const QStringList &agentIds, const QJsonObject &params)
+void AgentTasksWidget::addRun()
+{
+    AgentRunDialog dialog(m_connection, m_agents, this);
+    auto *when = new AgentWhenPanel;
+    dialog.addPanel(when);
+    auto okText = [&dialog, when] {
+        dialog.setOkText(when->mode() == AgentWhenPanel::Now ? QStringLiteral("Выполнить")
+                                                             : QStringLiteral("Запланировать"));
+    };
+    connect(when, &AgentWhenPanel::modeChanged, &dialog, okText);
+    okText();
+    const QJsonObject body = askRun(dialog, when);
+    if (body.isEmpty())
+        return;
+    if (when->mode() == AgentWhenPanel::Now) {
+        QStringList agents;
+        for (const QJsonValue &value : body.value(QStringLiteral("agent_ids")).toArray())
+            agents << value.toString();
+        startTask(body.value(QStringLiteral("task_iid")).toString(), agents,
+                  body.value(QStringLiteral("params")).toObject(), body.value(QStringLiteral("wait_min")).toInt());
+        return;
+    }
+    saveSchedule(QString(), body);
+}
+
+void AgentTasksWidget::startTask(const QString &taskIid, const QStringList &agentIds, const QJsonObject &params,
+                                 int waitMin)
 {
     QJsonArray ids;
     for (const QString &id : agentIds)
@@ -1053,6 +1368,8 @@ void AgentTasksWidget::startTask(const QString &taskIid, const QStringList &agen
     QJsonObject body{{QStringLiteral("task_iid"), taskIid}, {QStringLiteral("agent_ids"), ids}};
     if (!params.isEmpty())
         body.insert(QStringLiteral("params"), params);
+    if (waitMin > 0)
+        body.insert(QStringLiteral("wait_min"), waitMin);
     m_add->setEnabled(false);
     m_connection->request("POST", QStringLiteral("/agents/runs"), body, {}, this, [this](const ApiResult &result) {
         updateButtons();
@@ -1062,15 +1379,109 @@ void AgentTasksWidget::startTask(const QString &taskIid, const QStringList &agen
             return;
         }
         const QJsonObject data = result.object();
-        QString text = QStringLiteral("Запущено на агентах: %1.").arg(data.value(QStringLiteral("started")).toInt());
-        const QJsonArray skipped = data.value(QStringLiteral("skipped")).toArray();
-        for (const QJsonValue &value : skipped)
-            text += QStringLiteral(" %1: %2.").arg(value.toObject().value(QStringLiteral("host_name")).toString(),
-                                                   value.toObject().value(QStringLiteral("reason")).toString());
+        const QString text = QStringLiteral("Запущено на агентах: %1.").arg(data.value(QStringLiteral("started")).toInt())
+                             + skippedText(data.value(QStringLiteral("skipped")).toArray());
         showStatus(text, false);
         emit started(true, text);
         selectRun(data.value(QStringLiteral("run_id")).toString());
     });
+}
+
+QString AgentTasksWidget::skippedText(const QJsonArray &skipped)
+{
+    QString text;
+    for (const QJsonValue &value : skipped)
+        text += QStringLiteral(" %1: %2.").arg(value.toObject().value(QStringLiteral("host_name")).toString(),
+                                               value.toObject().value(QStringLiteral("reason")).toString());
+    return text;
+}
+
+void AgentTasksWidget::saveSchedule(const QString &scheduleId, const QJsonObject &body)
+{
+    QJsonObject request = body;
+    request.remove(QStringLiteral("agent_ids"));
+    const bool fresh = scheduleId.isEmpty();
+    m_connection->request(fresh ? "POST" : "PATCH",
+                          fresh ? QStringLiteral("/agents/schedules") : QStringLiteral("/agents/schedules/%1").arg(scheduleId),
+                          request, {}, this, [this, fresh](const ApiResult &result) {
+                              if (!result.ok) {
+                                  showStatus(result.message, true);
+                                  emit scheduleSaved(false, result.message);
+                                  return;
+                              }
+                              const QJsonObject item = result.object();
+                              const double next = item.value(QStringLiteral("next_run")).toDouble();
+                              QString text = fresh ? QStringLiteral("Задача запланирована: %1.")
+                                                         .arg(agentschedules::ruleText(item))
+                                                   : QStringLiteral("Расписание сохранено.");
+                              if (next > 0)
+                                  text += QStringLiteral(" Следующий запуск: %1.").arg(formatTime(next));
+                              showStatus(text);
+                              emit scheduleSaved(true, text);
+                              selectSchedule(item.value(QStringLiteral("schedule_id")).toString());
+                          });
+}
+
+void AgentTasksWidget::editSchedule()
+{
+    const QJsonObject schedule = scheduleObject(m_scheduleId);
+    if (schedule.isEmpty())
+        return;
+    const QString id = m_scheduleId;
+    QStringList hosts;
+    for (const QJsonValue &value : schedule.value(QStringLiteral("host_iids")).toArray())
+        hosts << value.toString();
+    AgentRunDialog dialog(m_connection, m_agents, this);
+    dialog.setWindowTitle(QStringLiteral("Запланированная задача"));
+    auto *when = new AgentWhenPanel;
+    when->setSchedule(schedule);
+    dialog.addPanel(when);
+    dialog.setOkText(QStringLiteral("Сохранить"));
+    const QString task = schedule.value(QStringLiteral("task_iid")).toString();
+    dialog.setPresetTask(task);
+    dialog.setPresetHosts(hosts);
+    const QJsonObject body = askRun(dialog, when, schedule.value(QStringLiteral("params")).toObject(), task, hosts);
+    if (!body.isEmpty())
+        saveSchedule(id, body);
+}
+
+void AgentTasksWidget::runScheduleNow()
+{
+    const QJsonObject schedule = scheduleObject(m_scheduleId);
+    if (schedule.isEmpty())
+        return;
+    const bool once = schedule.value(QStringLiteral("kind")).toString() == QLatin1String("once");
+    if (!m_quiet
+        && QMessageBox::question(this, QStringLiteral("Выполнить сейчас"),
+                                 once ? QStringLiteral("Выполнить задачу сейчас вместо запланированного времени?")
+                                      : QStringLiteral("Выполнить задачу на хостах расписания сейчас? Сроки расписания "
+                                                       "не изменятся."))
+               != QMessageBox::Yes)
+        return;
+    m_connection->request("POST", QStringLiteral("/agents/schedules/%1/run").arg(m_scheduleId), QJsonObject{}, {}, this,
+                          [this](const ApiResult &result) {
+                              if (!result.ok) {
+                                  showStatus(result.message, true);
+                                  emit scheduleRan(false, result.message);
+                                  return;
+                              }
+                              const QJsonObject data = result.object();
+                              const QString text = QStringLiteral("Запущено на агентах: %1.")
+                                                       .arg(data.value(QStringLiteral("started")).toInt())
+                                                   + skippedText(data.value(QStringLiteral("skipped")).toArray());
+                              showStatus(text);
+                              emit scheduleRan(true, text);
+                              selectRun(data.value(QStringLiteral("run_id")).toString());
+                          });
+}
+
+void AgentTasksWidget::toggleSchedule()
+{
+    const QJsonObject schedule = scheduleObject(m_scheduleId);
+    if (schedule.isEmpty())
+        return;
+    const bool enable = !schedule.value(QStringLiteral("enabled")).toBool();
+    saveSchedule(m_scheduleId, QJsonObject{{QStringLiteral("enabled"), enable}});
 }
 
 void AgentTasksWidget::cancelRun()
@@ -1101,6 +1512,24 @@ void AgentTasksWidget::retryRun()
 
 void AgentTasksWidget::deleteRun()
 {
+    if (!m_scheduleId.isEmpty()) {
+        if (!m_quiet
+            && QMessageBox::question(this, QStringLiteral("Удалить расписание"),
+                                     QStringLiteral("Удалить запланированную задачу? Её прошедшие запуски останутся."))
+                   != QMessageBox::Yes)
+            return;
+        m_connection->request("DELETE", QStringLiteral("/agents/schedules/%1").arg(m_scheduleId), QJsonValue(), {}, this,
+                              [this](const ApiResult &result) {
+                                  if (!result.ok) {
+                                      showStatus(result.message, true);
+                                      return;
+                                  }
+                                  m_scheduleId.clear();
+                                  showRun(QString());
+                                  loadRuns();
+                              });
+        return;
+    }
     if (m_runId.isEmpty())
         return;
     if (!m_quiet

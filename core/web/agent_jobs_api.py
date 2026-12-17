@@ -1,7 +1,8 @@
 """Задания агентов в браузере: запуски задач на агентах хостов, итог по хостам и вывод команд.
 
 Окно только читает запуски, отменяет идущие и повторяет запуск на тех же агентах (повтор - новый запуск с
-теми же шагами, подписывает ядро). Новые запуски и разрешение выполнять задачи - в программе.
+теми же шагами, подписывает ядро). Расписания окно показывает, включает и выключает и запускает вручную;
+создание и правка расписаний, новые запуски и разрешение выполнять задачи - в программе.
 """
 
 from __future__ import annotations
@@ -24,15 +25,28 @@ class RetryRequest(BaseModel):
     only_failed: bool = True
 
 
+class EnabledRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+
+
 def install_agent_jobs_routes(app: FastAPI, runtime: Any,
                               current_session: Callable[..., Session]) -> Callable[[], None]:
     """Маршруты окна «Задания агентов»; возвращает остановку (держать нечего)."""
 
-    def jobs() -> Any:
-        service = getattr(runtime, "agents", None)
-        if service is None:
+    def service() -> Any:
+        found = getattr(runtime, "agents", None)
+        if found is None:
             raise HTTPException(503, "Агенты хостов недоступны")
-        return service.jobs
+        return found
+
+    def host_paths() -> dict[str, str]:
+        """Полные пути хостов «Папка / Имя» для подписей."""
+        store = getattr(runtime, "store", None)
+        return store.host_paths() if store is not None else {}
+
+    def jobs() -> Any:
+        return service().jobs
 
     def call(fn: Callable[..., Any], *args: Any) -> Any:
         try:
@@ -45,14 +59,19 @@ def install_agent_jobs_routes(app: FastAPI, runtime: Any,
         """Запуски, новые выше, с именами хостов; `now` - время ядра (длительность идущих заданий)."""
         service = jobs()
         items = call(service.runs)
-        names = call(service.host_names, [item["run_id"] for item in items])
+        names = call(service.host_names, [item["run_id"] for item in items], host_paths())
         for item in items:
             item["hosts"] = names.get(item["run_id"], [])
         return {"items": items, "now": time.time()}
 
     @app.get(f"{PREFIX}/runs/{{run_id}}")
     def agent_run(run_id: str, _session: Session = Depends(current_session)) -> dict:
-        return {**call(jobs().run, run_id), "now": time.time()}
+        """Запуск; у заданий `host_path` - полный путь хоста по дереву (хост удалён - имя из задания)."""
+        run = call(jobs().run, run_id)
+        paths = host_paths()
+        for job in run["jobs"]:
+            job["host_path"] = paths.get(job.get("host_iid") or "") or job.get("host_name") or ""
+        return {**run, "now": time.time()}
 
     @app.get(f"{PREFIX}/jobs/{{job_id}}/output")
     def agent_job_output(job_id: str, since: int = Query(0, ge=0),
@@ -66,5 +85,24 @@ def install_agent_jobs_routes(app: FastAPI, runtime: Any,
     @app.post(f"{PREFIX}/runs/{{run_id}}/retry")
     def agent_run_retry(run_id: str, payload: RetryRequest, _session: Session = Depends(current_session)) -> dict:
         return call(jobs().retry, run_id, payload.only_failed)
+
+    @app.get(f"{PREFIX}/schedules")
+    def agent_schedules(_session: Session = Depends(current_session)) -> dict:
+        """Расписания (как `GET /agents/schedules` ядра, у хостов ещё `path` - полный путь) и `now` - время ядра."""
+        items = call(service().schedules.items)
+        paths = host_paths()
+        for item in items:
+            for host in item["hosts"]:
+                host["path"] = paths.get(host["iid"]) or host["name"]
+        return {"items": items, "now": time.time()}
+
+    @app.post(f"{PREFIX}/schedules/{{schedule_id}}/run")
+    def agent_schedule_run(schedule_id: str, _session: Session = Depends(current_session)) -> dict:
+        return call(service().schedules.run_now, schedule_id)
+
+    @app.post(f"{PREFIX}/schedules/{{schedule_id}}/enabled")
+    def agent_schedule_enabled(schedule_id: str, payload: EnabledRequest,
+                               _session: Session = Depends(current_session)) -> dict:
+        return call(service().schedules.update, schedule_id, {"enabled": payload.enabled})
 
     return lambda: None

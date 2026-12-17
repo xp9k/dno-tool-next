@@ -19,6 +19,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QSpinBox;
+class QToolButton;
 class QTabWidget;
 class QTableWidget;
 
@@ -58,6 +59,9 @@ public:
     bool isLoaded() const { return m_loaded; }
     QTabWidget *tabs() const { return m_tabs; }
     QTableWidget *table() const { return m_table; }
+    // Инструкция ручной установки агента (HTML).
+    static QString manualInstallText();
+    QToolButton *manualHelpButton() const { return m_manualHelp; }
     AgentTasksWidget *tasksTab() const { return m_tasks; }
     QCheckBox *showAll() const { return m_showAll; }
     QLineEdit *searchEdit() const { return m_search; }
@@ -100,6 +104,8 @@ private:
     void uninstallSelected();
     void loadEnrollKey();
     void regenerateKey();
+    // Окно с пошаговой инструкцией ручной установки (кнопка «Как установить» вкладки «Сервер»).
+    void showManualInstall();
     void saveScript();
     void finishOperation(const ApiResult &result, const QString &done);
     bool confirm(const QString &title, const QString &text);
@@ -139,6 +145,7 @@ private:
     QPushButton *m_copyKey = nullptr;
     QPushButton *m_newKey = nullptr;
     QPushButton *m_saveScript = nullptr;
+    QToolButton *m_manualHelp = nullptr;
     QPushButton *m_save = nullptr;
     QPushButton *m_close = nullptr;
 };

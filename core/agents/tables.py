@@ -34,7 +34,8 @@ JOB_TABLES_SQL = (
         task_name TEXT NOT NULL,
         timeout REAL NOT NULL,
         author TEXT NOT NULL DEFAULT '',
-        created REAL NOT NULL
+        created REAL NOT NULL,
+        schedule_id TEXT REFERENCES agent_schedules(schedule_id) ON DELETE SET NULL
     )
     """,
     """
@@ -76,6 +77,51 @@ JOB_TABLES_SQL = (
         PRIMARY KEY (job_id, seq)
     )
     """,
+)
+
+# Расписание заданий (core/agents/schedules.py): задача (удаление задачи удаляет расписание), хосты (агент хоста
+# берётся в момент запуска), значения параметров и правило. `once` - один раз в `run_at`, `interval` - каждые
+# `every_min` минут, `weekly` - в `at_min` минут от полуночи (местное время компьютера ядра) в дни недели маски
+# `weekdays` (понедельник - бит 0). `wait_min` - сколько задание ждёт агента и насколько может опоздать сам запуск.
+# `last_due` - срок последнего разобранного запуска (выполненного или пропущенного), следующий срок
+# вычисляется из него и правила. Итог последнего срабатывания: запуск `last_run_id` или ошибка `last_error`
+# (запуск не создан), `last_skipped` - хосты, пропущенные последним запуском, с причинами.
+SCHEDULE_TABLES_SQL = (
+    """
+    CREATE TABLE IF NOT EXISTS agent_schedules (
+        schedule_id TEXT PRIMARY KEY,
+        task_iid TEXT NOT NULL REFERENCES tasks(iid) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        kind TEXT NOT NULL CHECK (kind IN ('once', 'interval', 'weekly')),
+        run_at REAL NOT NULL DEFAULT 0,
+        every_min INTEGER NOT NULL DEFAULT 0,
+        at_min INTEGER NOT NULL DEFAULT 0 CHECK (at_min BETWEEN 0 AND 1439),
+        weekdays INTEGER NOT NULL DEFAULT 127 CHECK (weekdays BETWEEN 0 AND 127),
+        wait_min INTEGER NOT NULL DEFAULT 15,
+        last_due REAL NOT NULL DEFAULT 0,
+        last_run_id TEXT REFERENCES agent_runs(run_id) ON DELETE SET NULL,
+        last_error TEXT NOT NULL DEFAULT '',
+        last_skipped TEXT NOT NULL DEFAULT '',
+        created REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_schedule_hosts (
+        schedule_id TEXT NOT NULL REFERENCES agent_schedules(schedule_id) ON DELETE CASCADE,
+        host_iid TEXT NOT NULL REFERENCES hosts(iid) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        PRIMARY KEY (schedule_id, host_iid)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_schedule_params (
+        schedule_id TEXT NOT NULL REFERENCES agent_schedules(schedule_id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (schedule_id, name)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS agent_runs_schedule ON agent_runs(schedule_id)",
 )
 
 TABLES_SQL = (
@@ -121,9 +167,12 @@ DESCRIPTION = ("machine_id", "product_uuid", "hostname", "version", "script_hash
 
 
 # Столбцы, появившиеся после создания таблицы в уже существующих базах (шаг 1 правится на месте и
-# повторяется при открытии базы, но CREATE TABLE IF NOT EXISTS столбцы не добавляет).
-ADDED_COLUMNS = {"update_host": "INTEGER NOT NULL DEFAULT 0 CHECK (update_host IN (0, 1))",
-                 "allow_jobs": "INTEGER NOT NULL DEFAULT 0 CHECK (allow_jobs IN (0, 1))"}
+# повторяется при открытии базы, но CREATE TABLE IF NOT EXISTS столбцы не добавляет): таблица - столбцы.
+ADDED_COLUMNS = {
+    "agents": {"update_host": "INTEGER NOT NULL DEFAULT 0 CHECK (update_host IN (0, 1))",
+               "allow_jobs": "INTEGER NOT NULL DEFAULT 0 CHECK (allow_jobs IN (0, 1))"},
+    "agent_runs": {"schedule_id": "TEXT REFERENCES agent_schedules(schedule_id) ON DELETE SET NULL"},
+}
 
 
 def create_tables(conn: sqlite3.Connection) -> None:
@@ -131,10 +180,35 @@ def create_tables(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
     for statement in JOB_TABLES_SQL:
         conn.execute(statement)
-    present = {row[1] for row in conn.execute("PRAGMA table_info(agents)")}
-    for name, definition in ADDED_COLUMNS.items():
-        if name not in present:
-            conn.execute(f"ALTER TABLE agents ADD COLUMN {name} {definition}")
+    for table, columns in ADDED_COLUMNS.items():
+        present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, definition in columns.items():
+            if name not in present:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    _rebuild_old_schedules(conn)
+    for statement in SCHEDULE_TABLES_SQL:
+        conn.execute(statement)
+
+
+def _rebuild_old_schedules(conn: sqlite3.Connection) -> None:
+    """Таблица расписаний прежней раскладки (без `run_at`, вид только interval|weekly) создаётся заново со своими
+    строками: проверку CHECK и столбец без пересоздания таблицы не поменять."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_schedules'").fetchone()
+    if row is None or "'once'" in row[0]:
+        return
+    old = [name for (_cid, name, *_rest) in conn.execute("PRAGMA table_info(agent_schedules)")]
+    schedules = conn.execute(f"SELECT {', '.join(old)} FROM agent_schedules").fetchall()
+    hosts = conn.execute("SELECT schedule_id, host_iid, position FROM agent_schedule_hosts").fetchall()
+    params = conn.execute("SELECT schedule_id, name, value FROM agent_schedule_params").fetchall()
+    links = conn.execute("SELECT run_id, schedule_id FROM agent_runs WHERE schedule_id IS NOT NULL").fetchall()
+    for table in ("agent_schedule_params", "agent_schedule_hosts", "agent_schedules"):
+        conn.execute(f"DROP TABLE {table}")
+    for statement in SCHEDULE_TABLES_SQL:
+        conn.execute(statement)
+    conn.executemany(f"INSERT INTO agent_schedules({', '.join(old)}) VALUES({', '.join('?' * len(old))})", schedules)
+    conn.executemany("INSERT INTO agent_schedule_hosts(schedule_id, host_iid, position) VALUES(?, ?, ?)", hosts)
+    conn.executemany("INSERT INTO agent_schedule_params(schedule_id, name, value) VALUES(?, ?, ?)", params)
+    conn.executemany("UPDATE agent_runs SET schedule_id=? WHERE run_id=?", [(sid, rid) for rid, sid in links])
 
 
 def _rows(source: "Database | sqlite3.Connection", sql: str, params: Any = ()) -> list[tuple]:
@@ -215,6 +289,53 @@ def touch_rows(conn: sqlite3.Connection, items: list[tuple[str, float, str]]) ->
 
 
 # --- Перенос между местами хранения ------------------------------------------------
+
+_SCHEDULE_FIELDS = ("schedule_id", "task_iid", "enabled", "kind", "run_at", "every_min", "at_min", "weekdays",
+                    "wait_min", "last_due", "created")
+
+
+def read_schedules(db: "Database") -> list[dict[str, Any]] | None:
+    """Расписания заданий с хостами и параметрами (без итогов: история запусков не переносится)."""
+    rows = [dict(zip(_SCHEDULE_FIELDS, values)) for values in db.query(
+        f"SELECT {', '.join(_SCHEDULE_FIELDS)} FROM agent_schedules ORDER BY created, rowid")]
+    found = {row["schedule_id"]: row for row in rows}
+    for row in rows:
+        row["host_iids"], row["params"] = [], {}
+    for schedule_id, host in db.query("SELECT schedule_id, host_iid FROM agent_schedule_hosts "
+                                      "ORDER BY schedule_id, position"):
+        if schedule_id in found:
+            found[schedule_id]["host_iids"].append(host)
+    for schedule_id, name, value in db.query("SELECT schedule_id, name, value FROM agent_schedule_params"):
+        if schedule_id in found:
+            found[schedule_id]["params"][name] = value
+    return rows or None
+
+
+def write_schedules(conn: sqlite3.Connection, rows: list[Any] | None, report: list[str] | None = None) -> None:
+    """Заменить расписания строками снимка (хосты и задачи уже записаны): расписание задачи, которой нет,
+    отбрасывается, хосты, которых нет, - тоже."""
+    conn.execute("DELETE FROM agent_schedules")
+    tasks = {iid for (iid,) in conn.execute("SELECT iid FROM tasks")}
+    hosts = {iid for (iid,) in conn.execute("SELECT iid FROM hosts")}
+    skipped = 0
+    for raw in rows if isinstance(rows, list) else []:
+        try:
+            row = {name: raw[name] for name in _SCHEDULE_FIELDS}
+            if row["task_iid"] not in tasks:
+                raise ValueError(row["task_iid"])
+            conn.execute(f"INSERT INTO agent_schedules({', '.join(_SCHEDULE_FIELDS)}) "
+                         f"VALUES({', '.join('?' * len(_SCHEDULE_FIELDS))})",
+                         tuple(int(row[name]) if name == "enabled" else row[name] for name in _SCHEDULE_FIELDS))
+            conn.executemany("INSERT INTO agent_schedule_hosts(schedule_id, host_iid, position) VALUES(?, ?, ?)",
+                             [(row["schedule_id"], iid, position)
+                              for position, iid in enumerate(raw.get("host_iids") or []) if iid in hosts])
+            conn.executemany("INSERT INTO agent_schedule_params(schedule_id, name, value) VALUES(?, ?, ?)",
+                             [(row["schedule_id"], str(name), str(value))
+                              for name, value in (raw.get("params") or {}).items()])
+        except (KeyError, TypeError, ValueError, AttributeError, sqlite3.Error):
+            skipped += 1
+    if skipped and report is not None:
+        report.append(f"Расписание агентов: отброшено записей {skipped}")
 
 def read_file_data(db: "Database") -> list[dict[str, Any]] | None:
     rows = read_rows(db)

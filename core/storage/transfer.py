@@ -91,6 +91,8 @@ class Snapshot:
     ssh_keys: list[Any] | None = None
     # Агенты хостов (только перенос между местами хранения: агенты продолжают отчитываться); None - нет.
     agents: list[Any] | None = None
+    # Расписания заданий агентов (ссылаются на хосты и задачи; только перенос между местами хранения).
+    agent_schedules: list[Any] | None = None
     # имя -> {"kv": {...}, "hosts": {iid: {...}}, "version": n, "schema": [sql], "rows": {таблица: [[...]]}}
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -126,6 +128,7 @@ def take_snapshot(db: Database) -> Snapshot:
     snap.lists = lists.read_file_data(db)
     snap.ssh_keys = key_store.read_file_data(db)
     snap.agents = agent_tables.read_file_data(db)
+    snap.agent_schedules = agent_tables.read_schedules(db)
     for namespace, key, value in db.query("SELECT namespace, key, value FROM kv ORDER BY namespace, key"):
         try:
             snap.tools.setdefault(namespace, {"kv": {}})["kv"][key] = json.loads(value)
@@ -160,7 +163,7 @@ def rewrap_snapshot(snap: Snapshot, source: secrets.SecretBox | None, target: se
                     report: list[str]) -> Snapshot:
     """Копия снимка с секретами под ключом target (None - секреты вырезаются)."""
     out = Snapshot(hosts=snap.hosts, commands=snap.commands, toolbar=snap.toolbar, cameras=snap.cameras,
-                   lists=snap.lists, agents=snap.agents)
+                   lists=snap.lists, agents=snap.agents, agent_schedules=snap.agent_schedules)
     if source is None or target is None:
         out.settings = strip_settings(snap.settings)
         out.web_users = strip_rows(snap.web_users, "password_hash")
@@ -227,6 +230,9 @@ def write_snapshot(db: Database, snap: Snapshot, sections: set[str] | None = Non
             # Задачи - раньше панелей: кнопки ссылаются на них.
             task_tables.write_file_data(db, snap.commands, report)
             toolbar.write_file_data(db, snap.toolbar, report)
+        # Расписания агентов - после хостов и задач: ссылаются на те и другие.
+        if "hosts" in sections and "commands" in sections and snap.agent_schedules is not None:
+            agent_tables.write_schedules(conn, snap.agent_schedules, report)
         if "hosts" in sections and snap.hosts is not None:
             report.append("Хосты перенесены")
         if "commands" in sections and snap.commands is not None:

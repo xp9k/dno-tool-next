@@ -136,6 +136,7 @@ add_library(dnoclient STATIC
     src/ui/settings/nodesettings.h src/ui/settings/nodesettings.cpp
     src/ui/settings/agentsdialog.h src/ui/settings/agentsdialog.cpp
     src/ui/settings/agenttasks.h src/ui/settings/agenttasks.cpp
+    src/ui/settings/agentschedules.h src/ui/settings/agentschedules.cpp
     src/ui/hosts/hostagenttab.h src/ui/hosts/hostagenttab.cpp
     src/ui/settings/thumbnailsettings.h src/ui/settings/thumbnailsettings.cpp
     src/ui/settings/veyonsettings.h src/ui/settings/veyonsettings.cpp

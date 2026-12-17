@@ -113,7 +113,8 @@ def register_agent_routes(app: FastAPI, runtime, auth: list) -> None:
 
     @app.post(f"{API_PREFIX}/agents/runs", dependencies=auth)
     def agents_run_start(body: dict) -> dict:
-        """Запуск задачи на агентах: {task_iid, agent_ids, params?}; значения всех параметров задачи обязательны."""
+        """Запуск задачи на агентах: {task_iid, agent_ids, params?, wait_min?}; значения всех параметров задачи
+        обязательны, `wait_min` - сколько задание ждёт агента (по умолчанию 15 минут)."""
         task_iid, agent_ids = body.get("task_iid"), body.get("agent_ids")
         if not isinstance(task_iid, str) or not isinstance(agent_ids, list) \
                 or not all(isinstance(item, str) for item in agent_ids):
@@ -121,7 +122,7 @@ def register_agent_routes(app: FastAPI, runtime, auth: list) -> None:
         task = runtime.commands.find(task_iid)
         if task is None:
             raise NotFound("Задача не найдена")
-        return agents().jobs.start_run(task, body.get("params"), agent_ids)
+        return agents().jobs.start_run(task, body.get("params"), agent_ids, wait_min=body.get("wait_min"))
 
     @app.get(f"{API_PREFIX}/agents/runs/{{run_id}}", dependencies=auth)
     def agents_run(run_id: str) -> dict:
@@ -147,6 +148,31 @@ def register_agent_routes(app: FastAPI, runtime, auth: list) -> None:
     def agents_run_delete(run_id: str) -> dict:
         agents().jobs.delete(run_id)
         return {"ok": True}
+
+    @app.get(f"{API_PREFIX}/agents/schedules", dependencies=auth)
+    def agents_schedules() -> dict:
+        import time
+
+        return {"items": agents().schedules.items(), "now": time.time()}
+
+    @app.post(f"{API_PREFIX}/agents/schedules", dependencies=auth)
+    def agents_schedule_create(body: dict) -> dict:
+        """Расписание: {task_iid, host_iids, params?, kind: once|interval|weekly, run_at | every_min | at_time и
+        weekdays, wait_min?, enabled?}; значения всех параметров задачи обязательны, как у запуска."""
+        return agents().schedules.create(body)
+
+    @app.patch(f"{API_PREFIX}/agents/schedules/{{schedule_id}}", dependencies=auth)
+    def agents_schedule_update(schedule_id: str, body: dict) -> dict:
+        return agents().schedules.update(schedule_id, body)
+
+    @app.delete(f"{API_PREFIX}/agents/schedules/{{schedule_id}}", dependencies=auth)
+    def agents_schedule_delete(schedule_id: str) -> dict:
+        agents().schedules.delete(schedule_id)
+        return {"ok": True}
+
+    @app.post(f"{API_PREFIX}/agents/schedules/{{schedule_id}}/run", dependencies=auth)
+    def agents_schedule_run(schedule_id: str) -> dict:
+        return agents().schedules.run_now(schedule_id)
 
     @app.get(f"{API_PREFIX}/agents/jobs/{{job_id}}/output", dependencies=auth)
     def agents_job_output(job_id: str, since: int = 0) -> dict:

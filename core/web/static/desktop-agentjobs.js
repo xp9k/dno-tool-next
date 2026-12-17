@@ -1,4 +1,5 @@
-// Задания агентов: запуски задач на агентах хостов, итог по каждому хосту и вывод команд.
+// Задания агентов: запуски задач на агентах хостов, итог по каждому хосту и вывод команд; над запусками -
+// запланированные задачи (один раз в заданное время или периодически).
 (() => {
     'use strict';
     const T = window.DNODesktopTools, D = window.DNODesktop, A = window.DNODesktopAPI;
@@ -31,18 +32,33 @@
         'Итоги задач, которые агенты выполнили на хостах: состояние, код завершения и вывод команд.', 'АГЕНТЫ');
     const search = field('Поиск', '', 'search', { placeholder: 'Задача, хост или автор' });
     const filter = select('Показать', [['all', 'Все запуски'], ['active', 'Идут сейчас'], ['failed', 'С ошибками'],
-        ['done', 'Успешные'], ['cancelled', 'Отменённые']]);
+        ['done', 'Успешные'], ['cancelled', 'Отменённые'], ['once', 'Однократные'], ['scheduled', 'По расписанию']]);
+    // Вид запланированных задач: в заданное время или периодически.
+    const kindFilter = select('Запланированные', [['all', 'Все'], ['once', 'В заданное время'], ['periodic', 'Периодические'],
+        ['enabled', 'Включённые'], ['disabled', 'Выключенные'], ['none', 'Не показывать']]);
+    kindFilter.wrap.classList.add('agent-filter-field');
     filter.wrap.classList.add('agent-filter-field');
     const reload = iconAction('menu_refresh', 'Обновить', () => kick());
     const toolbar = el('div', 'tool-toolbar');
-    toolbar.append(search.wrap, filter.wrap, reload);
+    toolbar.append(search.wrap, filter.wrap, kindFilter.wrap, reload);
     const layout = el('div', 'agent-jobs-layout');
+    // Слева сверху запланированные задачи (сворачиваются), под ними запуски.
+    const side = el('div', 'agent-side');
+    const planned = el('details', 'agent-planned');
+    planned.open = true;
+    planned.hidden = true;
+    const plannedTitle = el('summary', '', 'Запланировано');
+    const plannedList = el('div', 'agent-schedules');
+    plannedList.setAttribute('aria-label', 'Запланированные задачи');
+    planned.append(plannedTitle, plannedList);
     const list = el('div', 'agent-runs');
     list.setAttribute('aria-label', 'Запуски');
+    side.append(planned, list);
     const detail = el('section', 'agent-detail');
-    layout.append(list, detail);
+    layout.append(side, detail);
     tool.content.append(toolbar, tool.status, layout);
 
+    let schedules = [];
     let runs = [], selectedRun = null, run = null, selectedJob = null, jobFilter = 'all';
     let skew = 0, timer = null, controller = null, busy = false, pending = false, generation = 0;
     let lastSignature = '';
@@ -111,7 +127,9 @@
     function matches(item) {
         const kind = filter.input.value;
         if (kind === 'active' && !['queued', 'running'].includes(item.state)) return false;
-        if (kind !== 'all' && kind !== 'active' && item.state !== kind) return false;
+        if (kind === 'scheduled' && !item.schedule_id) return false;
+        if (kind === 'once' && (item.schedule_id || String(item.author || '').startsWith('по расписанию'))) return false;
+        if (!['all', 'active', 'scheduled', 'once'].includes(kind) && item.state !== kind) return false;
         const query = search.input.value.trim().toLocaleLowerCase('ru-RU');
         if (!query) return true;
         return [item.task_name, item.author, ...(item.hosts || [])].some(text => String(text || '').toLocaleLowerCase('ru-RU').includes(query));
@@ -159,8 +177,126 @@
             list.append(el('p', 'agent-empty', text));
         }
     }
-    search.input.addEventListener('input', renderRuns);
+    search.input.addEventListener('input', () => { renderSchedules(); renderRuns(); });
     filter.input.addEventListener('change', renderRuns);
+    kindFilter.input.addEventListener('change', () => renderSchedules());
+
+    // --- Расписания --------------------------------------------------------------------
+    const DAY_NAMES = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+    function everyText(minutes) {
+        if (minutes > 0 && minutes % 1440 === 0) return minutes === 1440 ? 'Раз в сутки' : 'Каждые ' + minutes / 1440 + ' сут';
+        if (minutes > 0 && minutes % 60 === 0) return minutes === 60 ? 'Каждый час' : 'Каждые ' + minutes / 60 + ' ч';
+        return 'Каждые ' + minutes + ' мин';
+    }
+    function daysText(days) {
+        const list = [...new Set(days || [])].filter(day => day >= 1 && day <= 7).sort((a, b) => a - b);
+        const key = list.join(',');
+        if (list.length === 7) return 'Каждый день';
+        if (key === '1,2,3,4,5') return 'По будням';
+        if (key === '6,7') return 'По выходным';
+        return list.map(day => DAY_NAMES[day - 1]).join(', ');
+    }
+    function ruleText(item) {
+        if (item.kind === 'once') return 'В заданное время: ' + when(item.run_at);
+        return item.kind === 'interval' ? everyText(item.every_min) : daysText(item.weekdays) + ' в ' + item.at_time;
+    }
+    // «через 2 ч 05 мин» до срока по времени ядра.
+    function untilText(seconds) {
+        const left = Math.round(seconds - now() / 1000);
+        if (left <= 0) return 'сейчас';
+        const minutes = Math.ceil(left / 60);
+        if (minutes < 60) return 'через ' + minutes + ' мин';
+        const hours = Math.floor(minutes / 60), rest = minutes % 60;
+        if (hours < 48) return 'через ' + hours + ' ч' + (rest ? ' ' + String(rest).padStart(2, '0') + ' мин' : '');
+        return 'через ' + Math.round(hours / 24) + ' дн';
+    }
+    function scheduleMatches(item) {
+        const kind = kindFilter.input.value;
+        if (kind === 'once' && item.kind !== 'once') return false;
+        if (kind === 'periodic' && item.kind === 'once') return false;
+        if (kind === 'enabled' && !item.enabled) return false;
+        if (kind === 'disabled' && item.enabled) return false;
+        const query = search.input.value.trim().toLocaleLowerCase('ru-RU');
+        if (!query) return true;
+        return [item.task_name, ruleText(item), ...(item.hosts || []).map(host => host.path || host.name)]
+            .some(text => String(text || '').toLocaleLowerCase('ru-RU').includes(query));
+    }
+    function scheduleCard(item) {
+        const node = el('article', 'agent-schedule' + (item.enabled ? '' : ' disabled'));
+        const top = el('div', 'agent-run-top');
+        const state = item.last_error ? ['Ошибка', 'bad'] : item.enabled ? ['Ждёт', 'wait'] : ['Выключено', 'off'];
+        top.append(el('span', 'agent-run-name', item.task_name || 'Задача не найдена'), el('span', 'agent-chip ' + state[1], state[0]));
+        const rule = el('div', 'agent-schedule-rule', ruleText(item));
+        rule.title = 'Ждать агента: ' + item.wait_min + ' мин';
+        const next = el('div', 'agent-schedule-next');
+        if (item.enabled && item.next_run) {
+            next.append(el('span', '', 'Следующий: ' + when(item.next_run)), el('strong', 'agent-schedule-until', untilText(item.next_run)));
+            next.dataset.at = String(item.next_run);
+            next.title = fullDate(item.next_run);
+        } else {
+            next.append(el('span', '', 'Не запускается: выключено'));
+        }
+        const names = (item.hosts || []).map(host => host.path || host.name);
+        const hosts = el('div', 'agent-run-hosts', hostsLine(names));
+        hosts.title = names.join(', ');
+        node.append(top, rule, next, hosts);
+        if (item.last_error) {
+            node.append(el('div', 'agent-schedule-error', item.last_error));
+        } else if (item.last_run) {
+            const last = el('div', 'agent-schedule-last');
+            last.append(el('span', '', 'Последний: ' + when(item.last_run)));
+            if (item.last_state) last.append(chip(RUN_STATES, item.last_state));
+            last.title = fullDate(item.last_run);
+            node.append(last);
+        }
+        if (item.last_skipped) node.append(el('div', 'agent-schedule-skipped', 'Пропущены: ' + item.last_skipped));
+        const buttons = el('div', 'agent-schedule-actions');
+        const runNow = action('Выполнить сейчас', () => runSchedule(item, runNow), true);
+        runNow.disabled = !item.task_name;
+        const toggle = action(item.enabled ? 'Выключить' : 'Включить', () => toggleSchedule(item, toggle));
+        buttons.append(runNow, toggle);
+        if (item.last_run_id) buttons.append(action('Последний запуск', () => showScheduleRun(item)));
+        for (const button of buttons.children) button.dataset.key = item.schedule_id + ':' + button.textContent;
+        node.append(buttons);
+        return node;
+    }
+    function renderSchedules() {
+        planned.hidden = !schedules.length || kindFilter.input.value === 'none';
+        const shown = schedules.filter(scheduleMatches);
+        plannedTitle.textContent = 'Запланировано: ' + schedules.length;
+        keepFocus(plannedList, () => {
+            plannedList.replaceChildren(...shown.map(scheduleCard));
+            if (schedules.length && !shown.length) plannedList.append(el('p', 'agent-empty', 'Нет запланированных задач, подходящих под поиск.'));
+        });
+    }
+    function showScheduleRun(item) {
+        if (!item.last_run_id) return;
+        filter.input.value = 'all';
+        renderRuns();
+        selectRun(item.last_run_id);
+    }
+    async function runSchedule(item, button) {
+        const count = (item.hosts || []).length;
+        if (!window.confirm('Выполнить задачу «' + (item.task_name || '') + '» на хостах расписания (' + count + ') сейчас?\nСроки расписания не изменятся.')) return;
+        button.disabled = true;
+        try {
+            const result = await json(BASE + '/schedules/' + encodeURIComponent(item.schedule_id) + '/run', {});
+            const skipped = (result.skipped || []).map(entry => entry.host_name + ': ' + entry.reason);
+            tool.message('Запущено на хостах: ' + result.started + (skipped.length ? '. Пропущены: ' + skipped.join('; ') : ''), skipped.length > 0);
+            filter.input.value = 'all';
+            renderRuns();
+            selectRun(result.run_id);
+            kick();
+        } catch (error) { tool.message(error.message, true); button.disabled = false; }
+    }
+    async function toggleSchedule(item, button) {
+        button.disabled = true;
+        try {
+            await json(BASE + '/schedules/' + encodeURIComponent(item.schedule_id) + '/enabled', { enabled: !item.enabled });
+            tool.message(item.enabled ? 'Расписание выключено' : 'Расписание включено');
+            kick();
+        } catch (error) { tool.message(error.message, true); button.disabled = false; }
+    }
 
     // --- Запуск ------------------------------------------------------------------------
     const placeholder = el('div', 'agent-empty agent-placeholder');
@@ -289,7 +425,7 @@
             row.dataset.key = job.job_id;
             row.classList.toggle('selected', job.job_id === selectedJob);
             row.setAttribute('aria-selected', String(job.job_id === selectedJob));
-            const host = el('td', 'agent-host', job.host_name || job.host_iid || '-');
+            const host = el('td', 'agent-host', job.host_path || job.host_name || job.host_iid || '-');
             const state = el('td');
             state.append(chip(JOB_STATES, job.status));
             const code = el('td', 'agent-code', job.exit_code == null ? '-' : String(job.exit_code));
@@ -336,7 +472,7 @@
         const job = currentJob();
         outputBox.hidden = !job;
         if (!job) return;
-        outputTitle.textContent = 'Вывод: ' + (job.host_name || job.host_iid || '');
+        outputTitle.textContent = 'Вывод: ' + (job.host_path || job.host_name || job.host_iid || '');
         copy.disabled = save.disabled = !output.text;
         const notes = [];
         if (!output.text) {
@@ -367,9 +503,11 @@
         const own = new AbortController(), current = generation;
         controller = own;
         try {
-            const data = await json(BASE + '/runs', null, own.signal);
+            const [data, plan] = await Promise.all([json(BASE + '/runs', null, own.signal), json(BASE + '/schedules', null, own.signal)]);
             if (current !== generation) return;
             skew = data.now * 1000 - Date.now();
+            schedules = plan.items;
+            renderSchedules();
             runs = data.items;
             renderRuns();
             const item = runs.find(entry => entry.run_id === selectedRun);
@@ -399,7 +537,9 @@
             busy = false;
             if (controller === own) controller = null;
             if (D.visible(tool.id) && A.authenticated()) {
-                const live = runs.some(entry => ['queued', 'running'].includes(entry.state));
+                // Скорый запуск по расписанию тоже опрашивается чаще: он появится в списке сам.
+                const soon = schedules.some(entry => entry.enabled && entry.next_run && entry.next_run - now() / 1000 < 60);
+                const live = soon || runs.some(entry => ['queued', 'running'].includes(entry.state));
                 timer = setTimeout(refresh, pending ? 0 : live ? 2000 : 10000);
             }
             pending = false;
@@ -424,8 +564,13 @@
         Object.assign(output, { seq: data.seq, truncated: data.truncated, status: data.status, final: !ACTIVE.has(data.status) });
         renderOutput();
     }
-    // Длительность идущих заданий меняется и без новых данных.
+    // Длительность идущих заданий и время до запуска по расписанию меняются и без новых данных.
     setInterval(() => {
+        if (D.visible(tool.id)) {
+            plannedList.querySelectorAll('.agent-schedule-next[data-at]').forEach(node => {
+                node.querySelector('.agent-schedule-until').textContent = untilText(Number(node.dataset.at));
+            });
+        }
         if (run && D.visible(tool.id) && run.jobs.some(job => ACTIVE.has(job.status) && job.started)) {
             const byId = new Map(run.jobs.map(job => [job.job_id, job]));
             jobs.body.querySelectorAll('tr[data-key]').forEach(row => {
@@ -489,7 +634,7 @@
                 tool.message('Сбор отчёта: ' + (index + 1) + ' из ' + snapshot.jobs.length);
                 const data = await json(BASE + '/jobs/' + encodeURIComponent(job.job_id) + '/output?since=0');
                 const state = JOB_STATES[job.status]?.[0] || job.status;
-                lines.push('===== ' + (job.host_name || job.host_iid) + ': ' + state + (job.exit_code == null ? '' : ', код ' + job.exit_code)
+                lines.push('===== ' + (job.host_path || job.host_name || job.host_iid) + ': ' + state + (job.exit_code == null ? '' : ', код ' + job.exit_code)
                     + ', ' + duration(job) + (job.error ? ', ' + job.error : '') + ' =====');
                 lines.push(clean(data.text || '').replace(/\n$/, '') || '(нет вывода)');
                 if (data.truncated) lines.push('(вывод обрезан)');
@@ -505,7 +650,7 @@
     tool.refresh = kick;
     tool.stop = () => { ++generation; clearTimeout(timer); controller?.abort(); busy = false; pending = false; };
     tool.clear = () => {
-        runs = []; cards.forEach(node => node.remove()); cards.clear();
+        runs = []; schedules = []; plannedList.replaceChildren(); planned.hidden = true; cards.forEach(node => node.remove()); cards.clear();
         list.replaceChildren(); selectRun(null); lastSignature = '';
     };
     T.activate(tool);

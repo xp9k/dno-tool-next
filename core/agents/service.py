@@ -244,9 +244,13 @@ class AgentService:
         self._thread: threading.Thread | None = None
         # Сервер агентов (его состояние идёт в документ окна): задаёт runtime.
         self.server_status: Callable[[], dict[str, Any]] = lambda: {}
+        # Задача редактора задач по iid (расписание заданий): задаёт runtime.
+        self.find_task: Callable[[str], dict[str, Any] | None] = lambda _iid: None
         from core.agents.jobs import AgentJobs
+        from core.agents.schedules import AgentSchedules
 
         self.jobs = AgentJobs(self)
+        self.schedules = AgentSchedules(self)
 
     # --- Параметры --------------------------------------------------------------------
 
@@ -838,6 +842,10 @@ class AgentService:
             self.jobs.tick()
         except Exception:  # noqa: BLE001
             log.exception("Агенты: ошибка такта заданий")
+        try:
+            self.schedules.tick()
+        except Exception:  # noqa: BLE001
+            log.exception("Агенты: ошибка такта расписания")
         with self._lock:
             for agent_id, live in self._live.items():
                 if live.online and now - live.last_seen > interval * OFFLINE_FACTOR:

@@ -30,6 +30,8 @@ log = logging.getLogger(__name__)
 JOBS_EVENT = "agents.jobs"
 # Задание ждёт агента не дольше (queued и sent).
 QUEUE_TTL_SEC = 15 * 60
+# Наибольшее ожидание агента, которое задаёт человек (запуск и расписание), минут.
+WAIT_MAX_MIN = 24 * 60
 # Выполняющееся задание без вестей от агента дольше этого - потеряно.
 LOST_SEC = 180
 OUTPUT_LIMIT = 1024 * 1024
@@ -117,10 +119,15 @@ class AgentJobs:
 
     # --- Запуск ------------------------------------------------------------------------
 
-    def start_run(self, task: dict[str, Any], params: Any, agent_ids: list[str], author: str = "") -> dict[str, Any]:
+    def start_run(self, task: dict[str, Any], params: Any, agent_ids: list[str], author: str = "",
+                  wait_min: Any = None) -> dict[str, Any]:
+        """Запуск сейчас; `wait_min` - сколько задание ждёт агента (по умолчанию QUEUE_TTL_SEC)."""
+        if wait_min is not None and (type(wait_min) is not int or not 1 <= wait_min <= WAIT_MAX_MIN):
+            raise Invalid(f"Ожидание агента в минутах - от 1 до {WAIT_MAX_MIN}")
         steps, timeout = compile_task(task, params)
+        expires = None if wait_min is None else time.time() + wait_min * 60
         return self._create(str(task.get("iid") or ""), str(task.get("name") or ""), steps, timeout, agent_ids,
-                            author)
+                            author, expires=expires)
 
     def _eligible(self, agent_ids: list[str]) -> tuple[list[tuple[dict, dict]], list[dict[str, Any]]]:
         """Агенты, которым можно дать задание, и отказы с причиной."""
@@ -146,31 +153,38 @@ class AgentJobs:
         return accepted, skipped
 
     @staticmethod
-    def _insert_jobs(conn, run_id: str, accepted: list[tuple[dict, dict]], now: float) -> None:
+    def _insert_jobs(conn, run_id: str, accepted: list[tuple[dict, dict]], now: float,
+                     expires: float | None = None) -> None:
+        expires = now + QUEUE_TTL_SEC if expires is None else expires
         conn.executemany(
             "INSERT INTO agent_jobs(job_id, run_id, agent_id, host_iid, host_name, status, expires, created) "
             "VALUES(?, ?, ?, ?, ?, 'queued', ?, ?)",
             [(uuid.uuid4().hex, run_id, row["agent_id"], host["iid"], host.get("name") or "",
-              now + QUEUE_TTL_SEC, now) for row, host in accepted])
+              expires, now) for row, host in accepted])
 
     def _create(self, task_iid: str, name: str, steps: list[str], timeout: float, agent_ids: list[str],
-                author: str) -> dict[str, Any]:
-        if not agent_ids:
+                author: str, *, expires: float | None = None, schedule_id: str | None = None,
+                skipped: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Запуск на агентах. `expires` - срок ожидания агента (по умолчанию QUEUE_TTL_SEC), `schedule_id` -
+        расписание, создавшее запуск, `skipped` - отказы, найденные вызывающим (идут в ответ и в отказ)."""
+        earlier = list(skipped or [])
+        if not agent_ids and not earlier:
             raise Invalid("Не выбраны агенты")
-        accepted, skipped = self._eligible(agent_ids)
+        accepted, refused = self._eligible(agent_ids)
+        refused = earlier + refused
         if not accepted:
-            raise Invalid(skipped[0]["reason"] if len(skipped) == 1 else "Нет агентов, которым можно дать задачу")
+            raise Invalid(refused[0]["reason"] if len(refused) == 1 else "Нет агентов, которым можно дать задачу")
         now = time.time()
         run_id = uuid.uuid4().hex
         with self._db.transaction() as conn:
-            conn.execute("INSERT INTO agent_runs(run_id, task_iid, task_name, timeout, author, created) "
-                         "VALUES(?, ?, ?, ?, ?, ?)", (run_id, task_iid, name, timeout, author, now))
+            conn.execute("INSERT INTO agent_runs(run_id, task_iid, task_name, timeout, author, created, schedule_id) "
+                         "VALUES(?, ?, ?, ?, ?, ?, ?)", (run_id, task_iid, name, timeout, author, now, schedule_id))
             conn.executemany("INSERT INTO agent_run_steps(run_id, position, text) VALUES(?, ?, ?)",
                              [(run_id, position, text) for position, text in enumerate(steps)])
-            self._insert_jobs(conn, run_id, accepted, now)
+            self._insert_jobs(conn, run_id, accepted, now, expires)
         self._mark(run_id)
         self.flush_events()
-        return {"run_id": run_id, "started": len(accepted), "skipped": skipped}
+        return {"run_id": run_id, "started": len(accepted), "skipped": refused}
 
     def change_hosts(self, run_id: str, add: Any = None, remove: Any = None) -> dict[str, Any]:
         """Хосты запуска: добавить агентов (новые задания в очереди) и убрать задания. Убранное выполняющееся
@@ -240,11 +254,23 @@ class AgentJobs:
     # --- Чтение ------------------------------------------------------------------------
 
     def _run_row(self, run_id: str) -> dict[str, Any]:
-        rows = self._db.query("SELECT run_id, task_iid, task_name, timeout, author, created FROM agent_runs "
-                              "WHERE run_id=?", (run_id,))
+        names = ("run_id", "task_iid", "task_name", "timeout", "author", "created", "schedule_id")
+        rows = self._db.query(f"SELECT {', '.join(names)} FROM agent_runs WHERE run_id=?", (run_id,))
         if not rows:
             raise NotFound("Запуск не найден")
-        return dict(zip(("run_id", "task_iid", "task_name", "timeout", "author", "created"), rows[0]))
+        return dict(zip(names, rows[0]))
+
+    def run_state(self, run_id: str) -> str:
+        """Состояние запуска (как в списке запусков); пусто - запуска нет."""
+        counts = {status: number for status, number in self._db.query(
+            "SELECT status, COUNT(*) FROM agent_jobs WHERE run_id=? GROUP BY status", (run_id,))}
+        return self._state(counts) if counts else ""
+
+    def busy_hosts(self, schedule_id: str) -> set[str]:
+        """Хосты, на которых задание запуска этого расписания ещё не завершено."""
+        return {host for (host,) in self._db.query(
+            "SELECT DISTINCT j.host_iid FROM agent_jobs j JOIN agent_runs r USING(run_id) WHERE r.schedule_id=? "
+            "AND j.status IN ('queued', 'sent', 'running') AND j.host_iid IS NOT NULL", (schedule_id,))}
 
     @staticmethod
     def _state(counts: dict[str, int]) -> str:
@@ -258,9 +284,10 @@ class AgentJobs:
 
     def runs(self) -> list[dict[str, Any]]:
         """Запуски, новые выше, со счётчиками по состояниям."""
-        items = [dict(zip(("run_id", "task_iid", "task_name", "author", "created"), row)) for row in self._db.query(
-            "SELECT run_id, task_iid, task_name, author, created FROM agent_runs ORDER BY created DESC, rowid DESC "
-            "LIMIT ?", (LIST_LIMIT,))]
+        items = [dict(zip(("run_id", "task_iid", "task_name", "author", "created", "schedule_id"), row))
+                 for row in self._db.query(
+            "SELECT run_id, task_iid, task_name, author, created, schedule_id FROM agent_runs "
+            "ORDER BY created DESC, rowid DESC LIMIT ?", (LIST_LIMIT,))]
         counts: dict[str, dict[str, int]] = {}
         for run_id, status, number in self._db.query(
                 "SELECT run_id, status, COUNT(*) FROM agent_jobs GROUP BY run_id, status"):
@@ -288,15 +315,18 @@ class AgentJobs:
         return {**run, "steps": steps, "jobs": jobs, "counts": counts, "total": len(jobs),
                 "state": self._state(counts)}
 
-    def host_names(self, run_ids: list[str]) -> dict[str, list[str]]:
-        """Имена хостов запусков по алфавиту (подпись и поиск в списке запусков)."""
+    def host_names(self, run_ids: list[str], paths: dict[str, str] | None = None) -> dict[str, list[str]]:
+        """Имена хостов запусков по алфавиту (подпись и поиск в списке запусков); `paths` - полные пути хостов
+        по iid, вместо имени, сохранённого в задании."""
         found: dict[str, list[str]] = {run_id: [] for run_id in run_ids}
         for start in range(0, len(run_ids), 400):
             part = run_ids[start:start + 400]
-            for run_id, name in self._db.query(
-                    f"SELECT run_id, host_name FROM agent_jobs WHERE run_id IN ({', '.join('?' * len(part))}) "
-                    "ORDER BY host_name COLLATE NOCASE, rowid", tuple(part)):
-                found[run_id].append(name or "")
+            for run_id, iid, name in self._db.query(
+                    f"SELECT run_id, host_iid, host_name FROM agent_jobs WHERE run_id IN ({', '.join('?' * len(part))}) "
+                    "ORDER BY rowid", tuple(part)):
+                found[run_id].append((paths or {}).get(iid or "") or name or "")
+        for names in found.values():
+            names.sort(key=str.casefold)
         return found
 
     def output(self, job_id: str, since: int = 0) -> dict[str, Any]:

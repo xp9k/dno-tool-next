@@ -33,6 +33,8 @@
 #include <QFont>
 #include <QStandardItem>
 #include <QTableWidget>
+#include <QToolButton>
+#include "ui/common/icons.h"
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -283,22 +285,8 @@ QWidget *AgentsDialog::buildServerTab()
     m_fingerprint->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_fingerprint->setWordWrap(true);
     keyLayout->addWidget(m_fingerprint);
-    auto *steps = new HintLabel(QStringLiteral(
-        "<ol style='margin: 0; -qt-list-indent: 1;'>"
-        "<li>Проверьте, что сервер агентов запущен, а его порт на этой машине доступен с хоста.</li>"
-        "<li>Нажмите «Сохранить пакет dno-agent…» и перенесите файл на хост.</li>"
-        "<li>Нажмите «Копировать ключ». В ключе есть секрет регистрации: не публикуйте его.</li>"
-        "<li>На хосте, в папке с пакетом, установите его:<br><code>sudo dnf install ./dno-agent-*.noarch.rpm</code></li>"
-        "<li>Зарегистрируйте агента, вставив ключ вместо &lt;ключ&gt;:<br><code>sudo dno-agent enroll '&lt;ключ&gt;'</code></li>"
-        "<li>На вкладке «Агенты» выберите новую запись и нажмите «Одобрить и привязать…».</li>"
-        "<li>Убедитесь, что состояние стало «На связи». Если нет, на хосте выполните:<br>"
-        "<code>systemctl status dno-agent.service</code><br><code>journalctl -u dno-agent.service -n 50</code></li>"
-        "</ol>"
-        "<p style='margin-bottom: 0;'>Массовая установка: вместо шага 5 до установки пакета запишите ключ в файл "
-        "<code>/etc/dno-agent/enroll.key</code> (доступ только администратору).</p>"));
-    steps->setTextFormat(Qt::RichText);
-    steps->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    keyLayout->addWidget(steps);
+    keyLayout->addWidget(new HintLabel(QStringLiteral(
+        "Пакет и ключ регистрации - для установки агента без мастера. Порядок действий - кнопка «Как установить».")));
     m_enrollKey = new QLineEdit;
     m_enrollKey->setReadOnly(true);
     m_enrollKey->setEchoMode(QLineEdit::Password);
@@ -315,14 +303,58 @@ QWidget *AgentsDialog::buildServerTab()
     m_saveScript = new QPushButton(QStringLiteral("Сохранить пакет dno-agent…"));
     m_saveScript->setToolTip(QStringLiteral("Пакет RPM агента для МОС 12 и 13 (тот же ставит мастер настройки)"));
     connect(m_saveScript, &QPushButton::clicked, this, &AgentsDialog::saveScript);
+    m_manualHelp = new QToolButton;
+    m_manualHelp->setIcon(icons::icon(QStringLiteral("menu_info")));
+    m_manualHelp->setProperty("dnoIconKey", QStringLiteral("menu_info"));
+    m_manualHelp->setText(QStringLiteral("Как установить"));
+    m_manualHelp->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_manualHelp->setToolTip(QStringLiteral("Пошаговая инструкция ручной установки агента"));
+    connect(m_manualHelp, &QToolButton::clicked, this, &AgentsDialog::showManualInstall);
     keyButtons->addWidget(m_copyKey);
     keyButtons->addWidget(m_newKey);
     keyButtons->addWidget(m_saveScript);
     keyButtons->addStretch(1);
+    keyButtons->addWidget(m_manualHelp);
     keyLayout->addLayout(keyButtons);
     layout->addWidget(keyBox);
     layout->addStretch(1);
     return page;
+}
+
+QString AgentsDialog::manualInstallText()
+{
+    return QStringLiteral(
+        "<ol style='margin: 0; -qt-list-indent: 1;'>"
+        "<li>Проверьте, что сервер агентов запущен, а его порт на этой машине доступен с хоста.</li>"
+        "<li>Нажмите «Сохранить пакет dno-agent…» и перенесите файл на хост.</li>"
+        "<li>Нажмите «Копировать ключ». В ключе есть секрет регистрации: не публикуйте его.</li>"
+        "<li>На хосте, в папке с пакетом, установите его:<br><code>sudo dnf install ./dno-agent-*.noarch.rpm</code></li>"
+        "<li>Зарегистрируйте агента, вставив ключ вместо &lt;ключ&gt;:<br><code>sudo dno-agent enroll '&lt;ключ&gt;'</code></li>"
+        "<li>На вкладке «Агенты» выберите новую запись и нажмите «Одобрить и привязать…».</li>"
+        "<li>Убедитесь, что состояние стало «На связи». Если нет, на хосте выполните:<br>"
+        "<code>systemctl status dno-agent.service</code><br><code>journalctl -u dno-agent.service -n 50</code></li>"
+        "</ol>"
+        "<p style='margin-bottom: 0;'>Массовая установка: вместо шага 5 до установки пакета запишите ключ в файл "
+        "<code>/etc/dno-agent/enroll.key</code> (доступ только администратору).</p>");
+}
+
+void AgentsDialog::showManualInstall()
+{
+    QDialog help(this);
+    help.setWindowTitle(QStringLiteral("Ручная установка агента"));
+    auto *layout = new QVBoxLayout(&help);
+    auto *text = new QLabel(manualInstallText());
+    text->setTextFormat(Qt::RichText);
+    text->setWordWrap(true);
+    text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(text);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setText(QStringLiteral("Закрыть"));
+    connect(buttons, &QDialogButtonBox::rejected, &help, &QDialog::reject);
+    layout->addWidget(buttons);
+    help.resize(560, help.sizeHint().height());
+    if (!m_quiet)
+        help.exec();
 }
 
 void AgentsDialog::reload()
@@ -384,7 +416,14 @@ void AgentsDialog::fillTable()
             continue;
         const int row = m_table->rowCount();
         m_table->insertRow(row);
-        const QString host = item.value(QStringLiteral("host_name")).toString();
+        // Хост - полным путём по дереву: «Папка / Подпапка / Имя».
+        QString host = item.value(QStringLiteral("host_name")).toString();
+        const QString hostIid = item.value(QStringLiteral("host_iid")).toString();
+        for (const agents::HostChoice &choice : std::as_const(m_hosts))
+            if (!hostIid.isEmpty() && choice.iid == hostIid) {
+                host = (QStringList(choice.folder) << choice.name).join(QStringLiteral(" / "));
+                break;
+            }
         QString note = item.value(QStringLiteral("note")).toString();
         if (item.value(QStringLiteral("outdated")).toBool())
             note = QStringLiteral("Скрипт агента устарел: переустановите агента") + (note.isEmpty() ? QString() : QStringLiteral("; ") + note);
@@ -487,11 +526,10 @@ void AgentsDialog::updateServer(const QJsonObject &status)
 
 void AgentsDialog::handleEvent(const QString &type, const QJsonObject &data)
 {
-    if (type == QLatin1String("hosts.changed"))
+    if (type == QLatin1String("hosts.changed") || type == QLatin1String("agents.jobs")
+        || type == QLatin1String("agents.schedules") || type == QLatin1String("commands.changed"))
         m_tasks->handleEvent(type, data);
-    if (type == QLatin1String("agents.jobs"))
-        m_tasks->handleEvent(type, data);
-    else if (type == QLatin1String("agents.server"))
+    if (type == QLatin1String("agents.server"))
         updateServer(data);
     else if (type == QLatin1String("agents.changed") || type == QLatin1String("hosts.changed"))
         reload();

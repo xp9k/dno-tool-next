@@ -1559,7 +1559,8 @@ void MainWindow::onEvent(const QJsonObject &event)
     const QJsonObject data = event.value(QStringLiteral("data")).toObject();
     if (type == QLatin1String("web.state") && m_webServer)
         m_webServer->handleEvent(type, data);
-    if (m_agents && (type.startsWith(QLatin1String("agents.")) || type == QLatin1String("hosts.changed")))
+    if (m_agents && (type.startsWith(QLatin1String("agents.")) || type == QLatin1String("hosts.changed")
+                     || type == QLatin1String("commands.changed")))
         m_agents->handleEvent(type, data);
     // Сервер не запустился: порт занят службой, программой другого пользователя или другой
     // программой (в том числе при автозапуске). Одно предупреждение на причину.

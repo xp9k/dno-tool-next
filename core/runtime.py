@@ -237,6 +237,7 @@ class CoreRuntime:
                                        exec_ssh=self.vnc_host.exec_ssh)
             self.agent_server = AgentServerManager(self, self.agents, self.hub.publish)
             self.agents.server_status = self.agent_server.status
+            self.agents.find_task = self.commands.find
             self.agent_server.avoid_ports = lambda: {load_web_config(self.settings_store).port,
                                                      self.nodes.config().listen_port}
         self.monitor = ResourceMonitor(lambda: self.thumbnails, lambda: self.thumbnail_scheduler, self.veyon,

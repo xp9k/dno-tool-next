@@ -137,6 +137,21 @@ class HostStore:
         with self._lock:
             return [copy.deepcopy(h.data) for h in self._iter_hosts(self._tree)]
 
+    def host_paths(self) -> dict[str, str]:
+        """Полный путь хоста для подписей: «Папка / Подпапка / Имя»."""
+        paths: dict[str, str] = {}
+
+        def walk(nodes: list[Node], prefix: list[str]) -> None:
+            for node in nodes:
+                if isinstance(node, HostEntry):
+                    paths[node.iid] = " / ".join([*prefix, node.data.get("name") or node.iid])
+                else:
+                    walk(node.children, [*prefix, node.name])
+
+        with self._lock:
+            walk(self._tree, [])
+        return paths
+
     @classmethod
     def _iter_hosts(cls, nodes: list[Node]) -> Iterator[HostEntry]:
         for node in nodes:
