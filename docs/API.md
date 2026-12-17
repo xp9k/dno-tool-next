@@ -746,10 +746,12 @@ REST ноды: `GET /api/node/hosts` ({revision, tree}), `POST /api/node/hosts` 
 | `POST /cameras/recordings` | `{"iids"}` | `{"recordings": [{file, caption, started}]}`: завершённые файлы с начала работы ядра |
 | `POST /cameras/probe` | заголовок `X-Client-Id`; `{name, ip_address, credential_iid, default_iid?, timeout}` (учётные данные камер; без `default_iid` - сохранённые по умолчанию) | 202 `{"probe_id"}`; итог - событие `cameras.probe` |
 | `POST /cameras/probe/{id}/cancel` | | `{"cancelled"}` |
+| `POST /cameras/discover` | заголовок `X-Client-Id`; `{discover_id?, cameras: [{iid, ip_address, credential_iid}], default_iid?, timeout?}` (`iid` - ключ строки окна, `discover_id` - 32 hex, задаёт окно; учётные данные как у `probe`; `timeout` 1..30 с на запрос, по умолчанию 5) | 202 `{"discover_id"}`; итог камеры - событие `cameras.discover`, конец - `cameras.discover_done` |
+| `POST /cameras/discover/{id}/cancel` | | `{"cancelled"}` |
 | `POST /cameras/preview_path` | `{output, path_mask, file_mask}` | `{"path", "error"}`: пример пути записи по несохранённым шаблонам |
 | `GET /cameras/hardware` | | `{"gpu", "cpu"}`: названия для подписей способа декодирования |
 
-`state`: `{"records": [{iid, address, cabinet, camera, caption, ip_address, credential_error, status (idle, starting, recording, stopping, reconnecting, error), online, active, recording, removed, path, size, error, elapsed}], "notice"}`. Событие `cameras.state` (то же) - при изменении, во время записи раз в секунду; `cameras.probe` `{client_id, probe_id, iid, ok, message}`. Записью владеет ядро: пока идёт запись, ядро не завершается по простою.
+`state`: `{"records": [{iid, address, cabinet, camera, caption, ip_address, credential_error, status (idle, starting, recording, stopping, reconnecting, error), online, active, recording, removed, path, size, error, elapsed}], "notice"}`. Событие `cameras.state` (то же) - при изменении, во время записи раз в секунду; `cameras.probe` `{client_id, probe_id, iid, ok, message}`; `cameras.discover` `{client_id, discover_id, iid, status, address, vendor, message}` (`status`: `found` - адрес найден (`address` - для колонки «Адрес RTSP»), `unchanged` - работает текущий, `auth` - вход отклонён или нужен (перебор камеры остановлен сразу: камеры блокируют вход после нескольких ошибок), `credentials` - учётные данные не найдены, `unreachable`, `not_found`, `error`); `cameras.discover_done` `{client_id, discover_id, cancelled}`. Поиск - запрос DESCRIBE по известным путям производителей (`core/cameras/discovery.py`), до 8 камер одновременно. Записью владеет ядро: пока идёт запись, ядро не завершается по простою.
 
 ## Медиадвижок (этап G)
 

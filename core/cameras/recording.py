@@ -3,7 +3,8 @@
 Записью владеет ядро: она идёт, пока работает ядро, независимо от окон клиента.
 Состояние на диск не сохраняется. Ход - событие `cameras.state` (не чаще раза в
 секунду и при смене состояния), сообщения - `cameras.message`, проверка камеры -
-`cameras.probe` {client_id, iid, ok, message}.
+`cameras.probe` {client_id, iid, ok, message}, поиск путей RTSP - `cameras.discover` на
+камеру и `cameras.discover_done` в конце.
 """
 
 from __future__ import annotations
@@ -35,6 +36,10 @@ _HISTORY_LIMIT = 10000
 STATE_EVENT = "cameras.state"
 MESSAGE_EVENT = "cameras.message"
 PROBE_EVENT = "cameras.probe"
+DISCOVER_EVENT = "cameras.discover"
+DISCOVER_DONE_EVENT = "cameras.discover_done"
+# Камер, которые ищутся одновременно (у каждой пути перебираются по очереди).
+DISCOVER_PARALLEL = 8
 
 
 def recording_file_identity(path: str | Path | None) -> dict[str, int] | None:
@@ -719,6 +724,60 @@ class CameraRecordingService:
 
         CtxThread(target=run, name="camera-probe", daemon=True).start()
         return probe_id
+
+    # --- Поиск путей RTSP по известным камерам -------------------------------------------
+    def discover(self, client_id: str, discover_id: str, cameras: list[dict], timeout: int) -> str:
+        """Подбор пути потока в фоне: событие `cameras.discover` на камеру, `cameras.discover_done` в конце.
+
+        cameras - [{iid, address, login, password, credential_error}]; iid - ключ строки окна.
+        Отмена - `cancel_probe(discover_id)`.
+        """
+        from core.cameras import discovery
+        from core.services.pools import TrackedThreadPoolExecutor
+
+        cancel = threading.Event()
+        with self._lock:
+            if self._shutdown:
+                raise Invalid("Ядро завершает работу")
+            if discover_id in self._probes:
+                raise Invalid("Поиск с таким номером уже идёт")
+            self._probes[discover_id] = cancel
+
+        def one(camera: dict) -> None:
+            if cancel.is_set():
+                return
+            if camera["credential_error"]:
+                result = discovery.DiscoveryResult(discovery.CREDENTIALS, message=camera["credential_error"])
+            else:
+                try:
+                    result = discovery.discover_stream(camera["address"], camera["login"], camera["password"],
+                                                       timeout, cancel.is_set)
+                except Exception as error:  # noqa: BLE001 - причина показывается окну
+                    log.warning("Поиск потока камеры %s не удался", camera["address"], exc_info=True)
+                    result = discovery.DiscoveryResult(
+                        discovery.ERROR, message=redact_camera_text(str(error), (camera["password"],)))
+            if result.status == discovery.CANCELLED:
+                return
+            log.info("Поиск потока камеры %s: %s (путей: %s)", camera["address"], result.status, result.tried)
+            self._publish(DISCOVER_EVENT, {"client_id": client_id, "discover_id": discover_id, "iid": camera["iid"],
+                                           "status": result.status, "address": result.address,
+                                           "vendor": result.vendor, "message": result.message})
+
+        def run() -> None:
+            try:
+                with TrackedThreadPoolExecutor(max_workers=min(DISCOVER_PARALLEL, max(1, len(cameras))),
+                                               thread_name_prefix="camera-discover", label="Поиск потоков камер",
+                                               ephemeral=True) as pool:
+                    for camera in cameras:
+                        pool.submit(one, camera, metadata={"type": "camera-discover", "host": camera["address"]})
+            finally:
+                with self._lock:
+                    self._probes.pop(discover_id, None)
+                self._publish(DISCOVER_DONE_EVENT, {"client_id": client_id, "discover_id": discover_id,
+                                                    "cancelled": cancel.is_set()})
+
+        CtxThread(target=run, name="camera-discover", daemon=True).start()
+        return discover_id
 
     def cancel_probe(self, probe_id: str) -> bool:
         with self._lock:

@@ -14,7 +14,7 @@ from __future__ import annotations
 import sqlite3
 from copy import deepcopy
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Callable
 
 from core.cameras import tables
 from core.cameras.config import TREE_FIELDS, CameraConfig, normalize_camera_config
@@ -73,6 +73,13 @@ class CameraStore:
         if default_iid is None:
             default_iid = self._credentials.default_iid("cameras")
         return resolve_camera_credentials(self._credentials.secrets("cameras"), own_iid, default_iid)
+
+    def resolver(self, default_iid: str | None = None) -> Callable[[str], tuple[str, str, str]]:
+        """То же, что resolve, для многих камер: учётные данные читаются один раз."""
+        if default_iid is None:
+            default_iid = self._credentials.default_iid("cameras")
+        known = self._credentials.secrets("cameras")
+        return lambda own_iid: resolve_camera_credentials(known, own_iid, default_iid)
 
     def cameras(self, cfg: CameraConfig | None = None) -> list[CameraModel]:
         """Модели камер из иерархии «адрес - кабинет - камера» с учётными данными."""

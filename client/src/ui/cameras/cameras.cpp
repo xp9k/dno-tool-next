@@ -475,7 +475,9 @@ void CamerasDialog::handleEvent(const QString &type, const QJsonObject &data)
 {
     if (type == QLatin1String("cameras.state") && m_loaded)
         applyState(data);
-    else if (type == QLatin1String("cameras.probe") && m_settingsDialog)
+    else if ((type == QLatin1String("cameras.probe") || type == QLatin1String("cameras.discover")
+              || type == QLatin1String("cameras.discover_done"))
+             && m_settingsDialog)
         m_settingsDialog->handleEvent(type, data);
 }
 

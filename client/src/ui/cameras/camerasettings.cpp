@@ -23,7 +23,9 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -45,6 +47,8 @@ namespace {
 enum Column { ColAddr, ColCam, ColIp, ColCredential };
 constexpr int CameraIidRole = Qt::UserRole + 1;
 constexpr int CredentialRole = Qt::UserRole + 2;
+// Ключ строки на время поиска потоков: по нему приходит итог камеры.
+constexpr int DiscoverKeyRole = Qt::UserRole + 3;
 const QString CredentialDefaultLabel = QStringLiteral("(по умолчанию)");
 const QString CredentialNoneLabel = QStringLiteral("(без авторизации)");
 const QString CredentialsRequired = QStringLiteral(
@@ -831,8 +835,8 @@ QWidget *CameraSettingsDialog::buildCamerasTab()
     header->setToolTip(ColIp, QStringLiteral(
         "IP или имя камеры, необязательные порт и путь. Например: 192.0.2.1/onvif1 или "
         "camera.example:8554/onvif/profile1?channel=1. Можно указать rtsp:// или rtsps://. Без порта используется 554. "
-        "Логин и пароль задаются в колонке «Авторизация». Путь /onvif зависит от модели камеры; автоматического "
-        "поиска ONVIF нет."));
+        "Логин и пароль задаются в колонке «Авторизация». Путь зависит от модели камеры: «Найти потоки» подбирает "
+        "его по известным камерам (Dahua, Hikvision, Uniview и др.)."));
     header->setToolTip(ColCredential, QStringLiteral("Данные для входа камеры. «(по умолчанию)» - данные, выбранные на вкладке "
                                                  "«Подключение»."));
     m_camTree->header()->setSectionsMovable(true);
@@ -844,6 +848,8 @@ QWidget *CameraSettingsDialog::buildCamerasTab()
     m_camTree->setColumnWidth(ColIp, 150);
     m_camTree->setColumnWidth(ColCredential, 130);
     m_camTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_camTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_camTree, &QWidget::customContextMenuRequested, this, &CameraSettingsDialog::showTreeMenu);
     m_camTree->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed
                                | QAbstractItemView::AnyKeyPressed);
     layout->addWidget(m_camTree, 1);
@@ -852,6 +858,15 @@ QWidget *CameraSettingsDialog::buildCamerasTab()
     auto *addCabinetButton = new QPushButton(QStringLiteral("Добавить кабинет"));
     auto *addCameraButton = new QPushButton(QStringLiteral("Добавить камеру"));
     auto *scannerButton = new QPushButton(QStringLiteral("Сканер…"));
+    // Выбор: текущая строка (камера, кабинет, адрес) или все камеры; во время поиска - остановка.
+    m_discoverButton = new QPushButton;
+    auto *discoverMenu = new QMenu(m_discoverButton);
+    connect(discoverMenu, &QMenu::aboutToShow, this, [this, discoverMenu] {
+        discoverMenu->clear();
+        addDiscoverActions(discoverMenu, m_camTree->currentItem());
+    });
+    m_discoverButton->setMenu(discoverMenu);
+    updateDiscoverButton();
     auto *removeButton = new QPushButton(QStringLiteral("Удалить"));
     connect(addAddressButton, &QPushButton::clicked, this, &CameraSettingsDialog::addAddress);
     connect(addCabinetButton, &QPushButton::clicked, this, &CameraSettingsDialog::addCabinet);
@@ -862,10 +877,11 @@ QWidget *CameraSettingsDialog::buildCamerasTab()
     buttons->addWidget(addCabinetButton);
     buttons->addWidget(addCameraButton);
     buttons->addWidget(scannerButton);
+    buttons->addWidget(m_discoverButton);
     buttons->addStretch(1);
     buttons->addWidget(removeButton);
     layout->addLayout(buttons);
-    auto *hint = new QLabel(QStringLiteral("Двойной клик по ячейке - редактировать.<br>Перетаскивайте узлы мышью для "
+    auto *hint = new QLabel(QStringLiteral("Двойной клик по ячейке - редактировать, правый - поиск потока.<br>Перетаскивайте узлы мышью для "
                                            "перемещения камер и кабинетов.<br>Адрес RTSP: IP[:порт][/путь], например "
                                            "192.0.2.1/onvif1."));
     hint->setWordWrap(true);
@@ -1119,6 +1135,16 @@ void CameraSettingsDialog::testConnection()
 
 void CameraSettingsDialog::handleEvent(const QString &type, const QJsonObject &data)
 {
+    if (type == QLatin1String("cameras.discover") || type == QLatin1String("cameras.discover_done")) {
+        if (data.value(QStringLiteral("client_id")).toString() != m_connection->clientId() || m_discoverId.isEmpty()
+            || data.value(QStringLiteral("discover_id")).toString() != m_discoverId)
+            return;
+        if (type == QLatin1String("cameras.discover"))
+            applyDiscovery(data);
+        else
+            finishDiscovery(data);
+        return;
+    }
     if (type != QLatin1String("cameras.probe") || data.value(QStringLiteral("client_id")).toString() != m_connection->clientId()
         || data.value(QStringLiteral("probe_id")).toString() != m_probeId)
         return;
@@ -1129,13 +1155,241 @@ void CameraSettingsDialog::handleEvent(const QString &type, const QJsonObject &d
 
 void CameraSettingsDialog::done(int result)
 {
-    // Проверку ведёт ядро: при закрытии окна она отменяется, ждать её не нужно.
+    // Проверку и поиск ведёт ядро: при закрытии окна они отменяются, ждать их не нужно.
+    if (!m_discoverId.isEmpty()) {
+        m_connection->request("POST", QStringLiteral("/cameras/discover/%1/cancel").arg(m_discoverId), QJsonValue(), {},
+                              m_connection, [](const ApiResult &) {});
+        m_discoverId.clear();
+    }
     if (!m_probeId.isEmpty()) {
         m_connection->request("POST", QStringLiteral("/cameras/probe/%1/cancel").arg(m_probeId), QJsonValue(), {},
                               m_connection, [](const ApiResult &) {});
         m_probeId.clear();
     }
     QDialog::done(result);
+}
+
+QList<QTreeWidgetItem *> CameraSettingsDialog::camerasOf(QTreeWidgetItem *item) const
+{
+    QList<QTreeWidgetItem *> result;
+    switch (CamerasTree::kind(item)) {
+    case 2:
+        result.append(item);
+        break;
+    case 1:
+        for (int k = 0; k < item->childCount(); ++k)
+            result.append(item->child(k));
+        break;
+    case 0:
+        for (int c = 0; c < item->childCount(); ++c)
+            for (int k = 0; k < item->child(c)->childCount(); ++k)
+                result.append(item->child(c)->child(k));
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
+void CameraSettingsDialog::addDiscoverActions(QMenu *menu, QTreeWidgetItem *item)
+{
+    // Два пункта: текущая строка и все камеры; во время поиска - только его остановка.
+    if (discovering()) {
+        menu->addAction(icons::icon(QStringLiteral("menu_camera_stop")), QStringLiteral("Остановить поиск потоков"), this,
+                        &CameraSettingsDialog::stopDiscovery);
+        return;
+    }
+    // Пункт текущей строки есть всегда: без выбранной строки он неактивен и подсказывает, что выбрать.
+    const int itemKind = CamerasTree::kind(item);
+    const QString text = itemKind == 2   ? QStringLiteral("Найти поток камеры")
+                         : itemKind == 1 ? QStringLiteral("Найти потоки камер кабинета")
+                         : itemKind == 0 ? QStringLiteral("Найти потоки камер адреса")
+                                         : QStringLiteral("Найти поток выбранной камеры");
+    QAction *own = menu->addAction(icons::icon(QStringLiteral("snapshot_find")), text, this,
+                                   [this, item] { discoverStreams(camerasOf(item)); });
+    own->setEnabled(!camerasOf(item).isEmpty());
+    if (itemKind < 0)
+        own->setToolTip(QStringLiteral("Выберите камеру, кабинет или адрес в списке"));
+    else if (!own->isEnabled())
+        own->setToolTip(QStringLiteral("В этой строке нет камер"));
+    menu->setToolTipsVisible(true);
+    QAction *all = menu->addAction(icons::icon(QStringLiteral("snapshot_find")), QStringLiteral("Найти потоки всех камер"),
+                                   this, &CameraSettingsDialog::discoverAll);
+    all->setEnabled(!cameraItems().isEmpty());
+}
+
+QMenu *CameraSettingsDialog::treeMenu(QTreeWidgetItem *item, QWidget *parent)
+{
+    auto *menu = new QMenu(parent);
+    addDiscoverActions(menu, item);
+    return menu;
+}
+
+void CameraSettingsDialog::showTreeMenu(const QPoint &pos)
+{
+    QTreeWidgetItem *item = m_camTree->itemAt(pos);
+    if (item)
+        m_camTree->setCurrentItem(item);
+    QMenu *menu = treeMenu(item, this);
+    menu->exec(m_camTree->viewport()->mapToGlobal(pos));
+    delete menu;
+}
+
+void CameraSettingsDialog::updateDiscoverButton()
+{
+    m_discoverButton->setText(discovering() ? QStringLiteral("Поиск потоков: %1 из %2").arg(m_discoverDone).arg(m_discoverTotal)
+                                            : QStringLiteral("Найти потоки"));
+    m_discoverButton->setToolTip(QStringLiteral("Подобрать адрес RTSP по известным камерам (Dahua, Hikvision, Uniview, "
+                                                "Axis, Reolink и др.): текущей строки или всех камер. Камеры проверяются с "
+                                                "данными для входа из колонки «Авторизация»."));
+}
+
+void CameraSettingsDialog::discoverAll()
+{
+    discoverStreams(cameraItems());
+}
+
+void CameraSettingsDialog::discoverStreams(const QList<QTreeWidgetItem *> &items)
+{
+    if (discovering())
+        return;
+    QJsonArray cameras;
+    for (QTreeWidgetItem *item : items) {
+        const QString ip = item->text(ColIp).trimmed();
+        if (CamerasTree::kind(item) != 2 || ip.isEmpty())
+            continue;
+        const QString key = newIid();
+        item->setData(0, DiscoverKeyRole, key);
+        // Отметки прошлого поиска снимаются.
+        QFont font = item->font(ColIp);
+        font.setBold(false);
+        item->setFont(ColIp, font);
+        item->setData(ColIp, Qt::ForegroundRole, QVariant());
+        item->setToolTip(ColIp, QStringLiteral("Поиск потока…"));
+        cameras.append(QJsonObject{{QStringLiteral("iid"), key},
+                                   {QStringLiteral("ip_address"), ip},
+                                   {QStringLiteral("credential_iid"), item->data(ColCredential, CredentialRole).toString()}});
+    }
+    if (cameras.isEmpty())
+        return;
+    // Номер задаёт окно: итоги первых камер приходят раньше ответа ядра.
+    const QString id = newIid();
+    m_discoverId = id;
+    m_discoverTotal = int(cameras.size());
+    m_discoverDone = m_discoverFound = 0;
+    m_discoverProblems.clear();
+    m_discoverPassed.clear();
+    updateDiscoverButton();
+    const int timeout = qBound(1, fieldValue(m_extraFields.value(QStringLiteral("network_timeout"))), 5);
+    m_connection->request("POST", QStringLiteral("/cameras/discover"),
+                          QJsonObject{{QStringLiteral("discover_id"), id},
+                                      {QStringLiteral("cameras"), cameras},
+                                      {QStringLiteral("default_iid"), defaultCredentialIid()},
+                                      {QStringLiteral("timeout"), timeout}},
+                          {}, this, [this, id](const ApiResult &result) {
+                              if (result.ok || id != m_discoverId)
+                                  return;
+                              m_discoverId.clear();
+                              updateDiscoverButton();
+                              for (QTreeWidgetItem *item : cameraItems())
+                                  if (!item->data(0, DiscoverKeyRole).toString().isEmpty())
+                                      item->setToolTip(ColIp, QString());
+                              showDiscoveryLog(QStringLiteral("Поиск потоков не запущен: %1").arg(result.message), {});
+                          });
+}
+
+void CameraSettingsDialog::stopDiscovery()
+{
+    if (!discovering())
+        return;
+    // Итоги уже проверенных камер ещё придут, окончание - событие cameras.discover_done.
+    m_connection->request("POST", QStringLiteral("/cameras/discover/%1/cancel").arg(m_discoverId), QJsonValue(), {},
+                          this, [](const ApiResult &) {});
+}
+
+void CameraSettingsDialog::applyDiscovery(const QJsonObject &data)
+{
+    const QString key = data.value(QStringLiteral("iid")).toString();
+    QTreeWidgetItem *item = nullptr;
+    for (QTreeWidgetItem *candidate : cameraItems()) {
+        if (candidate->data(0, DiscoverKeyRole).toString() == key) {
+            item = candidate;
+            break;
+        }
+    }
+    ++m_discoverDone;
+    updateDiscoverButton();
+    const QString status = data.value(QStringLiteral("status")).toString();
+    const QString message = data.value(QStringLiteral("message")).toString();
+    // Камеру могли удалить во время поиска: её итог не нужен.
+    if (!item)
+        return;
+    const QString caption = QStringLiteral("%1, %2, %3 (%4)")
+                                .arg(item->parent()->parent()->text(ColAddr), item->parent()->text(ColAddr),
+                                     item->text(ColCam), item->text(ColIp).trimmed());
+    const QString line = caption + QStringLiteral(": ") + message;
+    if (status == QLatin1String("found")) {
+        const QString previous = item->text(ColIp);
+        item->setText(ColIp, data.value(QStringLiteral("address")).toString());
+        QFont font = item->font(ColIp);
+        font.setBold(true);
+        item->setFont(ColIp, font);
+        item->setToolTip(ColIp, QStringLiteral("%1\nБыло: %2\nНажмите «Сохранить», чтобы применить.").arg(message, previous));
+        ++m_discoverFound;
+        m_discoverPassed.append(line);
+    } else if (status == QLatin1String("unchanged")) {
+        item->setToolTip(ColIp, message);
+        m_discoverPassed.append(line);
+    } else {
+        item->setForeground(ColIp, QBrush(QColor(QStringLiteral("#dc3545"))));
+        item->setToolTip(ColIp, message);
+        m_discoverProblems.append(line);
+    }
+}
+
+void CameraSettingsDialog::finishDiscovery(const QJsonObject &data)
+{
+    m_discoverId.clear();
+    updateDiscoverButton();
+    // Всё нашлось или работает - окно ничего не показывает: новые адреса уже в колонке.
+    if (m_discoverProblems.isEmpty())
+        return;
+    QString summary = QStringLiteral("Поток не найден у камер: %1 из %2.").arg(m_discoverProblems.size()).arg(m_discoverTotal);
+    if (data.value(QStringLiteral("cancelled")).toBool())
+        summary += QStringLiteral(" Поиск остановлен.");
+    if (m_discoverFound > 0)
+        summary += QStringLiteral(" Найденные адреса (%1) подставлены в колонку «Адрес RTSP» и выделены, нажмите "
+                                  "«Сохранить», чтобы применить их.")
+                       .arg(m_discoverFound);
+    QStringList lines = m_discoverProblems;
+    if (!m_discoverPassed.isEmpty())
+        lines << QString() << m_discoverPassed;
+    showDiscoveryLog(summary, lines);
+}
+
+void CameraSettingsDialog::showDiscoveryLog(const QString &summary, const QStringList &lines)
+{
+    if (m_discoveryLog)
+        m_discoveryLog->close();
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QStringLiteral("Поиск потоков камер"));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *label = new QLabel(summary);
+    label->setWordWrap(true);
+    layout->addWidget(label);
+    if (!lines.isEmpty()) {
+        auto *log = new QPlainTextEdit(lines.join(QLatin1Char('\n')));
+        log->setReadOnly(true);
+        log->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        layout->addWidget(log, 1);
+    }
+    auto *box = new QDialogButtonBox(QDialogButtonBox::Close);
+    connect(box, &QDialogButtonBox::rejected, dialog, &QDialog::close);
+    layout->addWidget(box);
+    dialog->resize(680, lines.isEmpty() ? 160 : 380);
+    m_discoveryLog = dialog;
+    dialog->open();
 }
 
 QTreeWidgetItem *CameraSettingsDialog::selectedAddressItem() const

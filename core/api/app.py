@@ -1114,6 +1114,40 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
             gpu, cpu = "GPU", "CPU"
         return {"gpu": gpu, "cpu": cpu}
 
+    @app.post(f"{API_PREFIX}/cameras/discover", status_code=202, dependencies=auth)
+    def cameras_discover(body: dict, request: Request) -> dict:
+        """Поиск путей RTSP по известным камерам для несохранённых строк окна: учётные данные
+        credential_iid строки, иначе default_iid (нет поля - сохранённые по умолчанию)."""
+        import re
+        from uuid import uuid4
+
+        client_id = (request.headers.get(CLIENT_ID_HEADER) or "").strip()
+        if not client_id:
+            raise Invalid(f"Нужен заголовок {CLIENT_ID_HEADER}")
+        items = body.get("cameras")
+        if not isinstance(items, list) or not items or len(items) > 1024:
+            raise Invalid("cameras - непустой список, не больше 1024 камер")
+        default_iid = body.get("default_iid")
+        resolve = runtime.camera_store.resolver(None if default_iid is None else str(default_iid))
+        cameras = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise Invalid("Камера - объект {iid, ip_address, credential_iid}")
+            login, password, error = resolve(str(item.get("credential_iid") or ""))
+            cameras.append({"iid": str(item.get("iid") or ""), "address": str(item.get("ip_address") or "").strip(),
+                            "login": login, "password": password, "credential_error": error})
+        # Номер поиска задаёт окно: события первых камер приходят раньше ответа.
+        discover_id = str(body.get("discover_id") or "")
+        if re.fullmatch(r"[0-9a-f]{32}", discover_id) is None:
+            discover_id = uuid4().hex
+        timeout = body.get("timeout", 5)
+        timeout = timeout if type(timeout) is int and 1 <= timeout <= 30 else 5
+        return {"discover_id": runtime.cameras.discover(client_id, discover_id, cameras, timeout)}
+
+    @app.post(f"{API_PREFIX}/cameras/discover/{{discover_id}}/cancel", dependencies=auth)
+    def cameras_discover_cancel(discover_id: str) -> dict:
+        return {"cancelled": runtime.cameras.cancel_probe(discover_id)}
+
     @app.post(f"{API_PREFIX}/cameras/probe/{{probe_id}}/cancel", dependencies=auth)
     def cameras_probe_cancel(probe_id: str) -> dict:
         return {"cancelled": runtime.cameras.cancel_probe(probe_id)}

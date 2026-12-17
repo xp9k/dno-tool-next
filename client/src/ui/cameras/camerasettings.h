@@ -12,6 +12,7 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPointer>
 #include <QTreeWidget>
 
 class QComboBox;
@@ -20,6 +21,7 @@ class QDoubleSpinBox;
 class QFormLayout;
 class QLabel;
 class QLineEdit;
+class QMenu;
 class QPushButton;
 class QSlider;
 class QSpinBox;
@@ -122,6 +124,19 @@ public:
     void removeSelected();
     void importDevices(const QStringList &hosts);
     void testConnection();
+    // Поиск путей RTSP по известным камерам (ядро, `POST /cameras/discover`): найденный адрес встаёт в колонку
+    // «Адрес RTSP» до «Сохранить»; всё нашлось - окно молчит, при ошибках в конце открывается журнал.
+    void discoverStreams(const QList<QTreeWidgetItem *> &items);
+    void discoverAll();
+    void stopDiscovery();
+    bool discovering() const { return !m_discoverId.isEmpty(); }
+    QString discoverId() const { return m_discoverId; }
+    QPushButton *discoverButton() const { return m_discoverButton; }
+    QDialog *discoveryLog() const { return m_discoveryLog; }
+    // Камеры строки дерева: сама камера, камеры кабинета или адреса.
+    QList<QTreeWidgetItem *> camerasOf(QTreeWidgetItem *item) const;
+    // Меню строки дерева (item пустой - щелчок мимо строк); удаляет вызывающий.
+    QMenu *treeMenu(QTreeWidgetItem *item, QWidget *parent = nullptr);
     // Собрать настройки окна; ошибка проверки дерева - в error.
     QJsonObject collectSettings(QString *error);
     // Плеер и параметры просмотра: хранятся у пользователя (ClientSettings), в collectSettings их нет.
@@ -169,6 +184,12 @@ private:
     int nextCabinetIndex(QTreeWidgetItem *address) const;
     int nextCameraIndex(QTreeWidgetItem *cabinet) const;
     void openScanner();
+    void addDiscoverActions(QMenu *menu, QTreeWidgetItem *item);
+    void showTreeMenu(const QPoint &pos);
+    void applyDiscovery(const QJsonObject &data);
+    void finishDiscovery(const QJsonObject &data);
+    void updateDiscoverButton();
+    void showDiscoveryLog(const QString &summary, const QStringList &lines);
 
     CoreConnection *m_connection;
     CameraCredentialSource *m_credentialSource;
@@ -176,6 +197,14 @@ private:
     QString m_loadError;
     bool m_loaded = false;
     QString m_probeId;
+    QString m_discoverId;
+    int m_discoverTotal = 0;
+    int m_discoverDone = 0;
+    int m_discoverFound = 0;
+    QStringList m_discoverProblems;
+    QStringList m_discoverPassed;
+    QPushButton *m_discoverButton = nullptr;
+    QPointer<QDialog> m_discoveryLog;
     int m_previewGeneration = 0;
     QHash<QString, QWidget *> m_extraFields;
 
