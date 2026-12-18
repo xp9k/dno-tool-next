@@ -1992,8 +1992,38 @@ void PartitionEditorDialog::restoreImage()
     const bool accepted = dialog.exec() == QDialog::Accepted;
     if (!dialog.imageDir().isEmpty())
         m_settings->setValue(QStringLiteral("image_dir"), dialog.imageDir());
-    if (accepted)
+    if (accepted && dialog.viaRecovery())
+        startRestoreJob(dialog.recoveryRestore());
+    else if (accepted)
         startRestore(dialog.runBody());
+}
+
+bool PartitionEditorDialog::startRestoreJob(const QJsonObject &restore)
+{
+    if (m_iid.isEmpty() || isRunning() || restore.isEmpty())
+        return false;
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    const QJsonObject body{{QStringLiteral("run_id"), runId}, {QStringLiteral("action"), recovery::jobAction},
+                           {QStringLiteral("iid"), m_iid}, {QStringLiteral("restore"), restore},
+                           {QStringLiteral("fingerprint"), m_fingerprint}, {QStringLiteral("confirm"), true}};
+    m_runBody = body;
+    // Экран консоли DNO Recovery откроется, когда Recovery задания подключится к серверу.
+    m_consoleForJob = m_iid;
+    setRunning(runId, recovery::jobAction);
+    m_status->setText(QStringLiteral("Передача задания хосту…"));
+    m_tabs->setCurrentWidget(m_log);
+    appendLog(QStringLiteral("Задание DNO Recovery: восстановление диска из образа"));
+    m_connection->request("POST", QStringLiteral("/partitions/runs"), body, {}, this, [this, runId](const ApiResult &result) {
+        if (result.ok || runId != m_runId)
+            return;
+        m_consoleForJob.clear();
+        setRunning({}, {});
+        m_status->setText(QStringLiteral("Задание не передано: %1").arg(result.message));
+        appendLog(m_status->text());
+        if (result.code == QLatin1String("stale"))
+            startInspect();
+    });
+    return true;
 }
 
 bool PartitionEditorDialog::startRestore(const QJsonObject &body)
@@ -2305,6 +2335,13 @@ void PartitionEditorDialog::applyAgent(const QJsonObject &data)
         }
         if (iid == m_iid && !str(data, "phase").isEmpty() && str(data, "phase") != before)
             appendLog(str(data, "phase"));
+        // Задание восстановления из образа: экран консоли Recovery - как только Recovery на связи.
+        if (iid == m_consoleForJob && state == QLatin1String("ready") && str(data, "boot") == QLatin1String("job")
+            && data.value(QStringLiteral("console_screen")).toBool()) {
+            m_consoleForJob.clear();
+            if (iid == m_iid)
+                openRecoveryConsole();
+        }
         // Если окно открыли во время восстановления связи, первый анализ мог ещё не запуститься.
         if (iid == m_iid && !isRunning() && m_ops.isEmpty() && (m_preview.isEmpty() || str(previous, "state") == recovery::waiting)
             && str(data, "method") == QLatin1String("recovery") && state == QLatin1String("ready")

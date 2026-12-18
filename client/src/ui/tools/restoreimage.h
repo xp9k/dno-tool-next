@@ -8,16 +8,26 @@
 //   плана для этой цели, недоступный - с причиной;
 // - диск образа целиком на диск хоста (план с disk {image, target}): прежние разделы диска удаляются,
 //   таблица и разделы - как в образе (места, номера, типы, UUID).
-// Полосы «Сейчас» и «После восстановления» показывают диск хоста до и после по ответу плана.
+// Полосы «Сейчас» и «После восстановления» показывают диск хоста до и после по ответу плана. У диска целиком
+// таблица «что и куда» (раздел образа, раздел хоста, место, размер) правится: флажок - восстанавливать ли
+// раздел (снятый создаётся пустым, disk.skip), размер - полем или краем раздела на полосе «После» (disk.sizes, от
+// данных раздела до места диска; «Лишнее место» раздаёт остальное, его смена сбрасывает размеры).
+// Диск занят (подключённые разделы) и других причин нет (disk.recovery плана): восстановление выполняет задание
+// DNO Recovery (viaRecovery, recoveryRestore - поле restore запуска recovery_job редактора).
 // Запуск - клонирование из образа (runBody), его ведёт редактор.
 
 #include "ui/tools/clonemodel.h"
 
 #include <QDialog>
+#include <QHash>
 #include <QJsonObject>
+#include <QSet>
 #include <QString>
 
 class QCheckBox;
+class QTableWidget;
+class QTableWidgetItem;
+class QTimer;
 class QFormLayout;
 class QComboBox;
 class QLabel;
@@ -71,6 +81,15 @@ public:
     bool wholeDisk() const { return m_wholeDisk; }
     void setWholeDisk(bool whole);
     QJsonObject diskPlan() const { return m_disk; }
+    // Диск занят на работающей системе: восстановление - заданием DNO Recovery.
+    bool viaRecovery() const { return m_viaRecovery; }
+    // Поле restore задания DNO Recovery: {image: файл образа, disk: {image, target, align, sizes, skip}}.
+    QJsonObject recoveryRestore() const;
+    // Таблица «что и куда» диска целиком и её правка (тесты).
+    QTableWidget *layoutTable() const { return m_table; }
+    void setPartitionSize(const QString &key, qint64 bytes);
+    void setPartitionSkipped(const QString &key, bool skipped);
+    QHash<QString, qint64> partitionSizes() const { return m_sizes; }
 
     QComboBox *modeBox() const { return m_mode; }
     QComboBox *partitionBox() const { return m_partition; }
@@ -93,6 +112,10 @@ private:
     void requestPlan();
     bool relevant(const QString &value) const;
     void setNotReady(const QString &reason);
+    void fillLayoutTable();
+    QJsonObject diskBody() const;
+    void schedulePlan();
+    void onLayoutItemChanged(QTableWidgetItem *item);
 
     CoreConnection *m_connection;
     Target m_target;
@@ -110,6 +133,9 @@ private:
     int m_planSeq = 0;
     bool m_ready = false;
     bool m_syncing = false;
+    bool m_viaRecovery = false;
+    QHash<QString, qint64> m_sizes;  // размеры разделов вручную: ключ раздела образа - байты
+    QSet<QString> m_skip;            // разделы образа, которые не восстанавливаются
 
     QLineEdit *m_path = nullptr;
     QFormLayout *m_form = nullptr;
@@ -123,6 +149,10 @@ private:
     QCheckBox *m_reboot = nullptr;
     HintLabel *m_hint = nullptr;
     QPushButton *m_restore = nullptr;
+    QTableWidget *m_table = nullptr;
+    QLabel *m_tableTitle = nullptr;
+    QPushButton *m_resetSizes = nullptr;
+    QTimer *m_planTimer = nullptr;
 };
 
 } // namespace dno

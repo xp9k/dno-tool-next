@@ -305,8 +305,8 @@ class CloneService:
         return source, partitions, targets, pins, allow_reboot
 
     @staticmethod
-    def _disk_choice(body: dict[str, Any]) -> dict[str, str] | None:
-        """Восстановление диска целиком: {image: диск образа, target: диск цели} или None."""
+    def _disk_choice(body: dict[str, Any]) -> dict[str, Any] | None:
+        """Восстановление диска целиком: {image: диск образа, target: диск цели, align, sizes, skip} или None."""
         disk = body.get("disk")
         if disk is None:
             return None
@@ -316,13 +316,24 @@ class CloneService:
         align = disk.get("align", "keep")
         if align not in planner.ALIGN_MODES:
             raise Invalid("align - " + ", ".join(planner.ALIGN_MODES))
-        return {"image": disk["image"], "target": disk["target"], "align": align}
+        sizes = disk.get("sizes") or {}
+        if not isinstance(sizes, dict) or not all(isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+                                                  and v > 0 for k, v in sizes.items()):
+            raise Invalid("sizes - объект {ключ раздела образа: размер в байтах}")
+        skip = disk.get("skip") or []
+        if not isinstance(skip, list) or not all(isinstance(k, str) for k in skip):
+            raise Invalid("skip - список ключей разделов образа")
+        offline = disk.get("offline", False)
+        if not isinstance(offline, bool):
+            raise Invalid("offline - true или false")
+        return {"image": disk["image"], "target": disk["target"], "align": align, "sizes": dict(sizes),
+                "skip": sorted(set(skip)), "offline": offline}
 
     def plan(self, body: dict[str, Any]) -> dict[str, Any]:
         return self._compute(*self._selection(body), disk=self._disk_choice(body))[0]
 
     def _compute(self, source: str, partitions, targets, pins, allow_reboot: bool = False,
-                 disk: dict[str, str] | None = None):
+                 disk: dict[str, Any] | None = None):
         if not (isinstance(source, str) and source.startswith("image:")):
             # Источник и цели проверяются вместе: окно узнаёт сразу все устаревшие анализы.
             self._inspections_of([source, *targets])
@@ -334,7 +345,8 @@ class CloneService:
                 raise Invalid("Диск целиком восстанавливается на один хост")
         try:
             if disk is not None:
-                partitions = planner.disk_selection(source_inspect, disk["image"])
+                partitions = [p for p in planner.disk_selection(source_inspect, disk["image"])
+                              if p["key"] not in disk.get("skip", ())]
             sources = planner.source_rows(source_inspect, partitions)
         except ValueError as error:
             raise Invalid(str(error)) from None
@@ -344,7 +356,9 @@ class CloneService:
         layouts: dict[str, dict[str, Any]] = {}
         if disk is not None:
             rows, layouts[targets[0]] = planner.plan_disk(sources, source_inspect, inspects[targets[0]],
-                                                          disk["image"], disk["target"], disk["align"])
+                                                          disk["image"], disk["target"], disk["align"],
+                                                          disk.get("sizes"), set(disk.get("skip", ())),
+                                                          bool(disk.get("offline")))
             plans = {targets[0]: rows}
         else:
             plans = planner.plan_all(sources, inspects, pins, allow_reboot)
@@ -402,6 +416,8 @@ class CloneService:
             disk = self._disk_choice(body)
             result, sources, plans, inspects, source_inspect = self._compute(source_iid, partitions, targets, pins,
                                                                              allow_reboot, disk)
+            if disk is not None and disk.get("offline"):
+                raise Invalid("План для DNO Recovery (offline) только проверяется: запуск - заданием Recovery")
             layout = result["targets"][0].get("disk") if disk is not None else None
             if layout is not None and layout.get("reason"):
                 raise Invalid(layout["reason"])

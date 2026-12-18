@@ -116,6 +116,8 @@ public:
     bool startMount(bool unmount, const QString &device, const QString &point = {}, bool force = false);
     // Восстановление из образа: тело запуска клонирования (RestoreImageDialog::runBody) без run_id.
     bool startRestore(const QJsonObject &body);
+    // Восстановление диска из образа заданием DNO Recovery (restore - RestoreImageDialog::recoveryRestore).
+    bool startRestoreJob(const QJsonObject &restore);
     // Сохранение раздела в образ: файл на компьютере ядра (запуск клонирования save_image); ключ
     // "disk:<путь>" - диск целиком (все разделы и таблица в описании образа).
     bool startSaveImage(const QString &key, const QString &path);
@@ -251,6 +253,7 @@ private:
     QString m_runId;
     QString m_runAction;
     QJsonObject m_runBody;
+    QString m_consoleForJob;  // хост задания восстановления: открыть экран консоли Recovery при подключении
     QString m_restoreError;  // последняя ошибка цели при восстановлении из образа
     QString m_restorePhase;
     int m_previewSeq = 0;

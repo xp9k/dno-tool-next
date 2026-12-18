@@ -54,6 +54,7 @@ import socket
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
@@ -150,6 +151,12 @@ class _BackInSystem(Exception):
         self.connection = connection
 
 
+
+def layout_shape(layout: list[dict[str, Any]]) -> list[list[Any]]:
+    """Раскладка диска из образа для сверки: номер, начало, размер и раздел образа каждого раздела."""
+    return sorted([int(e.get("number") or 0), int(e.get("start") or 0), int(e.get("size") or 0), str(e.get("key") or "")]
+                  for e in layout)
+
 @dataclass(eq=False)
 class _Run:
     client_id: str
@@ -176,6 +183,8 @@ class _Run:
     on_finish: Callable[[dict[str, Any]], None] | None = None
     # Запуск ждёт release_deferred: консоль Recovery сначала получает ответ, потом канал занимает запуск.
     released: threading.Event = field(default_factory=threading.Event)
+    # Задание Recovery «диск из образа»: проверенное восстановление (_check_image_job).
+    restore: dict[str, Any] | None = None
 
 
 class PartitionService:
@@ -223,6 +232,11 @@ class PartitionService:
         # (recovery_status): раздел EFI с Recovery и можно ли ставить задание.
         self.jobs: Any = None
         self._recovery_targets: dict[str, dict[str, Any]] = {}
+        # Задания «диск из образа» (job_id -> файл образа, владелец, выбор диска, подтверждённая раскладка): образ
+        # передаёт ядро, когда Recovery задания попросит (запрос консоли job_restore). Только в памяти: путь к
+        # файлу ядро от хоста не принимает. Хосты, чей сеанс задания сейчас занимает такой перенос.
+        self._image_jobs: dict[str, dict[str, Any]] = {}
+        self._job_restoring: set[str] = set()
         self.job_poll = JOB_POLL
         self.system_check = RECOVERY_SYSTEM_CHECK
         self._job_collecting = threading.Lock()
@@ -320,10 +334,48 @@ class PartitionService:
         return ""
 
     def available_recovery(self, iid: str) -> Any:
-        """Вызывается под reservation_lock при резервировании хоста клонированием."""
-        if iid in self._busy or (self.jobs is not None and self.jobs.active(iid)):
+        """Вызывается под reservation_lock при резервировании хоста клонированием. Сеанс задания Recovery
+        занимает только перенос образа этого задания (job_restore)."""
+        if iid in self._busy or (self.jobs is not None and self.jobs.active(iid) and iid not in self._job_restoring):
             return None
         return self.agents.ready(iid)
+
+    def image_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            spec = self._image_jobs.get(job_id)
+            return dict(spec) if spec is not None else None
+
+    @contextmanager
+    def job_restore(self, iid: str):
+        """Перенос образа задания: на время запуска клонирования сеанс задания доступен ему."""
+        with self._lock:
+            self._job_restoring.add(iid)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._job_restoring.discard(iid)
+
+    def _check_image_job(self, iid: str, restore: Any, owner: Any) -> dict[str, Any]:
+        """Восстановление диска образа заданием Recovery: образ открывается от имени пользователя программы,
+        план строится без учёта подключённых разделов (offline: в Recovery ничего не подключено) и должен пройти.
+        Ответ - то, что задание передаст хосту и ядро сверит в Recovery: файл, выбор диска, раскладка."""
+        if self.clone is None:
+            raise Invalid("Клонирование недоступно")
+        if (not isinstance(restore, dict) or not isinstance(restore.get("image"), str) or not restore["image"].strip()
+                or not isinstance(restore.get("disk"), dict)):
+            raise Invalid("restore - объект {image: файл образа, disk: {image, target, align?, sizes?, skip?}}")
+        disk = self.clone._disk_choice({"disk": dict(restore["disk"], offline=True)})
+        summary = self.clone.open_image(restore["image"], owner)
+        plan = self.clone.plan({"source": summary["id"], "targets": [iid], "disk": disk})
+        item = plan["targets"][0]
+        info = item.get("disk") or {}
+        reason = info.get("reason") or item.get("reason")
+        if reason:
+            raise Invalid(reason)
+        disk.pop("offline", None)
+        return {"path": restore["image"], "name": str(summary.get("name") or ""), "owner": owner, "disk": disk,
+                "layout": layout_shape(info.get("layout") or []), "warnings": list(info.get("warnings") or [])}
 
     def busy(self, iid: str) -> bool:
         """Хост занят запуском редактора или в режиме обслуживания (клонирование его не берёт)."""
@@ -514,6 +566,16 @@ class PartitionService:
             if not checked["ok"]:
                 bad = next(item for item in checked["operations"] if item["error"])
                 raise Invalid("Операция %d: %s" % (bad["index"] + 1, bad["error"]))
+        elif action == "recovery_job" and body.get("restore") is not None:
+            if body.get("confirm") is not True:
+                raise Invalid("Задание нужно подтвердить")
+            inspect = self.inspection(iid)
+            if body.get("fingerprint") != model.fingerprint(inspect):
+                raise Stale("Разметка хоста обновилась: проверьте восстановление", [iid])
+            reason = self.job_reason(iid, inspect)
+            if reason:
+                raise Invalid(reason)
+            restore_spec = self._check_image_job(iid, body["restore"], owner)
         elif action == "recovery_job":
             operations = body.get("operations")
             if not isinstance(operations, list) or not operations:
@@ -611,6 +673,8 @@ class PartitionService:
             raise Busy("Нет связи с Recovery: ядро ждёт его ответа, Recovery подключится к ядру сам")
         run = _Run(client_id, run_id, iid, action, device, body)
         run.owner = owner
+        if action == "recovery_job" and body.get("restore") is not None:
+            run.restore = restore_spec
         run.on_finish = on_finish
         if not defer:
             run.released.set()
@@ -1466,17 +1530,38 @@ class PartitionService:
             raise RemoteError("На хосте идёт операция «Снимков ФС»")
         if busy.get("clone"):
             raise RemoteError("Хост занят другой операцией клонирования")
-        checked = model.simulate(fresh, run.body["operations"], offline=True, locked=[target["partuuid"]])
-        if not checked["ok"]:
-            bad = next(item for item in checked["operations"] if item["error"])
-            raise RemoteError("Операция %d: %s" % (bad["index"] + 1, bad["error"]))
-        texts = [str(step.get("text") or "") for step in checked["steps"]]
         job_id = "job-" + uuid.uuid4().hex[:16]
-        touched = model.touched_disks(fresh, run.body["operations"])
-        job = {"id": job_id, "version": 1, "ops": run.body["operations"], "total": len(texts), "texts": texts,
-               "fingerprint": model.offline_fingerprint(fresh, touched), "disks": model.job_disks(fresh, touched),
-               "esp": target["partuuid"], "host": run.device.name or run.device.host, "created": int(time.time()),
-               "lease_ttl": LEASE_TTL}
+        if run.restore is not None:
+            # Диск из образа: раскладка сверяется по свежему анализу, разметку и перенос выполняет ядро, когда
+            # Recovery задания попросит образ (запрос консоли job_restore).
+            self.inspected(run.iid, fresh)
+            spec = self._check_image_job(run.iid, {"image": run.restore["path"], "disk": run.restore["disk"]},
+                                         run.owner)
+            if spec["layout"] != run.restore["layout"]:
+                raise Stale("Разметка хоста изменилась после проверки: откройте восстановление заново", [run.iid])
+            disk_path = spec["disk"]["target"]
+            texts = ["Восстановление диска %s из образа %s" % (disk_path, spec["name"] or run.restore["path"])]
+            touched = {disk_path}
+            job = {"id": job_id, "version": 1, "kind": "image", "ops": [], "total": 1, "texts": texts,
+                   "restore": {"target": disk_path, "image": spec["name"]}}
+            on_disk = any(part.get("partuuid") == target["partuuid"] for disk in fresh.get("disks") or []
+                          if disk.get("path") == disk_path for part in disk.get("partitions") or [])
+            if on_disk:
+                self._note(run, result, "DNO Recovery стоит на восстанавливаемом диске: задание выполнится из памяти, "
+                                        "но после восстановления Recovery на хосте не останется")
+            with self._lock:
+                self._image_jobs[job_id] = dict(spec, iid=run.iid)
+        else:
+            checked = model.simulate(fresh, run.body["operations"], offline=True, locked=[target["partuuid"]])
+            if not checked["ok"]:
+                bad = next(item for item in checked["operations"] if item["error"])
+                raise RemoteError("Операция %d: %s" % (bad["index"] + 1, bad["error"]))
+            texts = [str(step.get("text") or "") for step in checked["steps"]]
+            touched = model.touched_disks(fresh, run.body["operations"])
+            job = {"id": job_id, "version": 1, "ops": run.body["operations"], "total": len(texts), "texts": texts}
+        job.update(fingerprint=model.offline_fingerprint(fresh, touched), disks=model.job_disks(fresh, touched),
+                   esp=target["partuuid"], host=run.device.name or run.device.host, created=int(time.time()),
+                   lease_ttl=LEASE_TTL)
         identity = fresh.get("identity") or {}
         author = str(getattr(run.owner, "name", "") or getattr(run.owner, "user", "") or "")
         self.jobs.create(job_id, run.iid, texts, author=author, boot_before=str(fresh.get("boot_id") or ""),
@@ -1510,8 +1595,12 @@ class PartitionService:
         self.agents.update(session, state="rebooting", phase="Хост перезагружается в DNO Recovery для задания")
         connection.close()
         result["job"] = job_id
-        result["notes"].append("Задание передано хосту (операций: %d). Хост перезагружается в DNO Recovery, выполнит "
-                               "задание и вернётся в систему" % len(texts))
+        if run.restore is not None:
+            result["notes"].append("Задание передано хосту. Хост перезагружается в DNO Recovery, получит образ с "
+                                   "сервера, восстановит диск и вернётся в систему")
+        else:
+            result["notes"].append("Задание передано хосту (операций: %d). Хост перезагружается в DNO Recovery, "
+                                   "выполнит задание и вернётся в систему" % len(texts))
         self._start_monitor(session, job_id)
 
     def _job_link(self, iid: str, host: str, peer: str = "") -> RecoveryLink:
@@ -1614,6 +1703,8 @@ class PartitionService:
                            "error": "DNO Recovery загружен без задания"}
             self._recovery_ready(session)
             return True, remote_next
+        # Задание «диск из образа» просит образ запросом консоли (job_restore).
+        self.console.handle(session, status)
         steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
         self.jobs.set_steps(job_id, {index: (str(item[0]), str(item[1]) if len(item) > 1 else "")
                                      for index, item in enumerate(steps) if isinstance(item, list) and item})
@@ -1648,6 +1739,9 @@ class PartitionService:
             return True, remote_next
         phase = ("Проверка разметки перед заданием" if state == "checking" else
                  "Задание: шаг %d из %d%s" % (job.get("step", 0) + 1, total, ": " + job["text"] if job.get("text") else ""))
+        if self.console.busy(session.iid):
+            # Перенос образа задания: фазу ведёт ход клонирования.
+            phase = session.phase
         self.agents.update(session, state="ready", address=session.link.peer, since=session.since or time.time(),
                            phase=phase)
         return False, remote_next
@@ -1707,6 +1801,10 @@ class PartitionService:
                 error = str(outcome.get("error") or "")
                 self.jobs.update(job_id, state=state, error=error,
                                  failed_step=outcome.get("failed_step", -1) if state == "failed" else -1)
+            elif record.get("state") == "done":
+                # Recovery сообщил ядру, что задание выполнено, а итога на разделе EFI нет: раздел EFI заменён
+                # восстановленным диском (задание «диск из образа»).
+                state, error = "done", ""
             elif replaced:
                 state, error = "interrupted", ("Система на диске хоста заменена (другой machine-id: восстановление "
                                                "образа или переустановка), итога задания на хосте нет")

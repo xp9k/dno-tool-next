@@ -24,6 +24,9 @@
 - save {keys, disks, name} - образ дисков этого хоста в хранилище: `disks` - диски целиком, `keys` - отдельные
   разделы других дисков, `name` - имя файла без расширения (пусто - имя хоста, диски и время); ответы как у
   restore (`accepted` с объёмом данных и именем файла, затем `<id>:done`).
+- job_restore {job, target} - задание «диск из образа» (исполнитель задания Recovery): файл образа и выбор диска
+  ядро берёт из своего задания (от хоста - только номер задания и путь диска в этой загрузке), строит план по
+  свежему анализу и сверяет раскладку с подтверждённой в программе; ответы как у restore.
 Прежняя консоль присылает один раздел (`key`, `choice`) и читает поля первой строки плана в корне ответа.
 Ход восстановления виден окнам в фазе сеанса (событие partitions.agent).
 """
@@ -46,7 +49,7 @@ from protocol.recovery import IMAGE_MODE
 
 log = logging.getLogger(__name__)
 
-KINDS = ("catalog", "plan", "restore", "save", "iso_catalog", "install")
+KINDS = ("catalog", "plan", "restore", "save", "iso_catalog", "install", "job_restore")
 # Запросы без хранилища образов .dnoimg и клонирования.
 ISO_KINDS = ("iso_catalog", "install")
 CATALOG_MAX = 300
@@ -97,7 +100,7 @@ class ConsoleRequests:
                 self._install(session, request)
                 return
             reply.update({"catalog": self._catalog, "plan": self._plan, "restore": self._restore, "save": self._save,
-                          "iso_catalog": self._iso_catalog}[kind](session, request))
+                          "iso_catalog": self._iso_catalog, "job_restore": self._job_restore}[kind](session, request))
         except Exception as error:  # noqa: BLE001 - ошибка уходит в консоль хоста
             if not isinstance(error, (CoreError, RemoteError, ValueError)):
                 log.exception("Запрос консоли Recovery")
@@ -263,6 +266,42 @@ class ConsoleRequests:
                             "confirm": True, "plan_hash": plan["plan_hash"]}}
         run_id = self._start(session, request, body, _Progress(self, session, str(request["id"]), summary["name"]))
         return {"accepted": True, "run_id": run_id, "total": plan["total"]}
+
+    def _job_restore(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
+        """Перенос образа задания Recovery «диск из образа»: план по свежей разметке, сверка раскладки, запуск."""
+        from core.hosts.partitions.service import layout_shape
+
+        job_id = str(request.get("job") or "")
+        spec = self._service.image_job(job_id)
+        if spec is None or spec["iid"] != session.iid or (session.job or {}).get("id") != job_id:
+            raise Invalid("Сервер не знает это задание восстановления (сервер перезапускался после передачи "
+                          "задания): образ не передан, восстановите диск заново")
+        target = request.get("target")
+        if not isinstance(target, str) or not target.startswith("/dev/"):
+            raise Invalid("Неверный диск задания")
+        data = session.link.inspect(session.boot_id)
+        self._service.remember(session.iid, data)
+        self._service.inspected(session.iid, data)
+        summary = self._service.clone.open_image(spec["path"], spec["owner"])
+        disk = dict(spec["disk"], target=target)
+        plan = self._service.clone.plan({"source": summary["id"], "targets": [session.iid], "disk": disk})
+        item = plan["targets"][0]
+        info = item.get("disk") or {}
+        reason = info.get("reason") or item.get("reason")
+        if reason:
+            raise Invalid(reason)
+        if layout_shape(info.get("layout") or []) != spec["layout"]:
+            raise Invalid("Разметка диска в DNO Recovery не совпадает с подтверждённой в программе: восстановление "
+                          "не выполнялось")
+        body = {"action": "clone", "source": summary["id"], "targets": [session.iid], "disk": disk,
+                "options": {"transport": "relay", "parallel": 1, "compression": "auto", "screen": False,
+                            "confirm": True, "plan_hash": plan["plan_hash"]}}
+        total = sum(int((part.get("stream") or {}).get("bytes") or 0)
+                    for image in summary["inspect"]["disks"] if image["path"] == disk["image"]
+                    for part in image["partitions"] if part["key"] not in disk.get("skip", ()))
+        with self._service.job_restore(session.iid):
+            run_id = self._start(session, request, body, _Progress(self, session, str(request["id"]), summary["name"]))
+        return {"accepted": True, "run_id": run_id, "total": total}
 
     def _restore(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
         iid = session.iid

@@ -1,5 +1,9 @@
 """Задание DNO Recovery: очередь редактора разделов с раздела EFI, выполняется без связи с сервером.
 
+Задание «диск из образа» (kind image) - наоборот, со связью: проверив диск, Recovery просит сервер
+восстановить его (запрос консоли job_restore: образ лежит на сервере), ждёт итога и так же возвращается в
+систему или остаётся оператору.
+
 Порядок: блокировка дисков (lease), свежая разметка, сопоставление дисков по признакам (номера устройств
 в Recovery могут отличаться), проверка отпечатка и очереди (model.simulate offline), пробный прогон,
 выполнение с отметками шагов. Ход и журнал задания - EFI/DNO/job.log, итог - EFI/DNO/job.result.json
@@ -33,6 +37,9 @@ lines: list[str] = []
 LINES_LIMIT = 5000
 _lock = threading.Lock()
 _cfg: dict[str, Any] = {}
+# Задание «диск из образа»: ожидание связи с сервером и итога переноса.
+CONNECT_WAIT = 20 * 60
+RESTORE_WAIT = 24 * 3600
 
 
 class JobError(Exception):
@@ -113,6 +120,8 @@ def run(cfg: dict[str, Any]) -> bool:
         lines.clear()
     if _hook not in journal.hooks:
         journal.hooks.append(_hook)
+    if job.get("kind") == "image":
+        return _run_image(job, texts)
     record("Задание %s, хост %s, операций: %d" % (state["id"], job.get("host") or "?", len(texts)))
     for number, text in enumerate(texts):
         record(f"  {number + 1}. {text}")
@@ -164,6 +173,56 @@ def run(cfg: dict[str, Any]) -> bool:
                 host.unlease(op)
             except Exception:  # noqa: BLE001
                 pass
+        _flush(final=True)
+
+
+def _run_image(job: dict[str, Any], texts: list[str]) -> bool:
+    """Диск из образа: проверка диска задания, запрос переноса серверу, ожидание итога."""
+    import agent
+
+    record("Задание %s, хост %s: %s" % (state["id"], job.get("host") or "?", texts[0] if texts else "образ"))
+    try:
+        record("Проверка разметки перед заданием")
+        fresh = host.inspect()
+        try:
+            mapping = model.path_map(job.get("disks") or [], fresh)
+        except model.ModelError as error:
+            raise JobError(f"Диски хоста не совпадают с заданием: {error}") from None
+        if model.offline_fingerprint(fresh, {mapping[d["path"]] for d in job.get("disks") or []}) != job.get("fingerprint"):
+            raise JobError("Разметка изменилась после планирования задания: задание не выполнялось")
+        target = mapping.get(str((job.get("restore") or {}).get("target") or ""))
+        if not target:
+            raise JobError("Диска задания нет на хосте: задание не выполнялось")
+        _update(state="running")
+        _mark(0, "running", texts[0] if texts else "")
+        record("Ожидание связи с сервером")
+        deadline = time.monotonic() + CONNECT_WAIT
+        while not agent.connected.wait(2):
+            if time.monotonic() > deadline:
+                raise JobError("Нет связи с сервером: образ не получен")
+        try:
+            reply = agent.ask_core("job_restore", {"job": state["id"], "target": target}, timeout=600)
+            record("Сервер начал восстановление диска %s" % target)
+            done = agent.wait_reply(reply["id"] + ":done", time.monotonic() + RESTORE_WAIT)
+        except ValueError as error:
+            raise JobError(str(error)) from None
+        for warning in done.get("warnings") or []:
+            record(str(warning))
+        if not done.get("ok"):
+            raise JobError(str(done.get("error") or "Восстановление не выполнено"))
+        _mark(0, "done")
+        _update(state="done", step=0, text="")
+        record("Задание выполнено")
+        return True
+    except Exception as error:  # noqa: BLE001 - причина - в итог задания
+        reason = str(error) if isinstance(error, (JobError, host.OpError, ValueError)) else \
+            f"{type(error).__name__}: {error}"
+        if state.get("step", -1) == 0:
+            _mark(0, "failed", reason)
+        _update(state="failed", error=reason)
+        record("Задание не выполнено: " + reason)
+        return False
+    finally:
         _flush(final=True)
 
 
