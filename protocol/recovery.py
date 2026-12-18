@@ -8,6 +8,13 @@ IMAGE_MODE = "recovery"
 ISO_PERCENT = "percent"
 SCREEN_PORT = 8811
 SCREEN_SOURCE = "recovery"
+# Вид загрузки DNO Recovery (поле boot сеанса): вручную, оператором, для задания.
+BOOT_KINDS = ("manual", "operator", "job")
+# Состояния записи задания (GET /partitions/jobs, событие partitions.job): идущие и итоговые.
+JOB_ACTIVE = ("scheduled", "rebooting", "running")
+JOB_FINAL = ("done", "failed", "interrupted", "expired", "cancelled")
+# Ход задания в самом Recovery (поле job сеанса) ещё и checking: проверка разметки перед шагами.
+JOB_LIVE = ("checking", "running", "done", "failed")
 
 
 class RecoveryTarget(BaseModel):
@@ -42,3 +49,33 @@ class RecoveryRequest(BaseModel):
     path: str | None = None
     esp_partuuid: str | None = Field(default=None, min_length=1, max_length=64)
     boot_only: bool = False
+
+
+class RecoveryJobStep(BaseModel):
+    """Шаг задания DNO Recovery: операция очереди редактора разделов."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    index: int
+    text: str
+    state: Literal["pending", "running", "done", "failed"]
+    error: str
+
+
+class RecoveryJob(BaseModel):
+    """Запись задания DNO Recovery (GET /partitions/jobs, событие partitions.job)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str
+    iid: str
+    created: float
+    author: str
+    state: Literal["scheduled", "rebooting", "running", "done", "failed", "interrupted", "expired", "cancelled"]
+    total: int
+    step: int
+    failed_step: int
+    error: str
+    finished: float | None
+    acknowledged: bool
+    boot_before: str
+    machine_id: str
+    steps: list[RecoveryJobStep] = []

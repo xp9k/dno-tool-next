@@ -3,6 +3,7 @@
 #include "ui/main/hostinfo.h"
 #include "ui/common/icons.h"
 #include "ui/common/naturalsort.h"
+#include "ui/common/recoverystate.h"
 #include "ui/main/thumbnails.h"
 #include "ui/main/toolbars.h"
 
@@ -29,6 +30,8 @@ namespace {
 
 // Отметка записи перед подписью: запись (на хосте или трансляции на этот компьютер).
 const QColor RecordingColor(220, 32, 32);
+// Отметка неудачного задания DNO Recovery.
+const QColor RecoveryProblemColor(230, 140, 0);
 
 // Плитка фиксированного размера: размер элемента - ячейка сетки, иначе длинная подпись
 // растягивала бы плитку, а текст сдвигался бы относительно значка.
@@ -49,14 +52,33 @@ public:
     // остальной текст - как у стиля (перенос по словам, многоточие в последней строке, выравнивание).
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
     {
-        const QString mark = QString::fromUtf8(hostinfo::RecordingMark);
         QStyleOptionViewItem opt(option);
         initStyleOption(&opt, index);
+        // Отметки в начале подписи: запись (круг), затем DNO Recovery (ромб).
+        struct Mark {
+            QString text;
+            bool diamond;
+            QColor fill;  // пустой - цвет текста
+        };
+        QList<Mark> marks;
+        QString rest = opt.text;
         const int kind = index.data(DeviceListView::RecordingRole).toInt();
-        if (kind == int(hostinfo::Recording::None) || !opt.text.startsWith(mark)) {
+        const QString recordingMark = QString::fromUtf8(hostinfo::RecordingMark);
+        if (kind != int(hostinfo::Recording::None) && rest.startsWith(recordingMark)) {
+            marks.append({recordingMark, false, kind == int(hostinfo::Recording::Record) ? RecordingColor : QColor()});
+            rest = rest.mid(recordingMark.size());
+        }
+        const int recovery = index.data(DeviceListView::RecoveryRole).toInt();
+        const QString recoveryMark = QString::fromUtf8(hostinfo::RecoveryMark);
+        if (recovery != int(recoverystate::Mark::None) && rest.startsWith(recoveryMark))
+            marks.append({recoveryMark, true, recovery == int(recoverystate::Mark::Problem) ? RecoveryProblemColor : QColor()});
+        if (marks.isEmpty()) {
             QStyledItemDelegate::paint(painter, option, index);
             return;
         }
+        QString prefix;
+        for (const Mark &item : std::as_const(marks))
+            prefix += item.text;
         const QWidget *widget = opt.widget;
         QStyle *style = widget ? widget->style() : QApplication::style();
         const QString text = opt.text;
@@ -109,7 +131,6 @@ public:
                                                                                 : QPalette::Normal;
         const QColor color = opt.palette.color(group, (opt.state & QStyle::State_Selected) ? QPalette::HighlightedText
                                                                                          : QPalette::Text);
-        const QString dot = mark.left(1);
         painter->save();
         painter->setFont(opt.font);
         for (int i = 0; i < lines.size(); ++i) {
@@ -121,16 +142,28 @@ public:
             else if (opt.displayAlignment & Qt::AlignRight)
                 x += area.width() - width;
             const QPointF base(x, y + metrics.ascent());
-            if (i == 0 && part.startsWith(dot)) {
-                const qreal advance = metrics.horizontalAdvance(dot);
+            if (i == 0 && part.startsWith(prefix)) {
+                // Знаки отметок шрифт ставит у базовой линии: фигуры рисуются по середине заглавных букв.
+                qreal left = x;
                 const qreal side = std::max(4.0, metrics.capHeight() * 0.62);
-                const QPointF center(x + advance / 2, base.y() - metrics.capHeight() / 2);
                 painter->setRenderHint(QPainter::Antialiasing);
-                painter->setPen(Qt::NoPen);
-                painter->setBrush(kind == int(hostinfo::Recording::Record) ? RecordingColor : color);
-                painter->drawEllipse(center, side / 2, side / 2);
+                for (const Mark &item : std::as_const(marks)) {
+                    const qreal advance = metrics.horizontalAdvance(item.text.left(1));
+                    const QPointF center(left + advance / 2, base.y() - metrics.capHeight() / 2);
+                    painter->setPen(Qt::NoPen);
+                    painter->setBrush(item.fill.isValid() ? item.fill : color);
+                    if (item.diamond) {
+                        const qreal r = side * 0.62;
+                        const QPointF points[4] = {center + QPointF(0, -r), center + QPointF(r, 0), center + QPointF(0, r),
+                                                   center + QPointF(-r, 0)};
+                        painter->drawPolygon(points, 4);
+                    } else {
+                        painter->drawEllipse(center, side / 2, side / 2);
+                    }
+                    left += metrics.horizontalAdvance(item.text);
+                }
                 painter->setPen(color);
-                painter->drawText(base + QPointF(advance, 0), part.mid(dot.size()));
+                painter->drawText(QPointF(left, base.y()), part.mid(prefix.size()));
             } else {
                 painter->setPen(color);
                 painter->drawText(base, part);
@@ -388,8 +421,11 @@ QString DeviceListView::captionFor(const QString &iid) const
                                                m_info && m_info->fetching(iid), m_userMode);
     // Хост записывается или транслирует: отметка перед подписью при любом наборе полей
     // (запись - красная, её рисует делегат плитки).
-    const QString mark = recordingMark(iid) != hostinfo::Recording::None ? QString::fromUtf8(hostinfo::RecordingMark)
-                                                                         : QString();
+    QString mark = recordingMark(iid) != hostinfo::Recording::None ? QString::fromUtf8(hostinfo::RecordingMark)
+                                                                   : QString();
+    // Хост в DNO Recovery или с заданием Recovery: ромб после отметки записи.
+    if (recoveryMark(iid) != int(recoverystate::Mark::None))
+        mark += QString::fromUtf8(hostinfo::RecoveryMark);
     if (!text.isEmpty())
         return mark + text;
     // Пустые имя и адрес: адрес; пустые сведения (хост не в сети) - пустая подпись.
@@ -440,6 +476,23 @@ void DeviceListView::onHostInfoUpdated(const QString &iid)
         if (!hovered.isEmpty() && iids.contains(hovered))
             QToolTip::showText(QCursor::pos(), toolTipFor(hovered), s.view);
     }
+}
+
+int DeviceListView::recoveryMark(const QString &iid) const
+{
+    if (!m_info)
+        return int(recoverystate::Mark::None);
+    return int(recoverystate::mark(m_info->recoveryAgent(iid), m_info->recoveryJob(iid)));
+}
+
+void DeviceListView::setMarkRoles(QStandardItem *item, const QString &iid) const
+{
+    const int recording = int(recordingMark(iid));
+    if (item->data(RecordingRole).toInt() != recording || !item->data(RecordingRole).isValid())
+        item->setData(recording, RecordingRole);
+    const int recovery = recoveryMark(iid);
+    if (item->data(RecoveryRole).toInt() != recovery || !item->data(RecoveryRole).isValid())
+        item->setData(recovery, RecoveryRole);
 }
 
 hostinfo::Recording DeviceListView::recordingMark(const QString &iid) const
@@ -514,7 +567,7 @@ void DeviceListView::setHosts(const QList<CheckedHost> &hosts)
         for (const CheckedHost &host : std::as_const(hostsInSection)) {
             m_hostData.insert(host.iid, host.host);
             auto *item = new QStandardItem(iconFor(host.iid), captionFor(host.iid));
-            item->setData(int(recordingMark(host.iid)), RecordingRole);
+            setMarkRoles(item, host.iid);
             item->setData(host.iid, IidRole);
             item->setData(m_statuses.value(host.iid, false), OnlineRole);
             item->setToolTip(toolTipFor(host.iid));
@@ -557,7 +610,7 @@ void DeviceListView::setStatuses(const QHash<QString, bool> &statuses)
                 item->setData(online, OnlineRole);
                 // Сведения в подписи и подсказке есть только у хоста в сети.
                 item->setText(captionFor(iid));
-                item->setData(int(recordingMark(iid)), RecordingRole);
+                setMarkRoles(item, iid);
                 item->setToolTip(toolTipFor(iid));
                 item->setData(state, Qt::UserRole + 50);
             }
@@ -671,11 +724,17 @@ QString DeviceListView::toolTipFor(const QString &iid) const
                                                m_statuses.value(iid, false), m_info ? m_info->info(iid) : QJsonObject(),
                                                m_info && m_info->fetching(iid),
                                                m_info ? m_info->localRecording(iid) : QJsonObject());
-    // Ошибка источника дописывается к обычной подсказке хоста.
+    // Состояние DNO Recovery и ошибка источника дописываются к обычной подсказке хоста.
+    QString text = base;
+    if (m_info) {
+        const QString recovery = recoverystate::stateText(m_info->recoveryAgent(iid), m_info->recoveryJob(iid));
+        if (!recovery.isEmpty())
+            text += QLatin1Char('\n') + recovery;
+    }
     const auto thumb = m_thumbnails.constFind(iid);
     if (!m_thumbnailMode || thumb == m_thumbnails.cend() || thumb->error.isEmpty())
-        return base;
-    return base + QLatin1Char('\n') + thumb->error;
+        return text;
+    return text + QLatin1Char('\n') + thumb->error;
 }
 
 void DeviceListView::updateItem(const QString &iid)
@@ -685,9 +744,7 @@ void DeviceListView::updateItem(const QString &iid)
         const QString caption = captionFor(iid);
         if (item->text() != caption)
             item->setText(caption);
-        const int mark = int(recordingMark(iid));
-        if (item->data(RecordingRole).toInt() != mark)
-            item->setData(mark, RecordingRole);
+        setMarkRoles(item, iid);
         item->setToolTip(toolTipFor(iid));
     }
 }

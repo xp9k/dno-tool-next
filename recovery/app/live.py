@@ -61,7 +61,7 @@ def launch(args: str, lang: str = "ru_RU") -> None:
               "--append=" + ARGS + " " + lang_args(lang) + " " + args])
 
     def enter() -> None:
-        time.sleep(3)
+        agent.announce_leaving("iso", 3)
         os.sync()
         try:
             subprocess.run(["kexec", "-e"], check=True)

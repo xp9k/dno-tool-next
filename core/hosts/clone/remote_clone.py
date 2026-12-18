@@ -1198,7 +1198,25 @@ def inspect():
         "offline": offline_support(),
         "agent": agent_status()["agent"],
         "agent_support": agent_support({}),
+        "identity": host_identity(),
     }
+
+
+def host_identity(root=""):
+    """Признаки машины, по которым ядро узнаёт её и в DNO Recovery: DMI product_uuid, machine-id системы
+    (root - подключённый корень системы) и MAC сетевых карт."""
+    macs = []
+    if os.path.isdir("/sys/class/net"):
+        for name in sorted(os.listdir("/sys/class/net")):
+            base = posixpath.join("/sys/class/net", name)
+            mac = read_text(posixpath.join(base, "address")).strip().lower()
+            if os.path.exists(posixpath.join(base, "device")) and mac and mac != "00:00:00:00:00:00" and mac not in macs:
+                macs.append(mac)
+    product = read_text("/sys/class/dmi/id/product_uuid").strip().lower()
+    if product in ("", "00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"):
+        product = ""
+    return {"product_uuid": product, "machine_id": read_text(posixpath.join(root or "/", "etc/machine-id")).strip(),
+            "macs": macs}
 
 
 # --- Замок хоста ------------------------------------------------------------------------------
@@ -6694,7 +6712,9 @@ def agent_leave():
 
 def agent_status():
     mark = (read_json(AGENT_MARK) or None) if os.path.exists(AGENT_MARK) else None
-    return {"agent": mark, "boot_id": boot_id(), "machine_id": read_text("/etc/machine-id").strip()}
+    # identity: по железу ядро узнаёт хост и после замены системы (образ, переустановка: другой machine-id).
+    return {"agent": mark, "boot_id": boot_id(), "machine_id": read_text("/etc/machine-id").strip(),
+            "identity": host_identity()}
 
 
 def agent_crash():
@@ -7665,6 +7685,50 @@ def recovery_store(folder, params, stream):
             os.unlink(tmp)
 
 
+def dhcp_client_id(dev, mac, root="/"):
+    """Идентификатор клиента DHCP (опция 61), с которым система получает адрес: hex без разделителей, "none" -
+    система его не отправляет, "" - не известно. Recovery отправляет тот же: сервер DHCP различает клиентов по
+    нему, и с другим идентификатором Recovery получал бы новый адрес."""
+    import glob
+
+    def newest(pattern):
+        files = glob.glob(os.path.join(root, pattern))
+        return max(files, key=os.path.getmtime) if files else ""
+
+    def hex_id(text):
+        text = text.strip().strip('"').lower()
+        if text in ("hardware", "mac", "perm-mac"):
+            return "01" + mac.replace(":", "").lower() if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac.lower()) \
+                else ""
+        parts = text.split(":")
+        if len(parts) >= 2 and all(re.fullmatch(r"[0-9a-f]{1,2}", part) for part in parts):
+            return "".join(part.zfill(2) for part in parts)
+        return ""
+
+    nm = "var/lib/NetworkManager"
+    if newest(os.path.join(nm, "dhclient-*%s.lease" % dev)):
+        # dhclient (так NetworkManager настроен в МОС): идентификатор только из явного send.
+        for path in (os.path.join(root, nm, "dhclient-%s.conf" % dev), os.path.join(root, "etc/dhcp/dhclient.conf"),
+                     os.path.join(root, "etc/dhcp/dhclient-%s.conf" % dev)):
+            found = re.search(r"(?m)^\s*send\s+dhcp-client-identifier\s+(?:=\s*)?([^;]+);", read_text(path))
+            if found:
+                return hex_id(found.group(1))
+        return "none"
+    lease = newest(os.path.join(nm, "internal-*-%s.lease" % dev))
+    if lease:
+        # Встроенный клиент NetworkManager: по умолчанию 01 и MAC, иначе ipv4.dhcp-client-id подключения.
+        uuid = os.path.basename(lease)[len("internal-"):-len("-%s.lease" % dev)]
+        value = ""
+        if which("nmcli"):
+            reply = run(["nmcli", "-g", "ipv4.dhcp-client-id", "connection", "show", uuid], timeout=10, check=False)
+            value = reply.stdout.strip() if not reply.returncode else ""
+        return hex_id(value or "mac")
+    index = read_text(os.path.join(root, "sys/class/net/%s/ifindex" % dev)).strip()
+    found = re.search(r"(?m)^CLIENTID=([0-9A-Fa-f]+)\s*$", read_text(os.path.join(root, "run/systemd/netif/leases", index))) \
+        if index else None
+    return found.group(1).lower() if found else ""
+
+
 def recovery_network(peer):
     """Снимок провода до перезагрузки. У маршрута к ядру и маршрута по умолчанию шлюзы могут отличаться."""
     import ipaddress
@@ -7686,6 +7750,8 @@ def recovery_network(peer):
     addresses = ip_json(["addr", "show", "dev", dev])
     item = next((a for link in addresses for a in link.get("addr_info", []) if a.get("local") == net["address"]), {})
     net["dhcp"] = bool(item.get("dynamic") or item.get("protocol") == "dhcp")
+    if net["dhcp"]:
+        net["client_id"] = dhcp_client_id(dev, net.get("cloned_mac") or net.get("mac") or "")
     servers = re.findall(r"(?m)^\s*nameserver\s+([0-9.]+)", read_text("/etc/resolv.conf"))
     if which("nmcli"):
         reply = run(["nmcli", "-g", "IP4.DNS", "device", "show", dev], timeout=10, check=False)
@@ -7732,13 +7798,25 @@ def read_recovery_conf(path):
         if net:
             net.update(peer=peer, dhcp=doc.getboolean("network", "dhcp"), dns=net.get("dns", "").split(),
                        prefix=doc.getint("network", "prefix"))
+            if not re.fullmatch(r"|none|(?:[0-9a-f]{2}){2,64}", net.get("client_id", "")):
+                raise ValueError("Неверный идентификатор клиента DHCP")
         password = doc.get("console", "password", fallback="").strip()
         if len(password) > 512:
             raise ValueError("Неверный пароль консоли")
-        return dict(peer=peer, port=port, public_key_cert=cert, network=net, password=password,
-                    root=dict(doc["root"]) if doc.has_section("root") else {},
-                    expires=doc.getint("session", "expires", fallback=0),
-                    rtc=doc.getint("session", "rtc", fallback=0))
+        mode = doc.get("session", "mode", fallback="").strip()
+        job = doc.get("session", "job", fallback="").strip()
+        if mode not in ("", "operator", "job") or (job and not re.match(r"^[0-9A-Za-z_-]{1,64}$", job)):
+            raise ValueError("Неверный раздел [session]")
+        result = dict(peer=peer, port=port, public_key_cert=cert, network=net, password=password,
+                      root=dict(doc["root"]) if doc.has_section("root") else {},
+                      expires=doc.getint("session", "expires", fallback=0),
+                      rtc=doc.getint("session", "rtc", fallback=0))
+        # Вид загрузки и задание - только у загрузки оператора по BootNext (старый профиль их не знает).
+        if mode:
+            result["mode"] = mode
+        if job:
+            result["job"] = job
+        return result
     except (OSError, ValueError, KeyError, configparser.Error) as error:
         raise OpError("Не удалось прочитать recovery.conf: " + str(error)) from error
 
@@ -7752,7 +7830,7 @@ def write_recovery_conf(path, cfg):
     net = cfg.get("network")
     if net:
         doc["network"] = {key: str(net[key]) for key in ("dev", "mac", "cloned_mac", "dhcp", "address",
-                                                         "prefix", "gateway", "via") if key in net}
+                                                         "prefix", "gateway", "via", "client_id") if key in net}
         doc["network"]["dns"] = " ".join(net["dns"])
     if cfg.get("root"):
         doc["root"] = cfg["root"]
@@ -7762,6 +7840,12 @@ def write_recovery_conf(path, cfg):
         doc["session"] = {"expires": str(cfg["expires"])}
         if cfg.get("rtc"):
             doc["session"]["rtc"] = str(cfg["rtc"])
+        # Вид однократного входа: operator - сеанс оператора, job - задание (job - его номер).
+        # Recovery прежней сборки этих ключей не читает и открывает сеанс оператора.
+        if cfg.get("mode"):
+            doc["session"]["mode"] = cfg["mode"]
+        if cfg.get("job"):
+            doc["session"]["job"] = cfg["job"]
     tmp = "%s.%d.tmp" % (path, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as file:
@@ -7805,8 +7889,9 @@ def rtc_seconds():
         return 0
 
 
-def recovery_config(params, automatic=False):
-    """Профиль хоста и открытая часть ключа оператора. Временный вход разрешает только BootNext."""
+def recovery_config(params, automatic=False, window=600):
+    """Профиль хоста и открытая часть ключа оператора. Временный вход разрешает только BootNext;
+    window - срок однократного входа (с), у задания он дольше: выключение системы бывает долгим."""
     cfg = dict(peer=params["peer"], port=params["port"], public_key_cert=params["public_key_cert"],
                password=params.get("password", ""), root=agent_root_info())
     try:
@@ -7817,7 +7902,7 @@ def recovery_config(params, automatic=False):
         return cfg, "Настройте сеть через F2: " + str(error)
     net = cfg["network"]
     if automatic:
-        cfg["expires"] = int(time.time()) + 600
+        cfg["expires"] = int(time.time()) + window
         cfg["rtc"] = rtc_seconds()
     return cfg, ("Ethernet: DHCP" if net["dhcp"] else
                  "Ethernet: %s/%s, шлюз %s" % (net["address"], net["prefix"], net["gateway"] or "-"))
@@ -7961,9 +8046,13 @@ def recovery(params):
         for entry in entries:
             efi_bootmgr(["-b", entry["num"], "-B"])
         for path in (config, config + ".previous", config + ".new", posixpath.join(folder, "once.json"),
-                     posixpath.join(folder, "network.json"), target, target + ".previous", manifest):
+                     posixpath.join(folder, "network.json"), target, target + ".previous", manifest) + tuple(
+                         posixpath.join(folder, name) for name in JOB_FILES):
             if os.path.isfile(path):
                 os.unlink(path)
+        logs = posixpath.join(folder, RECOVERY_LOGS)
+        if os.path.isdir(logs):
+            shutil.rmtree(logs)
         if not os.listdir(folder):
             os.rmdir(folder)
         return {"notes": ["Recovery удалён"]}
@@ -7980,7 +8069,66 @@ def recovery(params):
         meta.update(sha256=meta.pop("previous"))
         write_json(manifest, meta)
         return {"notes": ["Предыдущая версия восстановлена"]}
-    if action == "boot":
+    if action in ("job_result", "job_clear", "logs"):
+        return recovery_job_files(action, folder, params)
+    if action in ("boot", "job"):
+        return recovery_boot(action, params, info, folder, config, manifest, target, entries, meta, secure)
+    raise OpError("Неизвестное действие Recovery")
+
+
+# Файлы задания DNO Recovery в EFI/DNO: job.json - задание до загрузки Recovery, job.running.json - Recovery
+# взял его (при загрузке, до выполнения: задание выполняется не больше одного раза), job.expired.json -
+# Recovery загрузился позже срока и задание не выполнял, job.log - журнал хода, job.result.json - итог.
+JOB_FILES = ("job.json", "job.running.json", "job.expired.json", "job.log", "job.result.json")
+# Журналы сеансов Recovery на разделе EFI (каждая загрузка - файл).
+RECOVERY_LOGS = "logs"
+JOB_MAX = 4 * MIB
+
+
+def recovery_job_files(action, folder, params):
+    """Итог задания, его уборка и журналы сеансов Recovery на разделе EFI."""
+    if action == "logs":
+        logs = posixpath.join(folder, RECOVERY_LOGS)
+        names = sorted((n for n in os.listdir(logs) if n.endswith(".log")), reverse=True) if os.path.isdir(logs) else []
+        name = str(params.get("name") or "")
+        if name:
+            if name not in names:
+                raise OpError("Нет журнала %s" % name)
+            with open(posixpath.join(logs, name), "rb") as handle:
+                return {"name": name, "text": handle.read(2 * MIB).decode("utf-8", "replace")}
+        return {"items": [{"name": n, "size": os.path.getsize(posixpath.join(logs, n)),
+                           "mtime": int(os.path.getmtime(posixpath.join(logs, n)))} for n in names]}
+    job = str(params.get("job") or "")
+    if not re.match(r"^[0-9A-Za-z_-]{1,64}$", job):
+        raise OpError("Неверный номер задания")
+    found = {}
+    for name in JOB_FILES:
+        path = posixpath.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        if name == "job.log":
+            with open(path, "rb") as handle:
+                found[name] = handle.read(2 * MIB).decode("utf-8", "replace")
+        else:
+            found[name] = read_json(path) or {}
+    ids = {str((found.get(n) or {}).get("id") or "") for n in JOB_FILES if n != "job.log" and n in found}
+    ids.discard("")
+    if ids and ids != {job}:
+        # На разделе другое задание: его не трогаем.
+        return {"job": job, "other": sorted(ids), "files": []}
+    if action == "job_clear":
+        for name in found:
+            os.unlink(posixpath.join(folder, name))
+        os.sync()
+        return {"job": job, "removed": sorted(found)}
+    return {"job": job, "files": sorted(found), "pending": "job.json" in found, "running": "job.running.json" in found,
+            "expired": "job.expired.json" in found, "result": found.get("job.result.json"),
+            "log": found.get("job.log", "")}
+
+
+def recovery_boot(action, params, info, folder, config, manifest, target, entries, meta, secure):
+    """Однократный вход в Recovery по BootNext: сеанс оператора (boot) или задание (job)."""
+    if action in ("boot", "job"):
         if not entries or not entries[0]["active"] or recovery_digest(target) != meta.get("sha256"):
             raise OpError("Нет активной записи или повреждён образ Recovery")
         if info["next"]:
@@ -7992,7 +8140,41 @@ def recovery(params):
         saved = read_recovery_conf(config)
         if saved["public_key_cert"] != params["public_key_cert"]:
             raise OpError("Другой ключ ядра. Обновите настройки через массовую установку Recovery")
-        cfg, _ = recovery_config(params, automatic=True)
+        job_path = posixpath.join(folder, "job.json")
+        job = None
+        if action == "job":
+            job = params.get("job")
+            if not isinstance(job, dict) or not re.match(r"^[0-9A-Za-z_-]{1,64}$", str(job.get("id") or "")):
+                raise OpError("Неверное задание")
+            if meta.get("sha256") != params.get("sha256"):
+                raise OpError("Обновите DNO Recovery на хосте: установленный образ не умеет выполнять задания")
+            # Мешает только задание, итога которого ещё нет: ждёт Recovery (job.json) или прервано
+            # (job.running.json без job.result.json), ядро заберёт его итог, когда хост будет в системе.
+            finished = os.path.isfile(posixpath.join(folder, "job.result.json"))
+            busy = [name for name in ("job.json", "job.running.json") if os.path.isfile(posixpath.join(folder, name))
+                    and (read_json(posixpath.join(folder, name)) or {}).get("id") != job["id"]
+                    and not (name == "job.running.json" and finished)]
+            if busy:
+                raise OpError("На хосте уже есть задание DNO Recovery (%s): дождитесь его итога" % ", ".join(busy))
+            data = json.dumps(dict(job, system_boot=info.get("current") or ""), ensure_ascii=False).encode("utf-8")
+            if len(data) > JOB_MAX:
+                raise OpError("Задание слишком большое")
+            if shutil.disk_usage(posixpath.dirname(job_path)).free < len(data) + MIB:
+                raise OpError("На разделе EFI нет места для задания")
+            for name in JOB_FILES:
+                path = posixpath.join(folder, name)
+                if os.path.isfile(path):
+                    os.unlink(path)
+            tmp = job_path + ".tmp"
+            with open(tmp, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, job_path)
+        cfg, _ = recovery_config(params, automatic=True, window=1800 if job else 600)
+        cfg["mode"] = "job" if job else "operator"
+        if job:
+            cfg["job"] = job["id"]
         write_recovery_conf(config, cfg)
         os.sync()
         try:
@@ -8001,13 +8183,16 @@ def recovery(params):
                 raise OpError("Прошивка не приняла BootNext")
             reboot_host()
         except Exception:
-            saved.pop("expires", None)
-            saved.pop("rtc", None)
+            for key in ("expires", "rtc", "mode", "job"):
+                saved.pop(key, None)
             write_recovery_conf(config, saved)
+            if job and os.path.isfile(job_path):
+                os.unlink(job_path)
             if efi_u16(efi_var("BootNext")) == int(entries[0]["num"], 16):
                 efi_bootmgr(["-N"])
             raise
-        return {"network": cfg["network"], "boot_id": boot_id(), "machine_id": read_text("/etc/machine-id").strip()}
+        return {"network": cfg["network"], "boot_id": boot_id(), "machine_id": read_text("/etc/machine-id").strip(),
+                "system_boot": info.get("current") or "", "identity": host_identity()}
     raise OpError("Неизвестное действие Recovery")
 
 

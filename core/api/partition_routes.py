@@ -56,6 +56,22 @@ def register_partition_routes(app: FastAPI, runtime, auth: list, owner=lambda re
     def partitions_agents() -> dict:
         return runtime.partitions.agent_items()
 
+    @app.get(f"{API_PREFIX}/partitions/jobs", dependencies=auth)
+    def partitions_jobs(iid: str = "", active: bool = False) -> dict:
+        return runtime.partitions.job_items(iid, active)
+
+    @app.get(f"{API_PREFIX}/partitions/jobs/{{job_id}}/log", dependencies=auth)
+    def partitions_job_log(job_id: str, since: int = 0) -> dict:
+        return runtime.partitions.job_log(job_id, since)
+
+    @app.post(f"{API_PREFIX}/partitions/jobs/{{job_id}}/ack", dependencies=auth)
+    def partitions_job_ack(job_id: str) -> dict:
+        return {"job": runtime.partitions.job_ack(job_id)}
+
+    @app.get(f"{API_PREFIX}/partitions/recovery-logs/{{iid}}", dependencies=auth)
+    def partitions_recovery_logs(iid: str, name: str = "") -> dict:
+        return runtime.partitions.recovery_logs(iid, name)
+
     @app.post(f"{API_PREFIX}/partitions/runs/{{run_id}}/cancel", dependencies=auth)
     def partitions_cancel(run_id: str, request: Request) -> dict:
         client_id = (request.headers.get(CLIENT_ID_HEADER) or "").strip() or None

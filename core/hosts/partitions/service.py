@@ -20,7 +20,11 @@
   месте или перезаписываемый), образ ISO потоком с компьютера ядра со сверкой SHA-256, ядро и initrd
   установщика в /boot и одноразовый пункт GRUB, перезагрузка и ожидание VNC установщика;
   Место written (образ уже записан в раздел раньше) пропускает создание раздела и запись образа;
-- install_cleanup - убрать пункт установщика и его файлы в /boot (установку передумали запускать).
+- install_cleanup - убрать пункт установщика и его файлы в /boot (установку передумали запускать);
+- recovery_job - очередь, которую нельзя выполнить на работающей системе, заданием DNO Recovery (jobs.py):
+  проверка Recovery на хосте, свежий анализ, проверка очереди так, как её увидит Recovery (model.simulate
+  offline), задание на раздел EFI и перезагрузка; запуск заканчивается после перезагрузки, дальше задание
+  ведёт наблюдение ядра (_job_monitor) до итога.
 
 События (у всех client_id, run_id, iid):
 - partitions.state {state, phase} - connecting, inspecting, applying, done, failed;
@@ -33,8 +37,9 @@
   отвечает);
 - partitions.note {text} - итог этапа установки, сразу по его завершении (те же строки - в notes итога);
 - partitions.finished {action, ok, error, done, notes, stale, vnc?} - итог (последним).
-Без client_id и run_id: partitions.agent {iid, state, phase, method, address, since, error, note} -
-состояние режима обслуживания хоста (agent.py).
+Без client_id и run_id: partitions.agent {iid, state, phase, method, address, since, error, note, manual, boot,
+activity, leaving, job, matched} - состояние режима обслуживания и DNO Recovery хоста (agent.py);
+partitions.job {job, lines, replace?} - задание DNO Recovery и новые строки его журнала (jobs.py).
 """
 
 from __future__ import annotations
@@ -45,6 +50,7 @@ import ipaddress
 import json
 import logging
 import re
+import socket
 import threading
 import time
 import uuid
@@ -66,12 +72,14 @@ from core.storage.tooldata import HostData
 from core.hosts.install import iso as install_iso
 from core.hosts.install import plan as install_plan
 from core.hosts.partitions.agent import AGENT_POLL, AGENT_WINDOW, AgentSession, AgentSessions, new_session
+from core.hosts.partitions.jobs import ACTIVE as JOB_ACTIVE
 
 log = logging.getLogger(__name__)
 
 ACTIONS = ("inspect", "apply", "mount", "unmount", "efi_inspect", "efi_apply", "agent_enter", "agent_leave",
            "install_inspect", "install", "install_cleanup", "recovery_status", "recovery_install",
-           "recovery_remove", "recovery_rollback", "recovery_pair", "recovery_connect", "recovery_iso")
+           "recovery_remove", "recovery_rollback", "recovery_pair", "recovery_connect", "recovery_iso",
+           "recovery_job")
 # Действия только для чтения: не занимают хост и прерываются вместе с окном.
 READ_ACTIONS = ("inspect", "efi_inspect", "install_inspect")
 # Окно может прервать и установку: запись образа (раздел остаётся с частью образа, пункта загрузки
@@ -104,13 +112,27 @@ LABELS = {**{a: "DNO Recovery" for a in ACTIONS if a.startswith("recovery_")},
           "unmount": "Отключение раздела", "efi_inspect": "Чтение записей загрузки EFI",
           "efi_apply": "Изменение записей загрузки EFI", "agent_enter": "Вход в режим обслуживания",
           "agent_leave": "Возврат в систему", "install_inspect": "Проверка хоста для установки",
-          "install": "Установка системы", "install_cleanup": "Уборка пункта установщика"}
+          "install": "Установка системы", "install_cleanup": "Уборка пункта установщика",
+          "recovery_job": "Задание DNO Recovery"}
+# Чтение на хосте: доступно и у Recovery, загруженного вручную (его ведёт консоль хоста).
+MANUAL_ALLOWED = ("inspect", "efi_inspect", "recovery_status")
+# Наблюдение за заданием: опрос Recovery (с), пока хост перезагружается или идёт задание.
+JOB_POLL = 5.0
+# Через столько секунд без ответа Recovery и системы проверка системы по SSH идёт реже.
+JOB_SLOW_AFTER = 3600
+JOB_SLOW_CHECK = 120
 
 
 def _is_node_ref(iid: str) -> bool:
     from protocol.hosts import split_host_ref
 
     return split_host_ref(iid)[0] is not None
+
+
+def _mac(value: Any) -> str:
+    """MAC в виде aa:bb:cc:dd:ee:ff (пусто - не MAC)."""
+    text = re.sub(r"[^0-9a-f]", "", str(value or "").lower())
+    return ":".join(text[i:i + 2] for i in range(0, 12, 2)) if len(text) == 12 else ""
 
 
 def _encode(data: dict[str, Any]) -> str:
@@ -172,7 +194,7 @@ class PartitionService:
         self._installers: dict[str, dict[str, Any]] = {}
         # Образы, записанные в разделы хоста раньше (install-images при проверке хоста): раздел -> IsoInfo.
         self._images: dict[str, dict[str, Any]] = {}
-        self.agents = AgentSessions(publish, self._forget_recovery)
+        self.agents = AgentSessions(publish, self._forget_manual_host)
         self._recovery_data: HostData | None = None
         # Постоянный слушатель ядра (recovery_server.RecoveryListener): Recovery, запущенный вручную,
         # подключается сам. Задаёт runtime; у tenant - слушатель системного runtime.
@@ -194,12 +216,22 @@ class PartitionService:
         self.install_poll = INSTALL_POLL
         self.install_stall = INSTALL_STALL
         self.reboot_check = 1.0
+        # Задания DNO Recovery (jobs.RecoveryJobs, задаёт runtime) и последняя проверка Recovery хостов
+        # (recovery_status): раздел EFI с Recovery и можно ли ставить задание.
+        self.jobs: Any = None
+        self._recovery_targets: dict[str, dict[str, Any]] = {}
+        self.job_poll = JOB_POLL
+        self.system_check = RECOVERY_SYSTEM_CHECK
+        self._job_collecting = threading.Lock()
+        # Хосты списка (runtime: HostStore.hosts) - для сопоставления ручного Recovery с хостом.
+        self.host_list: Callable[[], list[dict[str, Any]]] = lambda: []
 
     # ------------------------------------------------------------------ анализ в памяти
 
     def remember(self, iid: str, data: dict[str, Any]) -> None:
         with self._lock:
             self._inspections[iid] = (time.monotonic(), data)
+        self._remember_identity(iid, data)
 
     def inspection(self, iid: str) -> dict[str, Any]:
         now = time.monotonic()
@@ -254,16 +286,87 @@ class PartitionService:
     def reservation_lock(self) -> threading.Lock:
         return self._lock
 
+    def _settle_stale_job(self, iid: str, job: dict[str, Any]) -> None:
+        """Recovery хоста загружен и сообщает другое задание или никакого: задание, которое у хоста числится
+        идущим, в этой загрузке не выполняется. Иначе оно навсегда занимало бы сеанс Recovery хоста."""
+        if self.jobs is None:
+            return
+        record = self.jobs.active(iid)
+        if record is None or record["id"] == job.get("id"):
+            return
+        error = "DNO Recovery загружен заново без этого задания: задание не выполнялось или прервано, см. журнал"
+        self.jobs.update(record["id"], state="interrupted", error=error)
+        log.warning("Задание %s хоста %s: %s", record["id"], iid, error)
+
+    def recovery_refusal(self, iid: str) -> str:
+        """Почему сеанс Recovery хоста сейчас нельзя занять (для текста отказа); пусто - можно."""
+        if self.jobs is not None and self.jobs.active(iid) is not None:
+            return "У хоста идёт задание DNO Recovery: дождитесь его итога или откажитесь от ожидания в программе"
+        with self._lock:
+            if iid in self._busy:
+                return "Сеанс Recovery занят другой операцией редактора разделов"
+        session = self.agents.get(iid)
+        if session is None or session.method != "recovery":
+            return "Нет сеанса DNO Recovery этого хоста"
+        if session.state != "ready" or not session.link:
+            return "Сеанс DNO Recovery не готов: " + (session.phase or session.state)
+        return ""
+
     def available_recovery(self, iid: str) -> Any:
         """Вызывается под reservation_lock при резервировании хоста клонированием."""
-        return None if iid in self._busy else self.agents.ready(iid)
+        if iid in self._busy or (self.jobs is not None and self.jobs.active(iid)):
+            return None
+        return self.agents.ready(iid)
 
     def busy(self, iid: str) -> bool:
         """Хост занят запуском редактора или в режиме обслуживания (клонирование его не берёт)."""
         with self._lock:
             if iid in self._busy:
                 return True
-        return self.agents.get(iid) is not None
+        return self.agents.get(iid) is not None or (self.jobs is not None and self.jobs.active(iid) is not None)
+
+    def job_items(self, iid: str = "", active: bool = False) -> dict[str, Any]:
+        if self.jobs is None:
+            return {"items": []}
+        return {"items": self.jobs.items(iid, active)}
+
+    def job_log(self, job_id: str, since: int = 0) -> dict[str, Any]:
+        if self.jobs is None or self.jobs.get(job_id, steps=False) is None:
+            raise NotFound("Задание не найдено")
+        return self.jobs.log(job_id, since)
+
+    def job_ack(self, job_id: str) -> dict[str, Any]:
+        """Итог задания просмотрен (отметка хоста снимается); у идущего задания - отказ от ожидания:
+        наблюдение ядра прекращается, хост остаётся как есть."""
+        record = self.jobs.acknowledge(job_id) if self.jobs is not None else None
+        if record is None:
+            raise NotFound("Задание не найдено")
+        session = self.agents.get(record["iid"])
+        if session is not None and session.boot == "job" and session.job.get("id") == job_id and session.link:
+            session.link.wake_watch.set()
+        return record
+
+    def recovery_logs(self, iid: str, name: str = "") -> dict[str, Any]:
+        """Журналы сеансов DNO Recovery на разделе EFI хоста (EFI/DNO/logs): список или один файл. Хост в
+        системе - по SSH, в Recovery - по его каналу."""
+        params = {"action": "logs", "op": uuid.uuid4().hex}
+        if name:
+            if not re.fullmatch(r"[0-9A-Za-z_.-]{1,80}\.log", name):
+                raise Invalid("Неверное имя журнала")
+            params["name"] = name
+        session = self.agents.get(iid)
+        if session is not None and session.method == "recovery" and session.link is not None \
+                and session.state == "ready" and not session.link.lock.locked():
+            return session.link.run_script(["recovery-logs", _encode(params)], timeout=30)
+        if session is not None:
+            raise Busy("Хост не в системе: журналы будут доступны, когда DNO Recovery на связи или хост в системе")
+        device = self._device(iid)
+        connection = CloneConnection(device, self._connect_settings(), threading.Event())
+        try:
+            connection.open()
+            return connection.run_script(["recovery", _encode(params)], timeout=60)
+        finally:
+            connection.close()
 
     def agent_items(self) -> dict[str, Any]:
         listener = self.recovery_listener
@@ -273,18 +376,63 @@ class PartitionService:
                 "console_password": bool(console_password(self._settings()))}
 
     def preview(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Проверка очереди окна. mode: system - на работающей системе, recovery - заданием DNO Recovery.
+        offline_ok - очередь, которая не проходит на системе, пройдёт заданием; recovery_reason - почему
+        задание сейчас недоступно (пусто - доступно); recovery_checked - проверка DNO Recovery на хосте уже была
+        (recovery_status), без неё задание недоступно; recovery_install - задание сначала поставит или обновит DNO
+        Recovery на хосте."""
         iid = body.get("iid")
         if not isinstance(iid, str) or not iid:
             raise Invalid("Нужен iid хоста")
+        mode = body.get("mode") or "system"
+        if mode not in ("system", "recovery"):
+            raise Invalid("mode - system или recovery")
         inspect = self.inspection(iid)
+        operations = body.get("operations") or []
+        reason = self.job_reason(iid, inspect)
+        target = self._recovery_targets.get(iid) or {}
+        locked = [target.get("partuuid")] if target.get("partuuid") else []
         try:
-            result = model.simulate(inspect, body.get("operations") or [])
+            result = model.simulate(inspect, operations, offline=mode == "recovery", locked=locked)
+            offline_ok = result["ok"] if mode == "recovery" else (
+                not result["ok"] and bool(operations) and model.simulate(inspect, operations, offline=True,
+                                                                         locked=locked)["ok"])
         except model.ModelError as error:
             raise Invalid(str(error)) from None
         result.pop("steps", None)
         result["fingerprint"] = model.fingerprint(inspect)
         result["iid"] = iid
+        result["offline_ok"] = offline_ok
+        result["recovery_reason"] = reason
+        result["recovery_checked"] = iid in self._recovery_targets
+        result["recovery_install"] = bool(target.get("install"))
         return result
+
+    def job_reason(self, iid: str, inspect: dict[str, Any] | None = None) -> str:
+        """Почему заданием DNO Recovery сейчас нельзя (пусто - можно)."""
+        if self.jobs is None:
+            return "Задания DNO Recovery недоступны"
+        if self.agents.get(iid) is not None:
+            return "Хост в режиме обслуживания: задание ставится из работающей системы"
+        if inspect is not None and inspect.get("agent"):
+            return "Хост в режиме обслуживания: задание ставится из работающей системы"
+        if self.jobs.active(iid):
+            return "На хосте уже выполняется задание DNO Recovery"
+        target = self._recovery_targets.get(iid)
+        if target is None:
+            return "Проверка DNO Recovery на хосте не выполнялась"
+        return target.get("job_reason") or ""
+
+    def _remember_target(self, iid: str, target: dict[str, Any]) -> None:
+        """Итог recovery_status: раздел EFI с Recovery (его задание не трогает) и годится ли он для задания. Причина
+        отказа (Secure Boot, место, чужая папка EFI/DNO) делает задание недоступным; Recovery, которого нет или
+        который устарел, задание ставит или обновляет само (install; boot_only - только настройки и запись UEFI)."""
+        reason = target.get("reason") or ""
+        with self._lock:
+            self._recovery_targets[iid] = {"partuuid": target.get("partuuid") or "",
+                                           "job_reason": "DNO Recovery: " + reason if reason else "",
+                                           "install": not reason and not target.get("current"),
+                                           "boot_only": bool(target.get("boot_only")), "at": time.time()}
 
     # ------------------------------------------------------------------ установка с образа
 
@@ -359,6 +507,26 @@ class PartitionService:
             if not checked["ok"]:
                 bad = next(item for item in checked["operations"] if item["error"])
                 raise Invalid("Операция %d: %s" % (bad["index"] + 1, bad["error"]))
+        elif action == "recovery_job":
+            operations = body.get("operations")
+            if not isinstance(operations, list) or not operations:
+                raise Invalid("Очередь операций пуста")
+            if body.get("confirm") is not True:
+                raise Invalid("Задание нужно подтвердить")
+            inspect = self.inspection(iid)
+            if body.get("fingerprint") != model.fingerprint(inspect):
+                raise Stale("Разметка хоста обновилась: проверьте очередь", [iid])
+            reason = self.job_reason(iid, inspect)
+            if reason:
+                raise Invalid(reason)
+            target = self._recovery_targets.get(iid) or {}
+            try:
+                checked = model.simulate(inspect, operations, offline=True, locked=[target.get("partuuid")])
+            except model.ModelError as error:
+                raise Invalid(str(error)) from None
+            if not checked["ok"]:
+                bad = next(item for item in checked["operations"] if item["error"])
+                raise Invalid("Операция %d: %s" % (bad["index"] + 1, bad["error"]))
         elif action == "efi_apply":
             if body.get("confirm") is not True:
                 raise Invalid("Изменения нужно подтвердить")
@@ -393,7 +561,7 @@ class PartitionService:
                     raise Invalid("Для запуска ISO войдите в DNO Recovery")
             elif session := self.agents.get(iid):
                 if action != "recovery_pair" or not session.link or session.state != "waiting":
-                    raise Invalid("Хост уже в режиме обслуживания")
+                    raise Invalid(self._held_reason(session))
             path = body.get("path")
             target = body.get("esp_partuuid")
             boot_only = body.get("boot_only", False)
@@ -411,8 +579,8 @@ class PartitionService:
             if body.get("method", "") not in ("", "kexec", "grub", "recovery"):
                 raise Invalid("Неизвестный способ входа")
             self._settle_waiting(iid)
-            if self.agents.get(iid) is not None:
-                raise Invalid("Хост уже в режиме обслуживания")
+            if (session := self.agents.get(iid)) is not None:
+                raise Invalid(self._held_reason(session))
         elif action == "agent_leave":
             if self.agents.get(iid) is None:
                 raise Invalid("Хост не в режиме обслуживания")
@@ -424,11 +592,16 @@ class PartitionService:
                               + ("" if not recovery else " или из сеанса DNO Recovery"))
         if action == "install":
             iso_info = self._check_install(iid, body, owner)
+        if self.jobs is not None and action not in READ_ACTIONS + ("recovery_status",) and self.jobs.active(iid):
+            raise Busy("На хосте выполняется задание DNO Recovery: дождитесь его итога")
+        current = self.agents.get(iid)
+        if current is not None and current.manual and action not in MANUAL_ALLOWED:
+            raise Invalid("DNO Recovery загружен на хосте вручную: им управляет консоль хоста")
         if action not in ("agent_enter", "agent_leave") and self.agents.moving(iid):
             raise Busy("Хост перезагружается (режим обслуживания)")
         session = self.agents.get(iid)
         if session and session.state == "waiting" and action != "recovery_pair":
-            raise Busy("Нет связи с Recovery. Дождитесь ответа или подключитесь заново через F3")
+            raise Busy("Нет связи с Recovery: ядро ждёт его ответа, Recovery подключится к ядру сам")
         run = _Run(client_id, run_id, iid, action, device, body)
         run.owner = owner
         run.on_finish = on_finish
@@ -535,8 +708,6 @@ class PartitionService:
         for item in self.agents.items():
             session = self.agents.get(item["iid"])
             if session and session.link:
-                if session.state == "ready":
-                    self._save_recovery(session, force=True)
                 session.link.shutdown()
         with self._lock:
             runs = list(self._runs.values())
@@ -603,7 +774,9 @@ class PartitionService:
                 result["ok"] = True
                 return
             connection = self._open(run)
-            if run.action.startswith("recovery_"):
+            if run.action == "recovery_job":
+                self._recovery_job(run, connection, result)
+            elif run.action.startswith("recovery_"):
                 self._recovery(run, connection, result)
             elif run.action == "agent_enter" and run.body.get("method") == "recovery":
                 self._recovery_enter(run, connection, result)
@@ -697,54 +870,10 @@ class PartitionService:
             connection.run_quiet(["agent-cleanup", _encode({"op": session.op})], timeout=120)
         self.agents.drop(session, phase="Хост в системе", note=note)
 
-    def restore_recovery(self, data: HostData) -> None:
-        """После запуска ядра ждём только ранее подтверждённые хосты этого профиля."""
+    def attach_recovery_data(self, data: HostData) -> None:
+        """Данные хостов инструмента recovery: признаки машин для сопоставления Recovery с хостами списка.
+        Сеансы Recovery ядро не хранит: после перезапуска Recovery подключается к ядру сам."""
         self._recovery_data = data
-        try:
-            hosts = data.by_key("resume")
-        except Exception:
-            log.warning("Не удалось прочитать список сеансов Recovery")
-            return
-        for iid in hosts:
-            try:
-                device = self._device(iid)
-                session = AgentSession(iid, uuid.uuid4().hex, "recovery", state="rebooting",
-                                       phase="Восстановление связи с Recovery")
-                session.link, session.boot_id = RecoveryLink.resume(
-                    data.get_secret(iid, "resume"), session.op, current_host=device.host,
-                    shared=self._shared_listener())
-                session.boot_before = session.link.boot_before
-                session.link.locate = self._locator(iid)
-                if not session.boot_id:
-                    session.phase = "Ожидание запуска Recovery на " + device.host
-            except Exception:
-                self._forget_recovery(iid)
-                continue
-            self.agents.put(session)
-            CtxThread(target=self._resume_recovery, args=(session,), name="recovery-resume", daemon=True).start()
-
-    def _resume_recovery(self, session: AgentSession) -> None:
-        link = session.link
-        try:
-            timeout = 45 if session.boot_id else max(1, int(600 - (time.time() - link.started)))
-            try:
-                device = self._device(session.iid)
-            except (NotFound, Invalid):
-                device = None
-            status = self._await_recovery(session, device, timeout, threading.Event())
-        except RemoteError as error:
-            if not link.closed:
-                self.agents.drop(session, state="failed", error=str(error))
-            return
-        if link.closed:
-            return
-        agent = status.get("agent")
-        if (not status.get("boot_id") or (session.boot_id and status["boot_id"] != session.boot_id)
-                or not isinstance(agent, dict) or agent.get("method") != "recovery"):
-            self.agents.drop(session, state="failed", error="Хост уже сменил сеанс Recovery")
-            return
-        session.boot_id = status["boot_id"]
-        self._recovery_ready(session)
 
     def _locator(self, iid: str) -> Callable[[], str]:
         return lambda: self._device(iid).host
@@ -782,11 +911,38 @@ class PartitionService:
             connection.close()
         booted = str(status.get("boot_id") or "")
         # Адрес мог перейти к другой машине: её ответ не говорит о хосте ничего.
-        machine = str(status.get("machine_id") or "")
-        # Без machine_id до входа (вход с консоли хоста) сверять не с чем: остаётся ключ хоста SSH.
-        if not machine or (session.link.machine_before and machine != session.link.machine_before):
+        if not self._same_machine(session.iid, status, session.link.machine_before):
             return False
         return bool(booted) and booted not in known and not status.get("agent")
+
+    def _same_machine(self, iid: str, status: dict[str, Any], before: str) -> bool:
+        """Ответ agent-status по адресу хоста - от этой машины: machine-id системы прежний, а если система
+        заменена (восстановление образа, переустановка: machine-id другой) - совпадает железо: DMI product_uuid
+        или MAC с запомненными признаками хоста и его полем MAC. Без прежнего machine-id (вход с консоли
+        хоста) сверять не с чем: нужен хотя бы machine-id ответа, дальше остаётся ключ хоста SSH."""
+        machine = str(status.get("machine_id") or "")
+        if not before:
+            return bool(machine)
+        if machine == before:
+            return True
+        identity = status.get("identity") if isinstance(status.get("identity"), dict) else {}
+        product = str(identity.get("product_uuid") or "").lower()
+        macs = {_mac(mac) for mac in identity.get("macs") or []} - {""}
+        known: dict[str, Any] = {}
+        if self._recovery_data:
+            try:
+                known = self._recovery_data.get(iid, "identity") or {}
+            except Exception:  # noqa: BLE001 - данные не читаются: остаётся поле MAC
+                known = {}
+        if product and known.get("product_uuid") == product:
+            return True
+        if macs & set(known.get("macs") or []):
+            return True
+        try:
+            host = next((h for h in self.host_list() if str(h.get("iid")) == iid), {})
+        except Exception:  # noqa: BLE001 - список хостов недоступен
+            host = {}
+        return bool(macs) and _mac(host.get("mac_address")) in macs
 
     def _cancel_leave(self, iid: str) -> None:
         """Подключение к Recovery во время возврата в систему: хост остался в Recovery (или загружен в него
@@ -807,10 +963,28 @@ class PartitionService:
                          note="Возврат в систему отменён: подключение к DNO Recovery")
 
     def _settle_waiting(self, iid: str) -> None:
-        """Перед новым входом: сеанс Recovery без связи, хост которого уже в системе, не держит хост."""
+        """Перед новым входом: сеанс Recovery без связи, хост которого уже в системе, не держит хост. Сеанс
+        задания заканчивается так же, как у наблюдения: итог с раздела EFI по SSH."""
         session = self.agents.get(iid)
-        if session is not None and session.state == "waiting" and session.link is not None:
+        if session is None or session.state not in ("waiting", "rebooting") or session.link is None:
+            return
+        record = self.jobs.active(iid) if self.jobs is not None else None
+        if record is not None and session.job.get("id") == record["id"]:
+            found = self._job_system(session, record)
+            if found is not None:
+                self._collect_job(session, record["id"], *found)
+            return
+        if session.state == "waiting":
             self._drop_if_system(session)
+
+    def _held_reason(self, session: AgentSession) -> str:
+        """Почему хост занят сеансом обслуживания или Recovery (текст отказа)."""
+        if session.boot == "job" or (self.jobs is not None and self.jobs.active(session.iid)):
+            return ("Ядро ждёт итог задания DNO Recovery этого хоста (%s). Если хост уже в системе, а ожидание "
+                    "не заканчивается, откажитесь от ожидания задания в редакторе разделов" % (session.phase or session.state))
+        if session.method == "recovery":
+            return "Хост в сеансе DNO Recovery: %s" % (session.phase or session.state)
+        return "Хост уже в режиме обслуживания"
 
     def _drop_if_system(self, session: AgentSession, abort: threading.Event | None = None) -> bool:
         """Recovery без связи, а хост отвечает из обычной системы (перезагружен вручную): сеанс заканчивается."""
@@ -823,27 +997,10 @@ class PartitionService:
         self.agents.drop(session, phase="Хост в системе", note="Хост загрузился в систему, а не в DNO Recovery")
         return True
 
-    def _save_recovery(self, session: AgentSession, *, force: bool = False) -> None:
-        link = session.link
-        # Ручной сеанс не переживает ядро: Recovery подключится снова сам.
-        if not self._recovery_data or link.closed or session.manual or (not session.boot_id and not link.direct):
-            return
-        if not force and link.last_response - link.saved_at < 300:
-            return
-        try:
-            self._recovery_data.set_secret(session.iid, "resume", link.resume_secret(session.boot_id))
-            link.saved_at = link.last_response
-        except Exception:
-            log.warning("Не удалось сохранить сеанс Recovery для %s", session.iid)
-
-    def _forget_recovery(self, iid: str) -> None:
+    def _forget_manual_host(self, iid: str) -> None:
+        """Сеанс закончен: хост ручного сеанса Recovery больше не показывается."""
         with self._lock:
             self._manual_hosts.pop(iid, None)
-        if self._recovery_data:
-            try:
-                self._recovery_data.delete(iid, "resume")
-            except Exception:
-                log.warning("Не удалось удалить сеанс Recovery для %s", iid)
 
     def _shared_listener(self) -> Any:
         listener = self.recovery_listener
@@ -913,6 +1070,8 @@ class PartitionService:
         link = RecoveryLink(sock.getsockname()[0], session.op, host=peer, shared=listener)
         session.link = link
         session.boot_id = str(status.get("boot_id") or "")
+        self._apply_status(session, status)
+        session.boot = session.boot or "manual"
         link.offer(sock, reader, peer)
         self.agents.put(session)
         log.info("Recovery с %s подключился сам (ручной запуск)", peer)
@@ -925,7 +1084,6 @@ class PartitionService:
         return dict(data) if data else None
 
     def _recovery_ready(self, session: AgentSession) -> None:
-        self._save_recovery(session)
         self.agents.update(session, state="ready", address=session.link.peer, since=time.time(), phase="Recovery на связи")
         CtxThread(target=self._recovery_watch, args=(session,), name="recovery-watch", daemon=True).start()
 
@@ -943,8 +1101,10 @@ class PartitionService:
                         inspect: bool = True) -> None:
         direct = run.action != "recovery_pair"
         peer = self._recovery_address(self._core_address(connection)) if connection else local_address(run.device.host)
-        session = AgentSession(run.iid, uuid.uuid4().hex, "recovery")
-        shared = None if direct else self._shared_listener()
+        session = AgentSession(run.iid, uuid.uuid4().hex, "recovery", boot="operator")
+        # Recovery оператора и слушает ядро, и набирает его сам: канал берёт то соединение, что есть. Только
+        # набор возвращает сеанс после перезапуска ядра (состояние сеанса ядро не хранит).
+        shared = self._shared_listener()
         link = RecoveryLink(peer, session.op, host=run.device.host, direct=direct, shared=shared,
                             port=self._recovery_port() if direct else 0)
         link.locate = self._locator(run.iid)
@@ -956,18 +1116,18 @@ class PartitionService:
                 link.shutdown()
                 raise RemoteError("На хосте уже есть активный сеанс")
             previous.link.shutdown()
-            self._forget_recovery(run.iid)
+            self._forget_manual_host(run.iid)
         self.agents.put(session)
         try:
             if connection:
                 params = dict(action="boot", peer=peer, port=link.request["port"],
                               public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password())
-                # Перезапуск программы в промежутке между BootNext и первым ответом не теряет хост.
-                self._save_recovery(session, force=True)
                 reply = connection.run_script(["recovery", _encode(params)], timeout=120)
                 session.boot_before = link.boot_before = str(reply.get("boot_id") or "")
                 link.machine_before = str(reply.get("machine_id") or "")
-                self._save_recovery(session, force=True)
+                # Признаки машины перед перезагрузкой: по ним ядро узнает этот Recovery, когда он подключится
+                # сам (в том числе после перезапуска ядра).
+                self._remember_identity(run.iid, reply)
                 connection.close()
             phase = (f"Подключение к Recovery на {run.device.host}:{link.request['port']}" if direct else
                      f"Ожидание Recovery на {peer}:{link.request['port']}")
@@ -1025,14 +1185,467 @@ class PartitionService:
             if status.get("boot_id") != session.boot_id:
                 self.agents.drop(session, state="failed", error="Хост перезагружен")
                 return
-            self._save_recovery(session)
-            fast = bool(status.get("console"))
+            fast = bool(status.get("console") or status.get("fast") or status.get("leaving"))
+            if self._apply_status(session, status):
+                self.agents.publish(session)
             restoring = self.console.busy(session.iid) or self._clone_busy(session.iid)
             if session.state != "ready" or session.address != link.peer or (
                     session.phase != "Recovery на связи" and not restoring):
                 self.agents.update(session, state="ready", address=link.peer,
                                    phase=session.phase if restoring else "Recovery на связи")
             self.console.handle(session, status)
+
+    # ------------------------------------------------------------------ состояние Recovery
+
+    @staticmethod
+    def _status_fields(status: dict[str, Any]) -> dict[str, Any]:
+        """Что Recovery сообщил о себе в agent-status: вид загрузки, занятие, уход, задание."""
+        fields: dict[str, Any] = {"activity": str(status.get("activity") or "")[:32],
+                                  "leaving": str(status.get("leaving") or "")[:16]}
+        mode = status.get("mode")
+        if mode in ("manual", "operator", "job"):
+            fields["boot"] = mode
+        job = status.get("job")
+        if isinstance(job, dict) and job.get("id"):
+            fields["job"] = {"id": str(job.get("id"))[:64], "state": str(job.get("state") or "")[:16],
+                             "step": int(job["step"]) if isinstance(job.get("step"), int) else -1,
+                             "total": int(job["total"]) if isinstance(job.get("total"), int) else 0,
+                             "text": str(job.get("text") or "")[:300], "error": str(job.get("error") or "")[:2000]}
+        return fields
+
+    def _apply_status(self, session: AgentSession, status: dict[str, Any]) -> bool:
+        """Поля сеанса по ответу Recovery; True - что-то изменилось (событие не отправляется)."""
+        changed = False
+        for key, value in self._status_fields(status).items():
+            if getattr(session, key) != value:
+                setattr(session, key, value)
+                changed = True
+        return changed
+
+    def _remember_identity(self, iid: str, data: dict[str, Any]) -> None:
+        """Признаки машины из анализа в системе: по ним ядро узнаёт хост в DNO Recovery, загруженном вручную."""
+        identity = data.get("identity")
+        if not self._recovery_data or not isinstance(identity, dict) or data.get("agent") or iid.startswith(MANUAL_PREFIX):
+            return
+        value = {"product_uuid": str(identity.get("product_uuid") or "").lower(),
+                 "machine_id": str(identity.get("machine_id") or ""),
+                 "macs": sorted({_mac(mac) for mac in identity.get("macs") or [] if _mac(mac)})}
+        try:
+            known = self._recovery_data.get(iid, "identity") or {}
+            if {k: known.get(k) for k in value} != value:
+                self._recovery_data.set(iid, "identity", dict(value, seen=int(time.time())))
+        except Exception:  # noqa: BLE001 - хоста нет в списке (нода, удалён)
+            log.debug("Признаки хоста %s не сохранены", iid)
+
+    def match_host(self, identity: Any, peer: str = "") -> str:
+        """Хост списка по признакам машины Recovery: MAC (поле хоста mac_address и запомненные), product_uuid
+        и machine-id системы. Несколько совпадений решает адрес хоста; неоднозначно - пусто."""
+        if not isinstance(identity, dict):
+            return ""
+        macs = {_mac(mac) for mac in identity.get("macs") or []} - {""}
+        product = str(identity.get("product_uuid") or "").lower()
+        machine = str(identity.get("machine_id") or "")
+        candidates: set[str] = set()
+        if self._recovery_data:
+            try:
+                remembered = self._recovery_data.by_key("identity")
+            except Exception:  # noqa: BLE001 - данные не читаются: остаётся поле MAC
+                remembered = {}
+            for iid, known in remembered.items():
+                if not isinstance(known, dict):
+                    continue
+                if ((product and known.get("product_uuid") == product) or (machine and known.get("machine_id") == machine)
+                        or macs & set(known.get("macs") or [])):
+                    candidates.add(iid)
+        hosts = {}
+        try:
+            hosts = {str(host.get("iid")): host for host in self.host_list() if host.get("iid")}
+        except Exception:  # noqa: BLE001 - список хостов недоступен
+            log.debug("Список хостов для сопоставления Recovery недоступен")
+        for iid, host in hosts.items():
+            if _mac(host.get("mac_address")) in macs:
+                candidates.add(iid)
+        candidates = {iid for iid in candidates if iid in hosts}
+        if len(candidates) > 1 and peer:
+            near = set()
+            for iid in candidates:
+                try:
+                    if socket.gethostbyname(str(hosts[iid].get("host") or "")) == peer:
+                        near.add(iid)
+                except OSError:
+                    continue
+            candidates = near
+        return next(iter(candidates)) if len(candidates) == 1 else ""
+
+    def accept_known(self, status: dict[str, Any], peer: str, sock: Any, reader: Any) -> bool:
+        """Recovery подключился сам, и это хост списка: по номеру задания или по признакам машины. Сеанс получает
+        iid хоста (состояние видно у хоста), но вид загрузки - ручной: ведёт его консоль хоста."""
+        listener = self._shared_listener()
+        if listener is None:
+            return False
+        boot = str(status.get("boot_id") or "")
+        job = status.get("job") if isinstance(status.get("job"), dict) else {}
+        iid = ""
+        if job.get("id") and self.jobs is not None:
+            record = self.jobs.get(str(job["id"]), steps=False)
+            iid = record["iid"] if record else ""
+        iid = iid or self.match_host(status.get("identity"), peer)
+        if not iid or not boot:
+            return False
+        session = self.agents.get(iid)
+        if session is not None:
+            if session.method != "recovery" or session.state == "preparing":
+                return False
+            link = session.link
+            alive = link is not None and link.shared is listener and not link.closed
+            same_job = bool(job.get("id")) and session.job.get("id") == job.get("id")
+            # Сеанс ждёт этот Recovery (ещё не знает загрузку) или это его загрузка: соединение ему.
+            if alive and (session.boot_id in ("", boot) or same_job):
+                link.offer(sock, reader, peer)
+                return True
+            # Прежний сеанс этого хоста не дождался своей загрузки: хост загружен в Recovery заново.
+            self.agents.drop(session, phase="DNO Recovery загружен заново", note="DNO Recovery на хосте загружен заново")
+        try:
+            self._device(iid)
+        except (NotFound, Invalid):
+            return False
+        mode = status.get("mode") if status.get("mode") in ("manual", "operator", "job") else "manual"
+        session = AgentSession(iid, uuid.uuid4().hex, "recovery", state="rebooting", manual=mode == "manual",
+                               boot=mode, matched=True, phase="DNO Recovery загружен на хосте и подключился к ядру")
+        link = RecoveryLink(sock.getsockname()[0], session.op, host=peer, shared=listener)
+        link.locate = self._locator(iid)
+        session.link = link
+        session.boot_id = boot
+        self._apply_status(session, status)
+        link.offer(sock, reader, peer)
+        self.agents.put(session)
+        log.info("Recovery с %s узнан как хост %s (%s)", peer, iid, mode)
+        self._settle_stale_job(iid, job)
+        record = self.jobs.get(str(job["id"]), steps=False) if job.get("id") and self.jobs is not None else None
+        if mode == "job" and record is not None and record["state"] in JOB_ACTIVE:
+            # Задание идёт, а ядро его сеанс потеряло: ход и итог записывает наблюдение задания.
+            self._start_monitor(session, record["id"])
+        else:
+            self._recovery_ready(session)
+        return True
+
+    # ------------------------------------------------------------------ задание DNO Recovery
+
+    def _recovery_job(self, run: _Run, connection: CloneConnection, result: dict[str, Any]) -> None:
+        """Задание: проверка Recovery и разметки, задание на раздел EFI, перезагрузка. Дальше - _job_monitor."""
+        if self.jobs is None:
+            raise RemoteError("Задания DNO Recovery недоступны")
+        self._state(run, "preparing", "Проверка DNO Recovery на хосте")
+        peer = self._recovery_address(self._core_address(connection))
+        params: dict[str, Any] = dict(action="status", op=uuid.uuid4().hex, peer=peer, port=self._recovery_port(),
+                                      public_key_cert=recovery_keys.public_certificate(),
+                                      password=self._recovery_password(), sha256=recovery_image.SHA256)
+        try:
+            params["size"] = recovery_image.IMAGE.stat().st_size
+        except OSError:
+            params["size"] = 0
+        reply = connection.run_script(["recovery", _encode(params)], timeout=180)
+        target = RecoveryTarget.model_validate(reply["target"]).model_dump()
+        self._remember_target(run.iid, target)
+        reason = self.job_reason(run.iid)
+        if reason:
+            raise RemoteError(reason)
+        if not target["current"]:
+            # DNO Recovery на хосте нет или он устарел: ставится штатный образ сборки (или обновляются настройки),
+            # прежний сохраняется для отката. Затем проверка заново: заданию нужен готовый Recovery.
+            install = {key: params[key] for key in ("peer", "port", "public_key_cert", "password")}
+            install.update(action="install", op=uuid.uuid4().hex)
+            reply = self._put_recovery_image(run, connection, install, esp_partuuid=target["partuuid"],
+                                             boot_only=target["boot_only"])
+            for note in reply.get("notes") or []:
+                self._note(run, result, note)
+            self._state(run, "preparing", "Проверка DNO Recovery на хосте")
+            reply = connection.run_script(["recovery", _encode(dict(params, op=uuid.uuid4().hex))], timeout=180)
+            target = RecoveryTarget.model_validate(reply["target"]).model_dump()
+            self._remember_target(run.iid, target)
+            if not target["current"]:
+                raise RemoteError("DNO Recovery на хосте не готов после установки: %s" % (
+                    target["reason"] or "проверьте его кнопкой «DNO Recovery»"))
+        fresh = self._inspect(run, connection, "Проверка разметки")
+        if model.fingerprint(fresh) != run.body.get("fingerprint"):
+            raise Stale("Разметка хоста изменилась после анализа: проверьте очередь и примените снова", [run.iid])
+        busy = fresh.get("busy") or {}
+        if busy.get("snapshots"):
+            raise RemoteError("На хосте идёт операция «Снимков ФС»")
+        if busy.get("clone"):
+            raise RemoteError("Хост занят другой операцией клонирования")
+        checked = model.simulate(fresh, run.body["operations"], offline=True, locked=[target["partuuid"]])
+        if not checked["ok"]:
+            bad = next(item for item in checked["operations"] if item["error"])
+            raise RemoteError("Операция %d: %s" % (bad["index"] + 1, bad["error"]))
+        texts = [str(step.get("text") or "") for step in checked["steps"]]
+        job_id = "job-" + uuid.uuid4().hex[:16]
+        touched = model.touched_disks(fresh, run.body["operations"])
+        job = {"id": job_id, "version": 1, "ops": run.body["operations"], "total": len(texts), "texts": texts,
+               "fingerprint": model.offline_fingerprint(fresh, touched), "disks": model.job_disks(fresh, touched),
+               "esp": target["partuuid"], "host": run.device.name or run.device.host, "created": int(time.time()),
+               "lease_ttl": LEASE_TTL}
+        identity = fresh.get("identity") or {}
+        author = str(getattr(run.owner, "name", "") or getattr(run.owner, "user", "") or "")
+        self.jobs.create(job_id, run.iid, texts, author=author, boot_before=str(fresh.get("boot_id") or ""),
+                         machine_id=str(identity.get("machine_id") or ""))
+        session = AgentSession(run.iid, uuid.uuid4().hex, "recovery", state="preparing", boot="job",
+                               phase="Задание DNO Recovery: передача хосту")
+        session.job = {"id": job_id, "state": "scheduled", "step": -1, "total": len(texts), "text": "", "error": ""}
+        session.boot_before = str(fresh.get("boot_id") or "")
+        try:
+            session.link = self._job_link(run.iid, run.device.host, peer)
+        except Exception as error:
+            self.jobs.update(job_id, state="cancelled", error="Задание не передано: %s" % error, acknowledged=1)
+            raise
+        session.link.boot_before = session.boot_before
+        session.link.machine_before = str(identity.get("machine_id") or "")
+        self.agents.put(session)
+        params.update(action="job", op=uuid.uuid4().hex, job=job)
+        try:
+            self._state(run, "rebooting", "Передача задания и перезагрузка в DNO Recovery")
+            reply = connection.run_script(["recovery", _encode(params)], timeout=120)
+        except Exception as error:
+            self.jobs.update(job_id, state="cancelled", error="Задание не передано: %s" % error, acknowledged=1)
+            self.agents.drop(session, state="failed", error=str(error) or type(error).__name__)
+            raise
+        boot = str(reply.get("boot_id") or session.boot_before)
+        machine = str(reply.get("machine_id") or session.link.machine_before)
+        session.boot_before = session.link.boot_before = boot
+        session.link.machine_before = machine
+        session.job["state"] = "rebooting"
+        self.jobs.update(job_id, state="rebooting", boot_before=boot, machine_id=machine)
+        self.agents.update(session, state="rebooting", phase="Хост перезагружается в DNO Recovery для задания")
+        connection.close()
+        result["job"] = job_id
+        result["notes"].append("Задание передано хосту (операций: %d). Хост перезагружается в DNO Recovery, выполнит "
+                               "задание и вернётся в систему" % len(texts))
+        self._start_monitor(session, job_id)
+
+    def _job_link(self, iid: str, host: str, peer: str = "") -> RecoveryLink:
+        """Канал к Recovery задания: Recovery сам набирает ядро на общем порту и рядом слушает прямое
+        подключение ядра; канал берёт то соединение, что есть (связь может быть открыта только в одну сторону)."""
+        listener = self.recovery_listener
+        shared = listener if listener is not None and (listener.running or listener.config().enabled) else None
+        if not peer:
+            try:
+                peer = local_address(host)
+            except RemoteError:
+                peer = "127.0.0.1"
+        link = RecoveryLink(peer, uuid.uuid4().hex, host=host, direct=True, shared=shared, port=self._recovery_port())
+        link.locate = self._locator(iid)
+        return link
+
+    def _start_monitor(self, session: AgentSession, job_id: str) -> None:
+        CtxThread(target=self._job_monitor, args=(session, job_id), name="recovery-job", daemon=True).start()
+
+    def restore_jobs(self) -> None:
+        """После запуска ядра: наблюдение за заданиями, итога которых ядро ещё не знает."""
+        if self.jobs is None:
+            return
+        for record in self.jobs.all_active():
+            iid = record["iid"]
+            if self.agents.get(iid) is not None:
+                continue
+            try:
+                device = self._device(iid)
+                session = AgentSession(iid, uuid.uuid4().hex, "recovery", state="rebooting", boot="job",
+                                       phase="Наблюдение за заданием DNO Recovery после перезапуска ядра")
+                session.job = {"id": record["id"], "state": record["state"], "step": record["step"],
+                               "total": record["total"], "text": "", "error": record["error"]}
+                session.boot_before = record["boot_before"]
+                session.link = self._job_link(iid, device.host)
+                session.link.boot_before = record["boot_before"]
+                session.link.machine_before = record["machine_id"]
+            except Exception:  # noqa: BLE001 - хост удалён или адрес не разрешается
+                log.warning("Наблюдение за заданием %s не восстановлено", record["id"])
+                continue
+            self.agents.put(session)
+            self._start_monitor(session, record["id"])
+
+    def _job_monitor(self, session: AgentSession, job_id: str) -> None:
+        """Ход задания по каналу Recovery; без связи - проверка системы по SSH: хост в системе - итог с раздела
+        EFI. Ошибка задания передаёт сеанс оператору (Recovery остаётся и ждёт)."""
+        link = session.link
+        started = time.monotonic()
+        next_check = time.monotonic() + self.system_check
+        remote_next = self.jobs.log_size(job_id)
+        try:
+            while not link.closed and self.agents.get(session.iid) is session:
+                record = self.jobs.get(job_id, steps=False)
+                if record is None or record["state"] == "cancelled":
+                    self.agents.drop(session, phase="Наблюдение за заданием прекращено",
+                                     note=(record or {}).get("error") or "Задание удалено")
+                    return
+                status = None
+                if not link.lock.locked():
+                    try:
+                        status = link.run_script(["agent-status"], timeout=4)
+                    except RemoteError:
+                        status = None
+                if status is not None:
+                    handed, remote_next = self._job_status(session, job_id, status, remote_next)
+                    if handed:
+                        return
+                    next_check = time.monotonic() + self.system_check
+                elif time.monotonic() >= next_check:
+                    slow = time.monotonic() - started > JOB_SLOW_AFTER
+                    next_check = time.monotonic() + (JOB_SLOW_CHECK if slow else self.system_check)
+                    found = self._job_system(session, record)
+                    if found is not None:
+                        self._collect_job(session, job_id, *found)
+                        return
+                    if session.state == "ready":
+                        self.agents.update(session, state="waiting",
+                                           phase="Нет связи с DNO Recovery: задание идёт без ядра")
+                if link.wake_watch.wait(1 if session.leaving else self.job_poll):
+                    link.wake_watch.clear()
+        except Exception:  # noqa: BLE001 - наблюдение не должно падать молча
+            log.exception("Наблюдение за заданием %s", job_id)
+            if self.agents.get(session.iid) is session:
+                self.agents.drop(session, state="failed", error="Сбой наблюдения за заданием: состояние хоста неизвестно")
+
+    def _job_status(self, session: AgentSession, job_id: str, status: dict[str, Any],
+                    remote_next: int) -> tuple[bool, int]:
+        """Ответ Recovery задания; (сеанс передан обычному наблюдению, следующая строка журнала Recovery)."""
+        boot = str(status.get("boot_id") or "")
+        if boot and boot != session.boot_id:
+            session.boot_id = boot
+            remote_next = 0 if session.job.get("state") in ("rebooting", "scheduled") else remote_next
+        self._apply_status(session, status)
+        job = session.job if session.job.get("id") == job_id else {}
+        raw = status.get("job") if isinstance(status.get("job"), dict) else {}
+        if not job:
+            # Recovery на связи, но без этого задания: загружен иначе, задание не выполнялось.
+            self.jobs.update(job_id, state="interrupted", error="DNO Recovery загружен без задания")
+            session.job = {"id": job_id, "state": "interrupted", "step": -1, "total": 0, "text": "",
+                           "error": "DNO Recovery загружен без задания"}
+            self._recovery_ready(session)
+            return True, remote_next
+        steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
+        self.jobs.set_steps(job_id, {index: (str(item[0]), str(item[1]) if len(item) > 1 else "")
+                                     for index, item in enumerate(steps) if isinstance(item, list) and item})
+        try:
+            reply = session.link.run_script(["job-log", _encode({"since": remote_next})], timeout=10)
+            lines = [str(line) for line in reply.get("lines") or []]
+            if lines:
+                self.jobs.add_log(job_id, lines)
+            remote_next = int(reply.get("next") or remote_next + len(lines))
+        except (RemoteError, ValueError, TypeError):
+            pass
+        state = job.get("state")
+        record_state = {"checking": "running", "running": "running", "done": "done", "failed": "failed",
+                        "expired": "expired", "interrupted": "interrupted"}.get(state, "running")
+        self.jobs.update(job_id, state=record_state, step=job.get("step", -1), error=job.get("error", ""),
+                         failed_step=job.get("step", -1) if state == "failed" else -1)
+        total = job.get("total") or 0
+        if state == "done":
+            self.agents.update(session, state="leaving", address=session.link.peer,
+                               phase="Задание выполнено, хост возвращается в систему")
+            return False, remote_next
+        if state in ("failed", "expired", "interrupted"):
+            text = {"failed": "Задание не выполнено: %s. DNO Recovery ждёт оператора" % (job.get("error") or "ошибка"),
+                    "expired": "DNO Recovery загрузился позже срока и задание не выполнял",
+                    "interrupted": "Задание было прервано: DNO Recovery загрузился заново"}[state]
+            if state == "failed":
+                session.boot = "operator"
+            else:
+                session.boot, session.manual = "manual", True
+            self._recovery_ready(session)
+            self.agents.update(session, note=text, phase=text)
+            return True, remote_next
+        phase = ("Проверка разметки перед заданием" if state == "checking" else
+                 "Задание: шаг %d из %d%s" % (job.get("step", 0) + 1, total, ": " + job["text"] if job.get("text") else ""))
+        self.agents.update(session, state="ready", address=session.link.peer, since=session.since or time.time(),
+                           phase=phase)
+        return False, remote_next
+
+    def _job_system(self, session: AgentSession, record: dict[str, Any]) -> tuple[CloneConnection, bool] | None:
+        """Хост отвечает по SSH из системы после задания (другой boot_id) или так и не перезагрузился за срок
+        задания: соединение для итога и признак замены системы (другой machine-id той же машины), иначе None."""
+        try:
+            device = self._device(session.iid)
+        except (NotFound, Invalid):
+            return None
+        before = record.get("boot_before") or ""
+        connection = CloneConnection(device, self._connect_settings(), threading.Event())
+        try:
+            connection.open()
+            status = connection.run_script(["agent-status"], timeout=20)
+        except (RemoteError, Aborted, OSError):
+            connection.close()
+            return None
+        booted = str(status.get("boot_id") or "")
+        machine = str(status.get("machine_id") or "")
+        recorded = str(record.get("machine_id") or "")
+        known = {value for value in (before, session.boot_id) if value}
+        stale = booted == before and time.time() - record["created"] > 35 * 60
+        if (status.get("agent") or not booted or (booted in known and not stale)
+                or (recorded and machine and not self._same_machine(session.iid, status, recorded))):
+            connection.close()
+            return None
+        return connection, bool(recorded and machine and machine != recorded)
+
+    def _collect_job(self, session: AgentSession, job_id: str, connection: CloneConnection,
+                     replaced: bool = False) -> None:
+        """Итог задания забирается один раз: наблюдение и проверка перед новым действием могут прийти вместе."""
+        with self._job_collecting:
+            if self.agents.get(session.iid) is not session:
+                connection.close()
+                return
+            self._job_collect(session, job_id, connection, replaced)
+
+    def _job_collect(self, session: AgentSession, job_id: str, connection: CloneConnection,
+                     replaced: bool = False) -> None:
+        """Хост в системе: итог и журнал задания с раздела EFI, уборка файлов задания, сеанс закончен."""
+        try:
+            try:
+                reply = connection.run_script(["recovery", _encode({"action": "job_result", "job": job_id,
+                                                                   "op": uuid.uuid4().hex})], timeout=120)
+            except RemoteError as error:
+                reply = {"error": str(error)}
+            record = self.jobs.get(job_id, steps=False) or {}
+            text = str(reply.get("log") or "")
+            if text.strip():
+                self.jobs.add_log(job_id, text.splitlines(), replace=True)
+            outcome = reply.get("result") if isinstance(reply.get("result"), dict) else None
+            if outcome is not None:
+                state = outcome.get("state") if outcome.get("state") in ("done", "failed") else "interrupted"
+                steps = outcome.get("steps") if isinstance(outcome.get("steps"), list) else []
+                self.jobs.set_steps(job_id, {i: (str(s[0]), str(s[1]) if len(s) > 1 else "")
+                                             for i, s in enumerate(steps) if isinstance(s, list) and s})
+                error = str(outcome.get("error") or "")
+                self.jobs.update(job_id, state=state, error=error,
+                                 failed_step=outcome.get("failed_step", -1) if state == "failed" else -1)
+            elif replaced:
+                state, error = "interrupted", ("Система на диске хоста заменена (другой machine-id: восстановление "
+                                               "образа или переустановка), итога задания на хосте нет")
+                self.jobs.update(job_id, state=state, error=error)
+            elif reply.get("running"):
+                state, error = "interrupted", ("Задание прервано: Recovery не записал итог (сбой питания или "
+                                               "перезагрузка во время шага), см. журнал")
+                self.jobs.update(job_id, state=state, error=error)
+            elif reply.get("pending") or reply.get("expired"):
+                state, error = "expired", "Хост загрузил систему, не выполнив задание: DNO Recovery не загрузился вовремя"
+                self.jobs.update(job_id, state=state, error=error)
+            elif reply.get("error"):
+                state, error = "interrupted", "Итог задания не прочитан: %s" % reply["error"]
+                self.jobs.update(job_id, state=state, error=error)
+            else:
+                state = record.get("state") if record.get("state") in ("done", "failed") else (
+                    "interrupted" if record.get("state") == "running" else "expired")
+                error = record.get("error") or ("Итога задания на хосте нет" if state != "done" else "")
+                self.jobs.update(job_id, state=state, error=error)
+            if not reply.get("other"):
+                connection.run_quiet(["recovery", _encode({"action": "job_clear", "job": job_id,
+                                                           "op": uuid.uuid4().hex})], timeout=60)
+        finally:
+            connection.close()
+        with self._lock:
+            self._inspections.pop(session.iid, None)
+        note = "Задание выполнено, хост в системе" if state == "done" else "Задание: %s" % (error or state)
+        session.job = dict(session.job, state=state, error=error if state != "done" else "")
+        self.agents.drop(session, phase="Хост в системе", note=note)
 
     def _recovery_iso(self, run: _Run, connection: RecoveryLink, result: dict[str, Any]) -> None:
         from .live_source import LiveSource
@@ -1147,41 +1760,9 @@ class PartitionService:
         if action in ("install", "status"):
             params.update(peer=self._recovery_address(self._core_address(connection)), port=self._recovery_port(),
                           public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password())
-        if action == "install" and run.body.get("boot_only"):
-            self._state(run, "preparing", "Проверка образа и добавление DNO Recovery в меню UEFI")
-            params.update(action="boot_entry", esp_partuuid=run.body["esp_partuuid"], sha256=recovery_image.SHA256)
-            reply = connection.run_script(["recovery", _encode(params)], timeout=180)
-        elif action == "install":
-            self._state(run, "preparing", "Проверка и передача образа Recovery")
-            path = run.body.get("path")
-            if path is None:
-                try:
-                    handle = recovery_image.IMAGE.open("rb")
-                except OSError as error:
-                    raise RemoteError(f"Не удалось открыть образ DNO Recovery {recovery_image.IMAGE}") from error
-            else:
-                with session_user.as_user(run.owner):
-                    handle = open(path, "rb")
-            with handle:
-                size = handle.seek(0, 2)
-                if not 0 < size <= 1024 ** 3:
-                    raise RemoteError("Размер UKI должен быть от 1 байта до 1 ГиБ")
-                handle.seek(0)
-                digest = hashlib.file_digest(handle, "sha256").hexdigest()
-                if path is None and digest != recovery_image.SHA256:
-                    raise RemoteError("Не совпала SHA-256 штатного образа DNO Recovery")
-                handle.seek(0)
-                params.update(size=size, sha256=digest)
-                if run.body.get("esp_partuuid"):
-                    params["esp_partuuid"] = run.body["esp_partuuid"]
-                connection.install()
-                channel = connection.channel(["recovery", _encode(params)], name="recovery")
-                try:
-                    reply = self._pump_iso(run, channel, handle, hashlib.sha256(), size)
-                finally:
-                    channel.close()
-                if reply.get("sha256") != digest:
-                    raise RemoteError("Не совпала контрольная сумма Recovery")
+        if action == "install":
+            reply = self._put_recovery_image(run, connection, params, run.body.get("path"), run.body.get("esp_partuuid"),
+                                             bool(run.body.get("boot_only")))
         else:
             if action == "status":
                 try:
@@ -1192,7 +1773,48 @@ class PartitionService:
             reply = connection.run_script(["recovery", _encode(params)], timeout=180)
             if action == "status":
                 result["target"] = RecoveryTarget.model_validate(reply["target"]).model_dump()
+                self._remember_target(run.iid, result["target"])
+                result["job_reason"] = self.job_reason(run.iid)
         result["notes"] = reply["notes"]
+
+    def _put_recovery_image(self, run: _Run, connection: CloneConnection, params: dict[str, Any], path: Any = None,
+                            esp_partuuid: str | None = None, boot_only: bool = False) -> dict[str, Any]:
+        """Установка или обновление DNO Recovery на разделе EFI хоста: образ из сборки ядра (path - свой файл UKI)
+        или, если штатный образ уже на месте, только настройки и запись UEFI (boot_only)."""
+        if boot_only:
+            self._state(run, "preparing", "Проверка образа и добавление DNO Recovery в меню UEFI")
+            params.update(action="boot_entry", esp_partuuid=esp_partuuid, sha256=recovery_image.SHA256)
+            return connection.run_script(["recovery", _encode(params)], timeout=180)
+        self._state(run, "preparing", "Проверка и передача образа Recovery")
+        if path is None:
+            try:
+                handle = recovery_image.IMAGE.open("rb")
+            except OSError as error:
+                raise RemoteError(f"Не удалось открыть образ DNO Recovery {recovery_image.IMAGE}") from error
+        else:
+            with session_user.as_user(run.owner):
+                handle = open(path, "rb")
+        with handle:
+            size = handle.seek(0, 2)
+            if not 0 < size <= 1024 ** 3:
+                raise RemoteError("Размер UKI должен быть от 1 байта до 1 ГиБ")
+            handle.seek(0)
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            if path is None and digest != recovery_image.SHA256:
+                raise RemoteError("Не совпала SHA-256 штатного образа DNO Recovery")
+            handle.seek(0)
+            params.update(size=size, sha256=digest)
+            if esp_partuuid:
+                params["esp_partuuid"] = esp_partuuid
+            connection.install()
+            channel = connection.channel(["recovery", _encode(params)], name="recovery")
+            try:
+                reply = self._pump_iso(run, channel, handle, hashlib.sha256(), size)
+            finally:
+                channel.close()
+            if reply.get("sha256") != digest:
+                raise RemoteError("Не совпала контрольная сумма Recovery")
+        return reply
 
     @staticmethod
     def _core_address(connection: CloneConnection) -> str:

@@ -69,6 +69,7 @@ add_library(dnoclient STATIC
     src/ui/common/clientsettings.h src/ui/common/clientsettings.cpp
     src/ui/settings/coresettings.h src/ui/settings/coresettings.cpp
     src/ui/common/hintlabel.h src/ui/common/hintlabel.cpp
+    src/ui/common/recoverystate.h src/ui/common/recoverystate.cpp
     src/ui/common/credentialselector.h src/ui/common/credentialselector.cpp
     src/ui/common/importwarnings.h
     src/ui/common/checkablecombo.h src/ui/common/checkablecombo.cpp

@@ -10,12 +10,18 @@ import threading
 from typing import Any
 
 import agent
+import job_runner
 from boot_menu import BootMenu
 from image_menu import ImageMenu
 from disk_menu import DiskMenu
 from console import (Back, TOOLS, TOOL_DISKS, TOOL_EFI, TOOL_IMAGES, TOOL_INSTALL, TOOL_JOURNAL, TOOL_NETWORK,
                      TOOL_POWEROFF, TOOL_SMART)
+from profile_efi import start_session_log
 import remote_clone as host
+
+# Экран консоли для ядра (agent.activity) по пункту меню.
+ACTIVITY = {TOOL_INSTALL: "install", TOOL_IMAGES: "images", TOOL_DISKS: "disks", TOOL_EFI: "efi",
+            TOOL_SMART: "smart", TOOL_JOURNAL: "menu", TOOL_NETWORK: "network"}
 
 
 def serial(text: str) -> None:
@@ -40,6 +46,8 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         self.job: dict[str, Any] | None = None
         # В профиле есть пароль консоли: инструменты открываются после его ввода (вход оператора - без него).
         self.locked = False
+        # Загрузка для задания DNO Recovery: экран задания, пока оно идёт или не выполнено.
+        self.job_mode = False
 
     def unlock(self, cancel: bool = False) -> bool:
         """Пароль консоли из профиля (хэш ядра). cancel - Esc отменяет ввод, иначе экран ждёт верный пароль."""
@@ -65,6 +73,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
     def reboot(self) -> None:
         if agent.lock.locked() or host.lease_holder():
             raise ValueError("Диск занят: дождитесь окончания операции")
+        agent.announce_leaving("reboot")
         os.sync()
         subprocess.run(["reboot", "-f"], check=True)
 
@@ -84,16 +93,34 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         address = self.ask("IPv4 (пусто для DHCP)")
         if address:
             cfg = dict(address=address, prefix=self.ask("Префикс"), gateway=self.ask("Шлюз"), dns=self.ask("DNS"))
+        else:
+            # Карта из профиля получает адрес так же, как в системе (тот же идентификатор клиента DHCP).
+            net = (getattr(self, "profile", None) or {}).get("network") or {}
+            if net.get("dhcp") and net.get("mac") == cards[index][0]:
+                cfg = dict(dhcp=True, client_id=net.get("client_id", ""), address=net.get("address", ""))
         self.header("Настройки сети")
-        self.line(2, "Применение настроек IPv4..." if cfg else "Получение адреса по DHCP...")
+        self.line(2, "Применение настроек IPv4..." if cfg and not cfg.get("dhcp") else "Получение адреса по DHCP...")
         self.screen.refresh()
         self.next_refresh = 0
         agent.network(cards[index][1], cfg)
 
-    def start_workers(self, cfg: dict[str, Any]) -> None:
-        """Ручной запуск: Recovery сам набирает ядро (повторяя, пока оно не ответит) и рядом принимает
-        прямое подключение ядра («Подключиться по IP», прежние версии dno-tool)."""
-        self.worker = agent.start(dict(cfg, persistent=True), cancel=self.cancel)
+    def connect_core(self, cfg: dict[str, Any]) -> None:
+        """Вид загрузки и связь с ядром. При любом виде загрузки Recovery сам набирает ядро: ядро не хранит
+        сеансы Recovery, и после его перезапуска сеанс возвращается только так. Задание от связи не зависит
+        (ход видно в программе, когда ядро на связи)."""
+        self.job_mode = cfg.get("boot") == "job"
+        # Вход по запросу оператора (BootNext): хост ведёт ядро.
+        self.operator = not self.job_mode and bool(cfg.get("peer") and cfg.get("automatic"))
+        if cfg.get("peer"):
+            self.start_workers(cfg, automatic=self.job_mode or self.operator)
+        if self.job_mode:
+            threading.Thread(target=self.run_job, args=(cfg,), name="job", daemon=True).start()
+
+    def start_workers(self, cfg: dict[str, Any], automatic: bool = False) -> None:
+        """Recovery сам набирает ядро (повторяя, пока оно не ответит) и рядом принимает прямое подключение
+        ядра («Подключиться по IP», вход оператора). automatic - правило простоя входа оператора и задания:
+        30 минут без связи с ядром по обоим каналам и без операции - перезагрузка."""
+        self.worker = agent.start(dict(cfg, persistent=True), automatic, cancel=self.cancel)
         self.listener = agent.start(dict(cfg, listen=True, quiet=True), cancel=self.cancel)
 
     def operator_screen(self) -> None:
@@ -111,13 +138,60 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                              ["Отмена", "Перезагрузить"], section="Перезагрузка") == 1:
                 if agent.lock.locked() or host.lease_holder():
                     raise ValueError("Диск занят: дождитесь окончания операции оператора")
+                agent.announce_leaving("reboot")
                 os.sync()
                 subprocess.run(["reboot", "-f"], check=True)
         except Exception as error:
             agent.record(str(error))
             self.choose("Ошибка", str(error).splitlines() or ["Ошибка"], section="Сеанс оператора")
 
+    def run_job(self, cfg: dict[str, Any]) -> None:
+        """Задание: выполнено - возврат в систему; ошибка - Recovery ждёт оператора (экран задания)."""
+        if job_runner.run(cfg):
+            agent.announce_leaving("reboot")
+            try:
+                job_runner.return_to_system(cfg)
+            except Exception as error:  # noqa: BLE001 - перезагрузку можно выполнить с консоли
+                agent.record(f"Перезагрузка не выполнена: {error}")
+        else:
+            agent.mode = "operator"
+
+    def job_screen(self) -> None:
+        """Экран задания: журнал, после ошибки - переход в обычный режим и перезагрузка."""
+        action = self.job_view()
+        try:
+            if action == 0:
+                self.choose("Журнал", agent.journal[::-1] or ["Пусто"], section="Задание DNO Recovery")
+            elif action == 1:
+                if self.choose("Перейти в обычный режим? Локальные инструменты меняют диски наравне с оператором.",
+                               ["Отмена", "Обычный режим"], section="Задание DNO Recovery") == 1 \
+                        and self.unlock(cancel=True):
+                    self.job_mode = False
+                    agent.record("Обычный режим консоли")
+            elif self.choose("Перезагрузить компьютер?", ["Отмена", "Перезагрузить"],
+                             section="Задание DNO Recovery") == 1:
+                self.reboot()
+        except Exception as error:
+            agent.record(str(error))
+            self.choose("Ошибка", str(error).splitlines() or ["Ошибка"], section="Задание DNO Recovery")
+
+    def read_identity(self) -> None:
+        """Признаки машины для сопоставления с хостом списка (MAC, DMI, machine-id системы с её корня).
+        Корень подключается только для чтения на время чтения, под замком дисков."""
+        try:
+            agent.identity = host.host_identity()
+            with agent.lock:
+                if host.lease_holder():
+                    return
+                with host.SystemFstab() as fstab:
+                    if fstab:
+                        agent.identity = host.host_identity(host.AGENT_SYSROOT)
+        except Exception as error:  # noqa: BLE001 - без признаков ядро сопоставит хост по адресу
+            agent.record(f"Признаки машины: {error}")
+
     def run(self) -> None:
+        if agent.clock_warning():
+            agent.record(agent.clock_warning())
         try:
             self.profile = cfg = agent.boot_request()
             self.locked = bool(cfg.get("password"))
@@ -130,24 +204,32 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                     except Exception as error:
                         agent.record("Сеть: " + str(error))
                 host.write_json(host.AGENT_CONFIG, {"method": "recovery", "root": cfg.get("root", {})})
+                agent.profile = cfg
+                agent.mode = cfg.get("boot") or "manual"
                 agent.automatic_boot = bool(cfg.get("automatic"))
-                if cfg.get("peer") and cfg.get("automatic"):
-                    # Вход по запросу оператора (BootNext): ядро подключается к Recovery само.
-                    self.worker = agent.start(dict(cfg, listen=True), True, cancel=self.cancel)
-                    self.operator = True
-                elif cfg.get("peer"):
-                    self.start_workers(cfg)
+                if cfg.get("boot") != "job":
+                    threading.Thread(target=self.read_identity, name="identity", daemon=True).start()
+                start_session_log(cfg, lambda: agent.lock.locked() or bool(host.lease_holder()))
+                self.connect_core(cfg)
         except Exception as error:
             agent.record(str(error))
         serial("DNO Recovery ready")
         while True:
+            if self.job_mode:
+                agent.activity = "job"
+                self.job_screen()
+                continue
             if self.operator:
+                agent.activity = "operator"
                 self.operator_screen()
                 continue
             if self.locked:
+                agent.activity = "locked"
                 self.unlock()
                 continue
+            agent.activity = "menu"
             i = self.choose("Обслуживание", [title for title, _ in TOOLS], True)
+            agent.activity = ACTIVITY.get(i, "menu")
             try:
                 if i == TOOL_JOURNAL:
                     self.choose("Журнал", agent.journal[::-1] or ["Пусто"])
@@ -184,6 +266,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                     elif self.dialog("Выключить компьютер?" if i == TOOL_POWEROFF else "Перезагрузить компьютер?",
                                      ["Recovery завершится, несохранённые изменения UEFI будут потеряны."],
                                      ("Отмена", "Выключить" if i == TOOL_POWEROFF else "Перезагрузить")) == 1:
+                        agent.announce_leaving("poweroff" if i == TOOL_POWEROFF else "reboot")
                         os.sync()
                         subprocess.run(["poweroff" if i == TOOL_POWEROFF else "reboot", "-f"], check=True)
             except Back:

@@ -25,6 +25,10 @@ TOOLS = (
     ("Перезагрузка", "Завершить Recovery и перезагрузить компьютер по настройкам UEFI."),
     ("Выключение", "Завершить Recovery и отключить питание компьютера."),
 )
+# Бегущая строка (Console.ticker): пауза в начале круга, шаг сдвига в секундах и разделитель повторов.
+TICKER_HOLD = 2.0
+TICKER_STEP = 0.2
+TICKER_GAP = "   *   "
 # Номера пунктов TOOLS. Разделители рисуются перед пунктами из SEPARATED.
 TOOL_INSTALL, TOOL_IMAGES, TOOL_DISKS, TOOL_EFI, TOOL_SMART, TOOL_JOURNAL, TOOL_NETWORK, TOOL_REBOOT, TOOL_POWEROFF = range(9)
 SEPARATED = (3, 5, 7)
@@ -120,6 +124,20 @@ class Console:
         except curses.error:
             pass  # Размер окна мог измениться между getmaxyx и выводом.
 
+    def ticker(self, y: int, x: int, text: str, style: int = 0, limit: int | None = None) -> None:
+        """Строка, которая не помещается, бежит по кругу: сначала стоит TICKER_HOLD с, затем сдвигается на знак
+        за TICKER_STEP с. Пока она бежит, экран перерисовывается чаще (ожидание клавиши - TICKER_STEP)."""
+        room = min(self.w - x, limit if limit is not None else self.w)
+        text = clean(text)
+        if room < 1 or len(text) <= room:
+            self.put(y, x, text, style, limit)
+            return
+        loop = text + TICKER_GAP
+        cycle = TICKER_HOLD + len(loop) * TICKER_STEP
+        shift = max(0, int((time.monotonic() % cycle - TICKER_HOLD) / TICKER_STEP)) % len(loop)
+        self.put(y, x, (loop + loop)[shift:shift + room], style, room)
+        self.screen.timeout(int(TICKER_STEP * 1000))
+
     def line(self, row: int, text: str) -> None:
         self.put(row, 2, text, self.warn)
 
@@ -150,8 +168,8 @@ class Console:
         status = agent.status
         if agent.transfer["active"]:
             status += "   " + transfer_text()
-        self.put(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
-                 split - 3 if wide else self.w - 4)
+        self.ticker(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
+                    split - 3 if wide else self.w - 4)
         if wide:
             self.put(2, split + 3, "IPv4  " + (ip or "нет адреса"), self.good if ip and not error else self.warn)
             self.put(y, 2, "ИНСТРУМЕНТЫ", self.accent)
@@ -181,7 +199,7 @@ class Console:
         self.put(y, x, "СЕТЬ", self.accent)
         self.put(y + 1, x, interface or "Ethernet не найден", self.bright)
         self.put(y + 2, x, "Шлюз  " + (gateway or "нет"))
-        self.put(y + 3, x, error or tip, self.warn if error else 0)
+        self.ticker(y + 3, x, error or tip, self.warn if error or tip.startswith("Нет") else 0, self.w - x - 1)
         self.put(y + 5, x, "СВОБОДНО ОЗУ", self.accent)
         self.put(y + 6, x, self.ram)
         self.put(y + 8, x, f"НАКОПИТЕЛИ   {len(self.drives)}", self.accent)
@@ -197,8 +215,8 @@ class Console:
         """Recovery, загруженный оператором: только общие сведения и журнал операций.
 
         Возвращает 0 - журнал целиком, 1 - переход в обычный режим, 2 - перезагрузка."""
-        self.screen.timeout(1000)
         while True:
+            self.screen.timeout(1000)
             self.header("Сеанс оператора")
             self.refresh_info()
             ip, _, _, error = self.net
@@ -207,8 +225,8 @@ class Console:
             status = agent.status
             if agent.transfer["active"]:
                 status += "   " + transfer_text()
-            self.put(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
-                     split - 3 if wide else self.w - 4)
+            self.ticker(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
+                        split - 3 if wide else self.w - 4)
             if wide:
                 self.put(2, split + 3, "IPv4  " + (ip or "нет адреса"), self.good if ip and not error else self.warn)
                 for row in range(4, self.h - 3):
@@ -234,13 +252,80 @@ class Console:
             if key == curses.KEY_F10:
                 return 2
 
+    def job_view(self) -> int:
+        """Задание DNO Recovery: шаги с состояниями, текущий шаг и журнал.
+
+        Возвращает 0 - журнал целиком, 1 - переход в обычный режим, 2 - перезагрузка (1 и 2 - только когда
+        задание не выполняется)."""
+        import job_runner
+
+        marks = {"pending": "·", "running": "▶", "done": "✓", "failed": "✗"}
+        while True:
+            self.screen.timeout(1000)
+            job = job_runner.public()
+            running = job.get("state") in ("checking", "running", None)
+            self.header("Задание")
+            self.refresh_info()
+            ip, _, _, error = self.net
+            wide = self.w >= 70 and self.h >= 22
+            split = self.w // 2 if wide else self.w
+            title = {"checking": "Проверка разметки перед заданием", "running": "Выполняется задание",
+                     "done": "Задание выполнено, возврат в систему", "failed": "Задание не выполнено"}.get(
+                job.get("state"), "Подготовка задания")
+            self.put(2, 2, title, self.warn if job.get("state") == "failed" else self.good if job.get("state") == "done"
+                     else self.bright, split - 3 if wide else self.w - 4)
+            if wide:
+                self.put(2, split + 3, "IPv4  " + (ip or "нет адреса"), self.good if ip and not error else self.warn)
+                for row in range(4, self.h - 3):
+                    self.put(row, split, "│", self.accent)
+                self.side_panel(4, split + 3, agent.status)
+            width = split - 4
+            row = 4
+            self.put(row, 2, "ШАГИ", self.accent)
+            row += 1
+            texts = (agent.profile.get("job") or {}).get("texts") or []
+            steps = job.get("steps") or []
+            room = max(3, (self.h - 3 - row) // 2)
+            current = max(0, job.get("step", 0) or 0)
+            first = max(0, min(current - room // 2, len(texts) - room))
+            for number in range(first, min(len(texts), first + room)):
+                mark = steps[number][0] if number < len(steps) else "pending"
+                style = self.warn if mark == "failed" else self.good if mark == "done" else \
+                    self.bright if mark == "running" else 0
+                self.put(row, 2, f"{marks.get(mark, '·')} {number + 1}. {texts[number]}", style, width)
+                row += 1
+            if job.get("error"):
+                for line in textwrap.wrap(job["error"], max(10, width))[:3]:
+                    self.put(row, 2, line, self.warn, width)
+                    row += 1
+            row += 1
+            self.put(row, 2, "ЖУРНАЛ", self.accent)
+            for i, line in enumerate(agent.journal[::-1][:max(0, self.h - 4 - row)]):
+                self.put(row + 1 + i, 2, line, 0, width)
+            if running:
+                self.put(self.h - 2, 2, "Не выключайте компьютер: идёт изменение дисков.", self.warn)
+                keys = "  F4  Журнал целиком"
+            elif job.get("state") == "failed":
+                self.put(self.h - 2, 2, "Recovery ждёт оператора. Локальные инструменты - F9.", self.warn)
+                keys = "  F4  Журнал целиком    F9  Обычный режим    F10  Перезагрузка"
+            else:
+                keys = "  F4  Журнал целиком"
+            self.put(self.h - 1, 0, keys.ljust(self.w), self.bar)
+            key = self.screen.getch()
+            if key in (curses.KEY_F4, 10, 13, curses.KEY_ENTER):
+                return 0
+            if key == curses.KEY_F9 and job.get("state") == "failed":
+                return 1
+            if key == curses.KEY_F10 and job.get("state") == "failed":
+                return 2
+
     def choose(self, title: str, options: list[str], main: bool = False, section: str = "", start: int = 0,
                preview: Any = None, preview_rows: int = 0) -> int:
         """Список с выбором. preview(index, row, width) рисует пояснение выбранной строки в preview_rows
         строках под списком."""
         index = self.selection if main else min(max(0, start), max(0, len(options) - 1))
-        self.screen.timeout(1000)
         while True:
+            self.screen.timeout(1000)
             self.header("Обслуживание" if main else section or TOOLS[self.selection][0])
             lines = textwrap.wrap(clean(title), max(1, self.w - 5))
             start = 3 + min(3, len(lines))
@@ -322,17 +407,17 @@ class Console:
                 index = min(len(options) - 1, max(0, index + (capacity if key == curses.KEY_NPAGE else -capacity)))
 
     def tree_checklist(self, title: str, groups: list[tuple[str, list[dict[str, Any]]]], section: str = "",
-                       total: Any = None) -> set[tuple[int, int]] | None:
+                       total: Any = None, marked: set[tuple[int, int]] | None = None) -> set[tuple[int, int]] | None:
         """Дерево с отметками: заголовок группы (диск) и её строки (разделы).
 
         Строка - {text, enabled, reason}. Пробел на диске отмечает или снимает все его доступные разделы,
         на разделе - только его; Enter - дальше, Esc - None. Возвращает пары (номер группы, номер строки);
-        total(отмеченные) - подпись внизу."""
+        total(отмеченные) - подпись внизу, marked - отметки при показе."""
         rows: list[tuple[int, int]] = []
         for g, (_, items) in enumerate(groups):
             rows.append((g, -1))
             rows += [(g, i) for i in range(len(items))]
-        marked: set[tuple[int, int]] = set()
+        marked = set(marked or ())
         index, error = 0, ""
         self.screen.timeout(1000)
         while True:

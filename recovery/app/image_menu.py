@@ -64,6 +64,13 @@ def what_short(part: dict[str, Any]) -> str:
     return f"{name} ({short_device(part['path'])})" if part.get("path") else name
 
 
+def whole_text(disk: dict[str, Any], parts: list[dict[str, Any]]) -> str:
+    """Пункт «диск образа целиком»: диск, число разделов, размер (на диске этого компьютера - новая разметка)."""
+    count = sum(1 for p in parts if p.get("disk") == disk["path"])
+    return (f"Весь диск {disk['path']}: {plural(count, 'раздел', 'раздела', 'разделов')}, "
+            f"{model.size_text(disk.get('size') or 0)}, с новой разметкой")
+
+
 def image_text(item: dict[str, Any]) -> str:
     """Строка списка образов: дата, компьютер, разделы и объём, имя файла."""
     source = item.get("host") or "компьютер неизвестен"
@@ -450,60 +457,73 @@ class ImageMenu(Console):
                 section=section)
             return
         own = sum(1 for it in items if it.get("own"))
-        title = ("Шаг 1 из 3. Выберите образ: сначала образы этого компьютера, новые сверху" if own else
-                 "Шаг 1 из 3. Образов этого компьютера нет: образы других компьютеров, новые сверху")
+        title = ("Шаг 1 из 4. Выберите образ: сначала образы этого компьютера, новые сверху" if own else
+                 "Шаг 1 из 4. Образов этого компьютера нет: образы других компьютеров, новые сверху")
         if catalog.get("more"):
             title += f" (показаны первые {len(items)})"
+        start = 0
         while True:
-            i = self.choose(title, [image_text(it) for it in items], section=section)
+            i = self.choose(title, [image_text(it) for it in items], section=section, start=start)
             if i < 0:
                 return
-            item = items[i]
-            parts = item["partitions"]
-            marked: list[bool] = [True] * len(parts)
-            disks: list[dict[str, Any]] | None = None
-            while True:
-                whole: dict[str, Any] | None = None
-                if len(parts) == 1:
-                    chosen = parts
-                elif item.get("disks"):
-                    # Дерево, как при сохранении: диск и его разделы. Отмеченный целиком диск образа можно
-                    # восстановить диском целиком.
-                    tree = self.pick_tree(item, parts, section)
-                    if tree is None:
-                        break
-                    chosen, whole = tree
-                else:
-                    picked = self.checklist(f"Шаг 2 из 3. Что восстановить из {item['name']}? Пробел - отметить "
-                                            "или снять отметку, Enter - дальше", [image_part_text(p) for p in parts],
-                                            marked, section=section, empty="Отметьте хотя бы один раздел")
-                    if picked is None:
-                        break
-                    marked = [n in picked for n in range(len(parts))]
-                    chosen = [parts[n] for n in picked]
-                if disks is None:
-                    disks = self.local_disks()
-                if whole is not None:
-                    how = self.choose(f"Диск {whole['path']} отмечен целиком. Как его восстановить?", [
-                        "Диском целиком: на диск этого компьютера, с новой таблицей разделов",
-                        "Только разделы: по одному, на выбранные места"], section=section)
-                    if how < 0:
-                        continue
-                    if how == 0:
-                        if self.restore_whole(item, whole, disks):
-                            return
-                        continue
-                done = (self.restore_target(item, chosen[0], disks) if len(chosen) == 1
-                        else self.restore_many(item, chosen, disks))
-                if done:
-                    return
-                if len(parts) == 1:
-                    break
+            start = i
+            if self.restore_item(items[i], section):
+                return
 
-    def pick_tree(self, item: dict[str, Any], parts: list[dict[str, Any]],
-                  section: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None] | None:
-        """Шаг 2: дерево «диск образа - разделы». Ответ - отмеченные разделы и диск образа, если отмечен целиком
-        только он (и образ хранит диск целиком); None - Esc."""
+    def restore_item(self, item: dict[str, Any], section: str) -> bool:
+        """Шаги 2-4 для выбранного образа: что восстановить (диск целиком или разделы), куда, подтверждение.
+        False - вернуться к списку образов."""
+        parts = item["partitions"]
+        whole = [d for d in item.get("disks") or [] if d.get("whole")]
+        disks: list[dict[str, Any]] | None = None
+        marked: set[tuple[int, int]] | list[bool] | None = None
+        start = 0
+        while True:
+            k = len(whole)
+            if whole:
+                options = [whole_text(d, parts) for d in whole]
+                options.append("Отдельные разделы: отметить нужные и выбрать место каждому")
+                k = self.choose(f"Шаг 2 из 4. Что восстановить из образа {item['name']}?", options,
+                                section=section, start=start)
+                if k < 0:
+                    return False
+                start = k
+            if disks is None:
+                disks = self.local_disks()
+            if k < len(whole):
+                if self.restore_whole(item, whole[k], disks):
+                    return True
+                continue
+            if len(parts) == 1:
+                chosen = parts
+            else:
+                picked = self.pick_parts(item, parts, section, marked, preset=not whole)
+                if picked is None:
+                    if whole:
+                        continue
+                    return False
+                chosen, marked = picked
+            done = (self.restore_target(item, chosen[0], disks) if len(chosen) == 1
+                    else self.restore_many(item, chosen, disks))
+            if done:
+                return True
+            if len(parts) == 1 and not whole:
+                return False
+
+    def pick_parts(self, item: dict[str, Any], parts: list[dict[str, Any]], section: str, marked: Any,
+                   preset: bool) -> tuple[list[dict[str, Any]], Any] | None:
+        """Шаг 2: какие разделы образа восстановить. Образ с описанием дисков - дерево «диск - разделы»
+        (Пробел на строке диска отмечает все его разделы), иначе список. preset - всё отмечено сразу
+        (когда диска целиком на выбор нет). Ответ - разделы и отметки для повторного показа; None - Esc."""
+        title = f"Шаг 2 из 4. Какие разделы восстановить из образа {item['name']}?"
+        if not item.get("disks"):
+            marks = marked if isinstance(marked, list) else [preset] * len(parts)
+            picked = self.checklist(f"{title} Пробел - отметить или снять отметку, Enter - дальше",
+                                    [image_part_text(p) for p in parts], marks, section=section,
+                                    empty="Отметьте хотя бы один раздел")
+            if picked is None:
+                return None
+            return [parts[n] for n in picked], [n in picked for n in range(len(parts))]
         meta = {d["path"]: d for d in item.get("disks") or []}
         members: dict[str, list[dict[str, Any]]] = {}
         for part in parts:
@@ -514,25 +534,21 @@ class ImageMenu(Console):
             disk = meta.get(path) or {}
             head = f"{path or 'диск неизвестен'}   {model.size_text(disk.get('size') or 0)}   " \
                    f"{disk.get('model') or ''}".rstrip()
-            if disk.get("whole"):
-                head += "   (можно восстановить целиком)"
             groups.append((head, [dict(text=image_part_text(p), enabled=True, reason="") for p in members[path]]))
+        if not isinstance(marked, set):
+            marked = {(g, i) for g, (_, rows) in enumerate(groups) for i in range(len(rows))} if preset else set()
 
-        def volume(marked: set[tuple[int, int]]) -> str:
-            size = sum(int(members[paths[g]][i].get("bytes") or 0) for g, i in marked)
-            return f"Отмечено разделов: {len(marked)}, в образе {model.size_text(size)}"
+        def volume(chosen: set[tuple[int, int]]) -> str:
+            if not chosen:
+                return "Отметьте разделы: Пробел на разделе или на строке диска (все его разделы)"
+            size = sum(int(members[paths[g]][i].get("bytes") or 0) for g, i in chosen)
+            return f"Отмечено разделов: {len(chosen)}, в образе {model.size_text(size)}"
 
-        marked = self.tree_checklist(f"Шаг 2 из 3. Что восстановить из {item['name']}? Пробел на диске отмечает его "
-                                     "целиком, на разделе - один раздел", groups, section=section, total=volume)
-        if marked is None:
+        chosen = self.tree_checklist(f"{title} Пробел - отметить раздел, на строке диска - все его разделы",
+                                     groups, section=section, total=volume, marked=marked)
+        if chosen is None:
             return None
-        chosen = [members[paths[g]][i] for g, i in sorted(marked)]
-        used = {g for g, _ in marked}
-        if len(used) == 1:
-            g = next(iter(used))
-            if len(marked) == len(members[paths[g]]) and (meta.get(paths[g]) or {}).get("whole"):
-                return chosen, meta[paths[g]]
-        return chosen, None
+        return [members[paths[g]][i] for g, i in sorted(chosen)], set(chosen)
 
     def restore_whole(self, item: dict[str, Any], image_disk: dict[str, Any], disks: list[dict[str, Any]]) -> bool:
         """Диск образа целиком на диск этого компьютера: диск, выравнивание, план, подтверждение, запуск.
@@ -546,8 +562,8 @@ class ImageMenu(Console):
                   + ("   (меньше диска образа)" if int(d.get("size") or 0) < size else "") for d in disks]
         start = 0
         while True:
-            n = self.choose(f"Шаг 3 из 3. На какой диск восстановить {image_disk['path']} "
-                            f"({model.size_text(size)}) образа? Все данные диска будут удалены", labels,
+            n = self.choose(f"Шаг 3 из 4. На какой диск этого компьютера восстановить диск {image_disk['path']} образа "
+                            f"({model.size_text(size)})? Все данные выбранного диска будут удалены", labels,
                             section=section, start=start)
             if n < 0:
                 return False
@@ -556,7 +572,7 @@ class ImageMenu(Console):
             align = "keep"
             if int(target.get("size") or 0) >= size + ALIGN_MIN:
                 extra = int(target.get("size") or 0) - size
-                a = self.choose(f"Диск {target['path']} больше диска образа на {model.size_text(extra)}. "
+                a = self.choose(f"Шаг 3 из 4. Диск {target['path']} больше диска образа на {model.size_text(extra)}. "
                                 "Что сделать с лишним местом?", [text for _, text in ALIGN_CHOICES], section=section)
                 if a < 0:
                     continue
@@ -599,7 +615,7 @@ class ImageMenu(Console):
         lines += ["", "Внимание: все разделы и данные диска " + target["path"] + " будут удалены"]
         lines += [f"Внимание: {w}" for w in info.get("warnings") or []]
         lines += ["", "Не выключайте компьютер и не отключайте сеть до конца восстановления."]
-        return self.dialog("Проверьте и подтвердите восстановление диска", lines, ("Отмена", "Восстановить"),
+        return self.dialog("Шаг 4 из 4. Проверьте и подтвердите восстановление диска", lines, ("Отмена", "Восстановить"),
                            section="Восстановление из образа") == 1
 
     def pick_choice(self, what: str, choices: list[dict[str, Any]], recommended: str, section: str,
@@ -616,7 +632,7 @@ class ImageMenu(Console):
         start = next((n for n, c in enumerate(choices) if c["value"] == recommended and c["enabled"]),
                      next(n for n, c in enumerate(choices) if c["enabled"]))
         while True:
-            k = self.choose(f"Шаг 3 из 3. Куда восстановить {what}?", labels, section=section, start=start,
+            k = self.choose(f"Шаг 3 из 4. Куда восстановить {what}?", labels, section=section, start=start,
                             preview=lambda n, row, width: self.map_preview(choices[n]["value"], disks,
                                                                            others)(row, width),
                             preview_rows=3)
@@ -663,7 +679,7 @@ class ImageMenu(Console):
         lines += ["", restore_effect(choice["value"])]
         lines += [f"Внимание: {w}" for w in plan.get("warnings") or []]
         lines += ["", "Не выключайте компьютер и не отключайте сеть до конца восстановления."]
-        if self.dialog("Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
+        if self.dialog("Шаг 4 из 4. Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
                        section=section) != 1:
             return False
         target = target_text(dict(choice=choice["value"], choices=choices), disks)
@@ -706,7 +722,7 @@ class ImageMenu(Console):
                 if n < len(rows_) and rows_[n]["active"]:
                     self.map_preview(rows_[n]["choice"], disks, numbers_)(top, cells)
 
-            k = self.choose("Шаг 3 из 3. Что куда пойдёт. Enter на разделе - выбрать другое место", labels,
+            k = self.choose("Шаг 3 из 4. Что куда пойдёт. Enter на разделе - выбрать другое место", labels,
                             section=section, start=start, preview=preview, preview_rows=3)
             if k < 0:
                 return False
@@ -775,7 +791,7 @@ class ImageMenu(Console):
                   "UUID разделов могут смениться: /etc/fstab и настройки загрузчика установленной системы будут "
                   "исправлены под новые UUID.",
                   "", "Не выключайте компьютер и не отключайте сеть до конца восстановления."]
-        return self.dialog("Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
+        return self.dialog("Шаг 4 из 4. Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
                            section=section) == 1
 
     # ------------------------------------------------------------------ ход

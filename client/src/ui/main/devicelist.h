@@ -15,6 +15,7 @@
 
 class QLabel;
 class QMenu;
+class QStandardItem;
 class QStandardItemModel;
 class QVBoxLayout;
 
@@ -66,8 +67,9 @@ class DeviceListView : public QScrollArea
     Q_OBJECT
 
 public:
-    // RecordingRole - отметка записи перед подписью (hostinfo::Recording).
-    enum Role { IidRole = Qt::UserRole + 1, OnlineRole, RecordingRole };
+    // RecordingRole - отметка записи перед подписью (hostinfo::Recording), RecoveryRole - отметка
+    // DNO Recovery (recoverystate::Mark).
+    enum Role { IidRole = Qt::UserRole + 1, OnlineRole, RecordingRole, RecoveryRole };
 
     explicit DeviceListView(QWidget *parent = nullptr);
 
@@ -118,6 +120,9 @@ public:
     // Отметка перед подписью: трансляция на хосте (цвет текста) или запись (красная): удалённая
     // запись на хосте или запись трансляции на этот компьютер.
     hostinfo::Recording recordingMark(const QString &iid) const;
+    int recoveryMark(const QString &iid) const;
+    // Отметки записи и Recovery элемента (роли делегата).
+    void setMarkRoles(QStandardItem *item, const QString &iid) const;
 
 signals:
     void hostDoubleClicked(const QString &iid);

@@ -1,6 +1,7 @@
 #include "ui/main/hostinfo.h"
 
 #include "core/coreconnection.h"
+#include "ui/common/recoverystate.h"
 #include "ui/main/toolbars.h"
 
 #include <QFileInfo>
@@ -167,8 +168,97 @@ void HostInfoStore::setLocalRecordings(const QJsonArray &items)
         emit updated(iid);
 }
 
+void HostInfoStore::setRecoveryAgents(const QJsonArray &items)
+{
+    QSet<QString> seen;
+    for (const QJsonValue &value : items) {
+        applyRecoveryAgent(value.toObject());
+        seen.insert(value.toObject().value(QStringLiteral("iid")).toString());
+    }
+    for (const QString &iid : m_agents.keys()) {
+        if (!seen.contains(iid)) {
+            m_agents.remove(iid);
+            emit updated(iid);
+        }
+    }
+}
+
+void HostInfoStore::applyRecoveryAgent(const QJsonObject &data)
+{
+    const QString iid = data.value(QStringLiteral("iid")).toString();
+    if (iid.isEmpty())
+        return;
+    const QString state = data.value(QStringLiteral("state")).toString();
+    if (state == QLatin1String("off") || state == QLatin1String("failed")) {
+        if (m_agents.remove(iid))
+            emit updated(iid);
+        return;
+    }
+    if (m_agents.value(iid) == data)
+        return;
+    m_agents.insert(iid, data);
+    emit updated(iid);
+}
+
+void HostInfoStore::setRecoveryJobs(const QJsonArray &items)
+{
+    QHash<QString, QJsonObject> next;
+    // Записи от новых к старым: у хоста остаётся первая.
+    for (const QJsonValue &value : items) {
+        const QJsonObject job = value.toObject();
+        const QString iid = job.value(QStringLiteral("iid")).toString();
+        if (!iid.isEmpty() && !next.contains(iid))
+            next.insert(iid, job);
+    }
+    QSet<QString> changed;
+    for (auto it = m_jobs.cbegin(); it != m_jobs.cend(); ++it)
+        if (next.value(it.key()) != it.value())
+            changed.insert(it.key());
+    for (auto it = next.cbegin(); it != next.cend(); ++it)
+        if (!m_jobs.contains(it.key()))
+            changed.insert(it.key());
+    m_jobs = next;
+    for (const QString &iid : std::as_const(changed))
+        emit updated(iid);
+}
+
+void HostInfoStore::applyRecoveryJob(const QJsonObject &job)
+{
+    const QString iid = job.value(QStringLiteral("iid")).toString();
+    const QString id = job.value(QStringLiteral("id")).toString();
+    if (iid.isEmpty() || id.isEmpty())
+        return;
+    const QJsonObject current = m_jobs.value(iid);
+    const bool same = current.value(QStringLiteral("id")).toString() == id;
+    const bool active = recoverystate::jobActive(job.value(QStringLiteral("state")).toString());
+    if (job.value(QStringLiteral("acknowledged")).toBool() && !active) {
+        if (same) {
+            m_jobs.remove(iid);
+            emit updated(iid);
+        }
+        return;
+    }
+    // Событие о старом задании не заменяет более новое.
+    if (!current.isEmpty() && !same
+        && job.value(QStringLiteral("created")).toDouble() < current.value(QStringLiteral("created")).toDouble())
+        return;
+    if (current == job)
+        return;
+    m_jobs.insert(iid, job);
+    emit updated(iid);
+}
+
 void HostInfoStore::reload()
 {
+    m_connection->get(QStringLiteral("/partitions/agents"), this, [this](const ApiResult &result) {
+        if (result.ok)
+            setRecoveryAgents(result.object().value(QStringLiteral("items")).toArray());
+    });
+    m_connection->request("GET", QStringLiteral("/partitions/jobs"), QJsonValue(), {{QStringLiteral("active"), QStringLiteral("1")}},
+                          this, [this](const ApiResult &result) {
+                              if (result.ok)
+                                  setRecoveryJobs(result.object().value(QStringLiteral("items")).toArray());
+                          });
     m_connection->get(QStringLiteral("/recording/local"), this, [this](const ApiResult &result) {
         if (result.ok)
             setLocalRecordings(result.object().value(QStringLiteral("items")).toArray());

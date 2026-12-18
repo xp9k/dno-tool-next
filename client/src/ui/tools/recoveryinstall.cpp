@@ -4,6 +4,7 @@
 #include "protocol/recovery.h"
 #include "ui/common/hintlabel.h"
 #include "ui/common/icons.h"
+#include "ui/common/recoverystate.h"
 #include "ui/main/devicetree.h"
 
 #include <QApplication>
@@ -109,6 +110,9 @@ void RecoveryInstallDialog::loadPassword()
     m_connection->get(QStringLiteral("/partitions/agents"), this, [this](const ApiResult &result) {
         if (!result.ok)
             return;
+        // Хосты в DNO Recovery или режиме обслуживания: их состояние - в колонке «Состояние».
+        for (const QJsonValue &item : result.object().value(QStringLiteral("items")).toArray())
+            showAgent(item.toObject());
         const bool manage = m_connection->canManageMachine();
         m_password->setReadOnly(!manage);
         m_repeat->setReadOnly(!manage);
@@ -274,8 +278,22 @@ void RecoveryInstallDialog::dispatch()
     }
 }
 
+void RecoveryInstallDialog::showAgent(const QJsonObject &agent)
+{
+    const QString iid = agent.value(QStringLiteral("iid")).toString();
+    if (iid.isEmpty() || !m_tree->hostItem(iid) || m_active.values().contains(iid))
+        return;
+    const QString state = agent.value(QStringLiteral("state")).toString();
+    const bool gone = state == QLatin1String("off") || state == QLatin1String("failed");
+    setCell(iid, State, gone ? QString() : recoverystate::stateText(agent, {}));
+}
+
 void RecoveryInstallDialog::handleEvent(const QString &type, const QJsonObject &data)
 {
+    if (type == QLatin1String("partitions.agent")) {
+        showAgent(data);
+        return;
+    }
     const auto run = data.value(QStringLiteral("run_id")).toString();
     const auto iid = m_active.value(run);
     if (iid.isEmpty() || data.value(QStringLiteral("iid")).toString() != iid

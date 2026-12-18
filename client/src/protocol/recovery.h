@@ -13,6 +13,12 @@ inline constexpr quint16 screenPort = 8811;
 inline const QString espPartuuid = QStringLiteral("esp_partuuid");
 inline const QString bootOnly = QStringLiteral("boot_only");
 inline const QString waiting = QStringLiteral("waiting");
+// Задания DNO Recovery: идущие состояния записи и хода в Recovery (checking), итоги-ошибки.
+inline const QStringList jobActiveStates = {QStringLiteral("scheduled"), QStringLiteral("rebooting"),
+                                            QStringLiteral("checking"), QStringLiteral("running")};
+inline const QStringList jobProblemStates = {QStringLiteral("failed"), QStringLiteral("interrupted"),
+                                             QStringLiteral("expired")};
+inline const QString jobAction = QStringLiteral("recovery_job");
 
 struct Target {
     QString device, partuuid, fstype;

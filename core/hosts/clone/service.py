@@ -201,6 +201,8 @@ class CloneService:
         # Хост в режиме обслуживания редактора разделов (вход туда - только временным ключом редактора).
         self.partition_lock = threading.Lock()
         self.recovery_session: Callable[[str], Any] = lambda _iid: None
+        # Причина, по которой сеанс Recovery хоста недоступен (текст отказа).
+        self.recovery_refusal: Callable[[str], str] = lambda _iid: ""
         self.agent_busy: Callable[[str], bool] = lambda _iid: False
 
     # ------------------------------------------------------------------ анализ в памяти
@@ -427,7 +429,7 @@ class CloneService:
                 device = devices[0]
                 session = self.recovery_session(device.iid)
                 if not session or session.method != "recovery" or not session.link:
-                    raise Busy("Нет свободного сеанса Recovery")
+                    raise Busy(self.recovery_refusal(device.iid) or "Нет свободного сеанса Recovery")
                 if any(row.get("reboot") for row in device.rows):
                     raise Invalid("В Recovery недоступна разметка с перезагрузкой")
                 device.recovery = session

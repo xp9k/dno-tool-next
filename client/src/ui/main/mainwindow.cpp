@@ -1651,6 +1651,11 @@ void MainWindow::onEvent(const QJsonObject &event)
             m_diagnostics->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("snapshots.")) || type.startsWith(QLatin1String("clone."))
                || type.startsWith(QLatin1String("partitions."))) {
+        // Состояние DNO Recovery хостов: отметка и подсказка списка.
+        if (type == QLatin1String("partitions.agent"))
+            m_hostInfo->applyRecoveryAgent(data);
+        else if (type == QLatin1String("partitions.job"))
+            m_hostInfo->applyRecoveryJob(data.value(QStringLiteral("job")).toObject());
         if (m_diskTools)
             m_diskTools->handleEvent(type, data);
     } else if (type.startsWith(QLatin1String("pinger."))) {

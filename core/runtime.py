@@ -254,12 +254,17 @@ class CoreRuntime:
         self.clone.agent_busy = lambda iid: self.partitions.agents.get(iid) is not None
         self.clone.partition_lock = self.partitions.reservation_lock
         self.clone.recovery_session = self.partitions.available_recovery
+        self.clone.recovery_refusal = self.partitions.recovery_refusal
         self.partitions.inspected = self.clone.remember
         from core.hosts.clone.store import ImageStore
 
         self.image_store = ImageStore(self.settings_store.document, self.base)
         self.partitions.clone = self.clone
         self.partitions.image_store = self.image_store
+        from core.hosts.partitions.jobs import RecoveryJobs
+
+        self.partitions.jobs = RecoveryJobs(self.storage, self.hub.publish)
+        self.partitions.host_list = self.store.hosts
         # Приём подключений DNO Recovery: один порт на машину, у системного runtime.
         if self.tenant:
             self.recovery_listener = self.machine.recovery_listener
@@ -337,7 +342,8 @@ class CoreRuntime:
 
             set_delegate(LocalRunHub(self.hub.publish, lambda: self.jobs.client_id))
         self.store.load()
-        self.partitions.restore_recovery(self.storage.tool("recovery").hosts)
+        self.partitions.attach_recovery_data(self.storage.tool("recovery").hosts)
+        self.partitions.restore_jobs()
         self.commands.load()
         command_env.configure(self.settings_store, self.credentials)
         self._prober = ReachabilityProber(effective_max_inflight(self.settings.thread_count))
@@ -821,7 +827,8 @@ class CoreRuntime:
 
     def _accept_recovery(self, status: dict, peer: str, sock, reader) -> None:
         """Recovery подключился к слушателю: если этот хост ждёт оператор (системный runtime или пользователь
-        службы) - соединение его сеансу, иначе ручной сеанс системного runtime (консоль хоста ведёт сама)."""
+        службы) - соединение его сеансу; Recovery задания или хост списка, узнанный по признакам машины, -
+        сеанс у этого хоста; иначе ручной сеанс системного runtime (консоль хоста ведёт сама)."""
         runtimes = [self]
         if self.tenants is not None:
             from core.service.tenants import READY
@@ -830,6 +837,11 @@ class CoreRuntime:
         for runtime in runtimes:
             with context.bind(runtime.ctx):
                 if runtime.partitions.claim_recovery(status, peer, sock, reader):
+                    return
+        # Recovery задания или узнанный по признакам машины хост списка: сеанс у хоста.
+        for runtime in runtimes:
+            with context.bind(runtime.ctx):
+                if runtime.partitions.accept_known(status, peer, sock, reader):
                     return
         self.partitions.accept_manual(status, peer, sock, reader)
 

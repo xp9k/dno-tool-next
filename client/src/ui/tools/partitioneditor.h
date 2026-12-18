@@ -16,6 +16,11 @@
 // «Режим обслуживания» перезапускает хост в среду из памяти (агент ядра, action agent_enter): диски там
 // не подключены, поэтому доступны все действия; плашка над панелью показывает режим и возвращает хост
 // в систему (agent_leave). Состояние режима - событие partitions.agent и GET /partitions/agents.
+// Поле «Выполнить» выбирает, где выполнить очередь: на работающей системе или заданием DNO Recovery
+// (action recovery_job: хост перезагружается в Recovery, выполняет очередь без связи с окном и
+// возвращается в систему; проверка очереди - preview с mode=recovery). Ход и итог задания - события
+// partitions.agent и partitions.job; плашка показывает состояние хоста в Recovery. «Журналы DNO
+// Recovery на хосте» - журналы заданий ядра и журналы сеансов на разделе EFI хоста.
 // Вид окна - раздел [ui.partition_editor] config.conf.
 
 #include "ui/tools/efiboot.h"
@@ -29,6 +34,7 @@
 #include <QStringList>
 
 class QAction;
+class QComboBox;
 class QMenu;
 class QLabel;
 class QLineEdit;
@@ -131,6 +137,24 @@ public:
     void applyAgent(const QJsonObject &data);
     bool startAgent(bool leave, const QString &method = {}, bool installKexec = false);
     QWidget *agentBar() const { return m_agentBar; }
+    QLabel *agentText() const { return m_agentText; }
+
+    // Где выполнить очередь: на работающей системе или заданием DNO Recovery (с перезагрузкой хоста).
+    enum RunMode { SystemMode = 0, RecoveryMode };
+    RunMode runMode() const;
+    // Очередь выполняется заданием DNO Recovery: выбран режим «В DNO Recovery» или это окно Recovery, а сеанса
+    // Recovery у хоста нет (хост в системе).
+    bool jobMode() const;
+    void setRunMode(RunMode mode);
+    QComboBox *modeBox() const { return m_mode; }
+    // Задание DNO Recovery: очередь на хост без вопроса (его задаёт «Применить»).
+    bool startJob();
+    // Последнее задание хоста (GET /partitions/jobs, событие partitions.job); lines - новые строки журнала.
+    QJsonObject jobOf(const QString &iid) const { return m_jobs.value(iid); }
+    void applyJob(const QJsonObject &job, const QStringList &lines = {}, bool replaced = false);
+    // Окно журналов: задания хоста (журналы ядра) и журналы сеансов DNO Recovery на разделе EFI хоста.
+    QDialog *openRecoveryLogs();
+    QAction *recoveryLogsAction() const { return m_logsAction; }
     QPushButton *agentLeaveButton() const { return m_agentLeave; }
 
 signals:
@@ -180,6 +204,9 @@ private:
     bool recoveryReady() const;
     void leaveAgent();
     void updateAgentBar();
+    void loadJobs();
+    void startRecoveryCheck();
+    void acknowledgeJob(const QJsonObject &job);
 
     CoreConnection *m_connection;
     const bool m_recoveryOnly;
@@ -233,6 +260,10 @@ private:
     QWidget *m_agentBar = nullptr;
     QLabel *m_agentText = nullptr;
     QPushButton *m_agentLeave = nullptr;
+    QComboBox *m_mode = nullptr;
+    QAction *m_logsAction = nullptr;
+    QHash<QString, QJsonObject> m_jobs;
+    QStringList m_recoveryChecked;  // хосты, где проверка Recovery для задания уже запускалась
 };
 
 } // namespace dno

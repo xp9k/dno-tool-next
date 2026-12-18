@@ -26,6 +26,9 @@ DOS_LIMIT = 2 ** 32 * 512
 GPT_MAX = 128
 NAME_MAX = 36
 LIVE_BLOCKED = ("/", "/usr", "/var", "/tmp")
+# Раздел EFI с DNO Recovery и заданием: задание его не трогает (на нём журнал и итог задания).
+LOCKED_REASON = "На разделе DNO Recovery и задание: в задании его менять нельзя"
+OFFLINE_MOUNT_REASON = "В задании DNO Recovery разделы не подключаются: переключите «Выполнить» на работающую систему"
 ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,32}$")
 GUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 HEX_RE = re.compile(r"^(0x)?[0-9A-Fa-f]{1,2}$")
@@ -197,10 +200,15 @@ def fingerprint(inspect: dict[str, Any]) -> str:
 class Layout:
     """Разметка хоста по ходу очереди."""
 
-    def __init__(self, inspect: dict[str, Any]) -> None:
+    def __init__(self, inspect: dict[str, Any], offline: bool = False, locked: Any = ()) -> None:
+        """offline - разметка, какой её увидит задание DNO Recovery: система не загружена, ни один раздел
+        не подключён (прежние точки - was_mounted); locked - разделы (путь или PARTUUID), которые трогать
+        нельзя (раздел EFI с DNO Recovery и заданием)."""
         self.tools: dict[str, Any] = dict(inspect.get("tools") or {})
         # Режим обслуживания: система не загружена, её папки можно переносить.
-        self.agent = bool(inspect.get("agent"))
+        self.agent = bool(inspect.get("agent")) or offline
+        self.offline = offline
+        self.locked = {str(item).lower() for item in locked or () if item}
         # Точки /etc/fstab, чьи разделы очередь уже удалила или отформатировала: точка -> что с ней сделано.
         # Перенос такой папки скопировал бы пустую папку точки подключения с корня, а не её данные.
         self.lost: dict[str, str] = {}
@@ -216,6 +224,10 @@ class Layout:
             }
             for part in raw.get("partitions") or []:
                 disk["partitions"].append(self._partition(disk, part))
+            if offline:
+                for part in disk["partitions"]:
+                    part["was_mounted"] = part["mountpoints"] + (["[SWAP]"] if part["swap_active"] else [])
+                    part.update(mountpoints=[], swap_active=False, users=[], sessions=[])
             self._sort(disk)
             self.disks.append(disk)
 
@@ -226,7 +238,7 @@ class Layout:
             "key": raw.get("key") or raw.get("path") or "", "path": raw.get("path") or "",
             "number": int(raw.get("number") or 0), "start": int(raw.get("start") or 0),
             "size": int(raw.get("size") or 0), "fstype": raw.get("fstype") or "", "label": raw.get("label") or "",
-            "name": raw.get("partlabel") or "", "uuid": raw.get("uuid") or "",
+            "name": raw.get("partlabel") or "", "uuid": raw.get("uuid") or "", "partuuid": raw.get("partuuid") or "",
             "type": str(raw.get("type") or raw.get("parttype") or ""), "attrs": str(raw.get("attrs") or ""),
             "bootable": bool(raw.get("bootable")), "mountpoints": list(raw.get("mountpoints") or []),
             "swap_active": bool(raw.get("swap_active")), "holders": list(raw.get("holders") or []),
@@ -234,7 +246,7 @@ class Layout:
             "used": int(used) if isinstance(used, (int, float)) else None,
             "fstab_mount": raw.get("fstab_mount") or "", "role": raw.get("role") or "",
             "users": list(raw.get("users") or []), "sessions": list(raw.get("sessions") or []),
-            "new": False, "pending": [],
+            "new": False, "pending": [], "was_mounted": [],
         }
 
     @staticmethod
@@ -327,8 +339,14 @@ class Layout:
         return (bool(part["mountpoints"]) and not part["swap_active"] and not part["holders"] and not part["new"]
                 and not any(blocked(point) for point in part["mountpoints"]))
 
+    def is_locked(self, part: dict[str, Any]) -> bool:
+        return bool(self.locked) and not part["new"] and (
+            part["key"].lower() in self.locked or (part["partuuid"] or "").lower() in self.locked)
+
     def busy_reason(self, part: dict[str, Any], strict: bool = False) -> str:
         """Почему с разделом нельзя работать; strict - смонтированный раздел тоже занят (новая таблица)."""
+        if self.is_locked(part):
+            return LOCKED_REASON
         if part["mountpoints"]:
             system = [point for point in part["mountpoints"] if blocked(point)]
             if system and not self.agent:
@@ -368,6 +386,8 @@ class Layout:
 
     def resize_info(self, disk: dict[str, Any], part: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Причина, по которой размер и место не меняются, и границы изменения."""
+        if self.is_locked(part):
+            return LOCKED_REASON, {}
         fstype = part["fstype"]
         info = FS.get(fstype)
         if part["extended"] or part["logical"]:
@@ -418,6 +438,12 @@ class Layout:
         def set_(name: str, reason: str) -> None:
             result[name] = disk_reason or reason
 
+        if self.is_locked(part):
+            for name in ("delete", "format", "resize", "label", "uuid", "check", "name", "type", "flags", "move",
+                         "mount", "unmount"):
+                set_(name, LOCKED_REASON)
+            result["resize_info"] = {}
+            return result
         logicals = part["extended"] and any(p["logical"] for p in disk["partitions"])
         set_("delete", busy or ("Сначала удалите логические разделы" if logicals else ""))
         set_("format", busy or ("Расширенный раздел не форматируется" if part["extended"] else ""))
@@ -466,6 +492,9 @@ class Layout:
                     p for p in part["mountpoints"] if blocked(p)))
             else:
                 set_("unmount", "")
+        if self.offline:
+            set_("mount", OFFLINE_MOUNT_REASON)
+            set_("unmount", OFFLINE_MOUNT_REASON)
         return result
 
     def move_reason(self, part: dict[str, Any]) -> str:
@@ -920,13 +949,16 @@ def rough_text(op: Any) -> str:
     return "%s %s" % (names.get(op.get("op"), "Операция %s" % op.get("op")), target)
 
 
-def simulate(inspect: dict[str, Any], operations: Any) -> dict[str, Any]:
-    """Разметка после очереди и шаги для хоста; первая ошибка останавливает проверку остальных."""
+def simulate(inspect: dict[str, Any], operations: Any, offline: bool = False, locked: Any = ()) -> dict[str, Any]:
+    """Разметка после очереди и шаги для хоста; первая ошибка останавливает проверку остальных.
+
+    offline - очередь для задания DNO Recovery (Layout(offline=True)): подключённые сейчас разделы
+    там свободны, шаги без release."""
     if not isinstance(operations, list):
         raise ModelError("operations - список")
     if len(operations) > 200:
         raise ModelError("В очереди не больше 200 операций")
-    layout = Layout(copy.deepcopy(inspect))
+    layout = Layout(copy.deepcopy(inspect), offline=offline, locked=locked)
     items: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
     failed = False
@@ -938,7 +970,19 @@ def simulate(inspect: dict[str, Any], operations: Any) -> dict[str, Any]:
         try:
             if not isinstance(op, dict) or op.get("op") not in HANDLERS:
                 raise ModelError("Неизвестная операция: %s" % (op.get("op") if isinstance(op, dict) else op))
+            # Раздел системы, подключённый в системе, меняется в Recovery: заметка - до операции (удаление
+            # убирает раздел из разметки).
+            offline_notes = []
+            if offline and isinstance(op.get("part"), str):
+                try:
+                    target = layout.find(op["part"])[1]
+                except ModelError:
+                    target = None
+                if target is not None and target.get("was_mounted"):
+                    offline_notes.append("%s (%s) изменяется в DNO Recovery: система в это время не загружена" % (
+                        target["path"], ", ".join(target["was_mounted"])))
             text, step, warnings = HANDLERS[op["op"]](layout, op)
+            warnings = list(warnings) + [note for note in offline_notes if note not in warnings]
         except ModelError as error:
             failed = True
             items.append({"index": index, "text": rough_text(op), "error": str(error), "warnings": [], "keys": []})
@@ -946,13 +990,15 @@ def simulate(inspect: dict[str, Any], operations: Any) -> dict[str, Any]:
         keys = [k for k in (op.get("part"), "new:%s" % op.get("id") if op.get("op") == "create" else None) if k]
         for key in keys:
             try:
-                layout.find(key)[1]["pending"].append(text)
+                part = layout.find(key)[1]
             except ModelError:
-                pass
+                continue
+            part["pending"].append(text)
         step.update(index=index, text=text)
         steps.append(step)
         items.append({"index": index, "text": text, "error": "", "warnings": warnings, "keys": keys})
     return {"ok": not failed, "operations": items, "steps": steps, "disks": layout.export(),
+            "mode": "recovery" if offline else "system",
             "formats": [f for f in FORMATS if not f or has_tool(layout.tools, FS[f]["mkfs"])],
             "types": {"gpt": [{"key": k, "code": v[0], "text": v[1]} for k, v in GPT_TYPES.items()],
                       "dos": [{"key": k, "code": v[0], "text": v[1]} for k, v in DOS_TYPES.items()]},
@@ -960,3 +1006,107 @@ def simulate(inspect: dict[str, Any], operations: Any) -> dict[str, Any]:
                       "dos": [{"key": k, "text": v} for k, v in DOS_FLAGS.items()]},
             "label_max": {fs: info["label_max"] for fs, info in FS.items()},
             "fs_min": {fs: info["min"] for fs, info in FS.items()}}
+
+
+# ---------------------------------------------------------------------- задание DNO Recovery
+#
+# В Recovery имена устройств могут отличаться от имён в системе (порядок дисков /dev/sdX), поэтому
+# задание описывает диски признаками (идентификатор таблицы разделов, серийный номер, размер), а
+# Recovery переводит пути очереди на свои по этим признакам.
+
+
+def disk_identity(disk: dict[str, Any]) -> str:
+    """Признак диска, не зависящий от имени устройства."""
+    if disk.get("table_id"):
+        return "table:%s" % str(disk["table_id"]).lower()
+    if disk.get("serial"):
+        return "serial:%s:%s" % (disk["serial"], int(disk.get("size") or 0))
+    return "size:%s:%s" % (int(disk.get("size") or 0), disk.get("model") or "")
+
+
+def touched_disks(inspect: dict[str, Any], operations: list[Any]) -> set[str]:
+    """Пути дисков, которые меняет очередь (разделы ищутся по ключу и пути, new:<id> - по операции create)."""
+    owner = {}
+    for disk in inspect.get("disks") or []:
+        for part in disk.get("partitions") or []:
+            for key in (part.get("key"), part.get("path")):
+                if key:
+                    owner[key] = disk.get("path") or ""
+    created = {}
+    paths: set[str] = set()
+    for op in operations:
+        if not isinstance(op, dict):
+            continue
+        if isinstance(op.get("disk"), str) and op["disk"]:
+            paths.add(op["disk"])
+            if op.get("op") == "create" and op.get("id"):
+                created["new:%s" % op["id"]] = op["disk"]
+        part = op.get("part")
+        if isinstance(part, str) and part:
+            disk = owner.get(part) or created.get(part)
+            if disk:
+                paths.add(disk)
+    return paths
+
+
+def job_disks(inspect: dict[str, Any], paths: set[str] | None = None) -> list[dict[str, Any]]:
+    """Диски анализа для задания (paths - только эти): путь, признак и номера разделов с путями."""
+    return [{"path": disk.get("path") or "", "identity": disk_identity(disk),
+             "partitions": [{"path": part.get("path") or "", "number": int(part.get("number") or 0)}
+                            for part in disk.get("partitions") or []]}
+            for disk in inspect.get("disks") or [] if paths is None or disk.get("path") in paths]
+
+
+def path_map(expected: list[dict[str, Any]], inspect: dict[str, Any]) -> dict[str, str]:
+    """Прежние пути дисков и разделов задания -> пути этой загрузки (по признакам дисков и номерам)."""
+    found: dict[str, list[dict[str, Any]]] = {}
+    for disk in inspect.get("disks") or []:
+        found.setdefault(disk_identity(disk), []).append(disk)
+    mapping: dict[str, str] = {}
+    for item in expected:
+        matches = found.get(str(item.get("identity") or ""), [])
+        if len(matches) != 1:
+            raise ModelError("Диск %s задания %s" % (item.get("path"), "не найден" if not matches
+                                                      else "найден несколько раз (одинаковые признаки)"))
+        disk = matches[0]
+        mapping[str(item.get("path"))] = disk.get("path") or ""
+        numbers = {int(part.get("number") or 0): part.get("path") or "" for part in disk.get("partitions") or []}
+        for part in item.get("partitions") or []:
+            number = int(part.get("number") or 0)
+            if number not in numbers:
+                raise ModelError("Раздела %d на диске %s нет" % (number, disk.get("path")))
+            mapping[str(part.get("path"))] = numbers[number]
+    return mapping
+
+
+def translate(operations: list[Any], mapping: dict[str, str]) -> list[Any]:
+    """Очередь с путями дисков и разделов этой загрузки (new:<id> не меняется)."""
+    result = []
+    for op in operations:
+        if not isinstance(op, dict):
+            result.append(op)
+            continue
+        op = dict(op)
+        for key in ("disk", "part"):
+            value = op.get(key)
+            if isinstance(value, str) and value in mapping:
+                op[key] = mapping[value]
+        result.append(op)
+    return result
+
+
+def offline_fingerprint(inspect: dict[str, Any], paths: set[str] | None = None) -> str:
+    """Отпечаток разметки без подключений, подкачки и имён устройств: одинаков в системе и в Recovery.
+    paths - только эти диски (те, что меняет задание: другие диски, например флешка, могли смениться)."""
+    disks = []
+    for disk in inspect.get("disks") or []:
+        if paths is not None and disk.get("path") not in paths:
+            continue
+        parts = sorted([part.get(key) for key in (
+            "number", "start", "size", "fstype", "label", "uuid", "partuuid", "partlabel", "type", "attrs",
+            "bootable", "extended")] for part in disk.get("partitions") or [])
+        disks.append([disk_identity(disk)] + [disk.get(key) for key in ("size", "table", "table_id", "ro", "fstype")]
+                     + [parts])
+    disks.sort(key=lambda item: str(item[0]))
+    text = json.dumps(disks, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]

@@ -8,7 +8,6 @@ import datetime
 import errno
 import hashlib
 import hmac
-import ipaddress
 import json
 import queue
 import secrets
@@ -51,6 +50,9 @@ def _tls_context(direct: bool = False) -> ssl.SSLContext:
     context = load_node_tls(config, recovery_keys.private_key())
     context.load_verify_locations(cadata=base64.b64decode(recovery_image.AGENT_CERT_DER, validate=True))
     context.verify_mode = ssl.CERT_REQUIRED
+    # Сертификаты закреплены, срок не проверяется (X509_V_FLAG_NO_CHECK_TIME): так же делает Recovery,
+    # у которого часы компьютера бывают сброшены.
+    context.verify_flags |= 0x200000
     return context
 
 
@@ -124,27 +126,29 @@ def screen_status(address: str, iid: str = "") -> str:
 
 
 class RecoveryOffline(RemoteError):
-    """Прежнее соединение не отвечает. Можно подключиться повторно через F3."""
+    """Соединение с Recovery не отвечает. Recovery набирает ядро сам, пока ждёт сервер."""
 
 
 class RecoveryLink:
-    """Прямое соединение к Recovery, обратное через F3 или входящее через общий слушатель ядра.
+    """Канал ядра к Recovery одного хоста: прямое подключение ядра (direct), соединения хоста через общий
+    слушатель ядра (shared) или то и другое сразу.
 
     shared - постоянный слушатель ядра (recovery_server.RecoveryListener): своего порта нет, соединения хоста
     (первое и повторные после обрыва) слушатель отдаёт сюда (offer) уже проверенными по TLS и сопоставленными
-    с хостом."""
+    с хостом. При direct и shared вместе соединение хоста берётся первым, а без него ядро подключается само:
+    канал работает, если связь открыта хотя бы в одну сторону. Состояние канала нигде не сохраняется: после
+    перезапуска ядра Recovery подключается к нему сам."""
 
     def __init__(self, address: str, op: str, *, host: str, port: int = 0, direct: bool = False,
                  shared: Any = None) -> None:
         self.direct = direct
-        self.shared = None if direct else shared
+        self.shared = shared
         self._offers: queue.Queue[tuple[Any, Any, str] | None] = queue.Queue()
         self.context = _tls_context(direct)
         self._expected = socket.gethostbyname(host)
         # Текущий адрес хоста из списка хостов: правка адреса действует на следующей попытке связи.
         self.locate: Callable[[], str] | None = None
         self.listener: socket.socket | None = None
-        self.started = time.time()
         if self.shared is not None:
             port = port or self.shared.port or recovery_keys.DEFAULT_PORT
         elif not direct:
@@ -166,42 +170,9 @@ class RecoveryLink:
         self.closed = False
         self.wake_watch = threading.Event()
         self.last_response = 0.0
-        self.saved_at = 0.0
         # boot_id системы до перезагрузки в Recovery: тот же хост по SSH с другим boot_id загрузил систему.
         self.boot_before = ""
         self.machine_before = ""
-
-    def resume_secret(self, boot_id: str) -> str:
-        """Только для закрытого поля хранилища. Очередь команд не сохраняется."""
-        return json.dumps(dict(peer=self.request["peer"], port=self.request["port"], host=self._expected,
-                               direct=self.direct, shared=self.shared is not None,
-                               build=recovery_keys.public_certificate(), boot_id=boot_id,
-                               seen=self.last_response or self.started, boot_before=self.boot_before, machine_before=self.machine_before))
-
-    @classmethod
-    def resume(cls, secret: str, op: str, *, current_host: str = "", shared: Any = None) -> tuple[RecoveryLink, str]:
-        data = json.loads(secret)
-        address = ipaddress.IPv4Address(data["peer"])
-        if address.is_unspecified or address.is_multicast or not 1024 <= data["port"] <= 65535:
-            raise ValueError("Неверный адрес Recovery")
-        direct = data.get("direct") is True
-        pending = direct and data["boot_id"] == ""
-        if (not isinstance(data["boot_id"], str) or not (data["boot_id"] or pending)
-                or not 0 <= time.time() - data["seen"] < (600 if pending else 1800)):
-            raise ValueError("Истёк срок ожидания Recovery")
-        if data.get("build") != recovery_keys.public_certificate():
-            raise ValueError("Ключи Recovery изменились")
-        host = current_host if direct and current_host else str(ipaddress.IPv4Address(data["host"]))
-        if data.get("shared") is True and shared is not None and shared.running:
-            link = cls(str(address), op, port=shared.port, host=host, shared=shared)
-        else:
-            link = cls(local_address(host) if direct else str(address), op, port=data["port"], host=host, direct=direct)
-        link.started = data["seen"]
-        before = data.get("boot_before")
-        link.boot_before = before if isinstance(before, str) else ""
-        machine = data.get("machine_before")
-        link.machine_before = machine if isinstance(machine, str) else ""
-        return link, data["boot_id"]
 
     def _disconnect(self) -> None:
         if self.reader:
@@ -282,15 +253,18 @@ class RecoveryLink:
         except Exception:  # noqa: BLE001 - хост удалён или имя не разрешается: остаётся прежний адрес
             pass
 
-    def _take_offer(self, deadline: float) -> None:
-        """Ждём соединение хоста от общего слушателя; из нескольких берётся последнее."""
+    def _take_offer(self, deadline: float, wait: bool = True) -> bool:
+        """Соединение хоста от общего слушателя; из нескольких берётся последнее. Без wait - только уже
+        пришедшее (False, если его нет)."""
         while not self.closed:
             left = deadline - time.monotonic()
-            if left <= 0:
+            if wait and left <= 0:
                 raise TimeoutError("Recovery не подключился")
             try:
-                item = self._offers.get(timeout=min(1.0, left))
+                item = self._offers.get(timeout=min(1.0, left)) if wait else self._offers.get_nowait()
             except queue.Empty:
+                if not wait:
+                    return False
                 continue
             if item is None:
                 break
@@ -309,13 +283,16 @@ class RecoveryLink:
             sock, reader, peer = item
             sock.settimeout(max(0.1, min(8, deadline - time.monotonic())))
             self.sock, self.reader, self.peer = sock, reader, peer
-            return
+            return True
         raise OSError("Сеанс Recovery закрыт")
 
     def _open(self, deadline: float) -> None:
         if self.shared is not None:
-            self._take_offer(deadline)
-            return
+            if not self.direct:
+                self._take_offer(deadline)
+                return
+            if self._take_offer(deadline, wait=False):
+                return
         self._refresh_address()
         if self.direct:
             peer = (self._expected, self.request["port"])
@@ -344,7 +321,7 @@ class RecoveryLink:
             # Короткая проверка перед долгим анализом отличает пропавший хост от медленного диска.
             status = self.run_script(["agent-status"], timeout=6)
             if status.get("boot_id") != boot_id:
-                raise RecoveryOffline("Сеанс Recovery сменился. Подключитесь заново через F3")
+                raise RecoveryOffline("Сеанс Recovery сменился: Recovery на хосте загружен заново")
             data = self.run_script(["inspect"], timeout=600)
             pending.set_result(data)
             return data
@@ -394,11 +371,13 @@ class RecoveryLink:
                                                or (connected and args[0] == "agent-status")):
                         break
             if self.direct:
-                raise RecoveryOffline(f"Recovery на {self._expected}:{self.request['port']} не ответил. "
-                                      "Проверьте адрес хоста и загрузку Recovery или используйте F3.")
+                where = f"Recovery на {self._expected}:{self.request['port']} не ответил"
+                if self.shared is not None:
+                    raise RecoveryOffline(where + ". Когда связь вернётся, Recovery подключится к ядру сам")
+                raise RecoveryOffline(where + ". Проверьте адрес хоста и загрузку Recovery")
             if self.shared is not None:
                 raise RecoveryOffline("Recovery не отвечает. Когда связь вернётся, он подключится к ядру сам")
-            raise RecoveryOffline("Recovery не ответил. Проверьте связь или подключитесь заново через F3")
+            raise RecoveryOffline("Recovery не ответил. Проверьте связь с хостом")
         finally:
             if self.closed:
                 self._disconnect()

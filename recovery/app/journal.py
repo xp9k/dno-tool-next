@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
 
 
 journal: list[str] = []
+# Весь журнал сеанса (для файла журнала на разделе EFI) и номер первой строки, ещё не записанной в файл.
+history: list[str] = []
+HISTORY_LIMIT = 20000
+# Получатели каждой новой строки (журнал задания пишет их в свой файл).
+hooks: list[Callable[[str], None]] = []
 
 
 def record(message: str) -> None:
-    journal.append(time.strftime("%H:%M:%S ") + message)
+    line = time.strftime("%H:%M:%S ") + message
+    journal.append(line)
     del journal[:-300]
+    history.append(time.strftime("%Y-%m-%d ") + line)
+    del history[:-HISTORY_LIMIT]
+    for hook in list(hooks):
+        try:
+            hook(line)
+        except Exception:  # noqa: BLE001 - журнал не должен ронять консоль
+            pass
 
 
 # Текст выполняемых шагов операции по номеру: итог шага называет, что было сделано.

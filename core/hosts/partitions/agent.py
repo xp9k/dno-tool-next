@@ -8,7 +8,9 @@
 Состояния сеанса: preparing (сборка образа), rebooting (вход в агент), ready (агент на связи),
 waiting (Recovery потерял связь, допускается повторное подключение),
 leaving (возврат в систему), off (сеанс закончен), failed. Событие partitions.agent получают все
-программы: {iid, state, phase, method, address, since, error, note}.
+программы: {iid, state, phase, method, address, since, error, note, manual, boot, activity, leaving, job,
+matched}. Для Recovery boot - вид загрузки (operator, manual, job), activity и leaving - что Recovery
+делает по своему ответу, job - ход задания.
 """
 
 from __future__ import annotations
@@ -47,6 +49,17 @@ class AgentSession:
     note: str = ""
     # Recovery загружен на хосте вручную и подключился сам: хоста может не быть в списке, ведёт его консоль.
     manual: bool = False
+    # Вид загрузки Recovery: operator (вход оператора по BootNext), manual (меню UEFI, флешка), job (задание);
+    # у агента обслуживания пусто.
+    boot: str = ""
+    # Что делает Recovery по его ответу agent-status: menu, locked, disks, efi, images, install, smart,
+    # network, operator, job; leaving - уходит из Recovery (reboot, poweroff, iso).
+    activity: str = ""
+    leaving: str = ""
+    # Задание Recovery: {id, state, step, total, text, error}.
+    job: dict[str, Any] = field(default_factory=dict)
+    # Ручной Recovery узнан как хост списка (по признакам машины).
+    matched: bool = False
     started: float = field(default_factory=time.time)
 
     def login(self) -> CredentialsResult:
@@ -55,7 +68,8 @@ class AgentSession:
     def public(self) -> dict[str, Any]:
         return {"iid": self.iid, "state": self.state, "phase": self.phase, "method": self.method,
                 "address": self.address, "since": self.since, "error": self.error, "note": self.note,
-                "manual": self.manual}
+                "manual": self.manual, "boot": self.boot, "activity": self.activity, "leaving": self.leaving,
+                "job": dict(self.job), "matched": self.matched}
 
 
 def new_session(iid: str, op: str, method: str) -> AgentSession:
@@ -73,9 +87,9 @@ def new_session(iid: str, op: str, method: str) -> AgentSession:
 class AgentSessions:
     """Сеансы режима обслуживания по iid хоста; изменения публикуются событием partitions.agent."""
 
-    def __init__(self, publish: Callable[[str, dict], Any], forget_recovery: Callable[[str], None] | None = None) -> None:
+    def __init__(self, publish: Callable[[str, dict], Any], on_drop: Callable[[str], None] | None = None) -> None:
         self._publish = publish
-        self._forget_recovery = forget_recovery
+        self._on_drop = on_drop
         self._lock = threading.Lock()
         self._sessions: dict[str, AgentSession] = {}
 
@@ -110,8 +124,8 @@ class AgentSessions:
         session.private_key = None
         if session.link is not None:
             session.link.shutdown()
-            if current and self._forget_recovery:
-                self._forget_recovery(session.iid)
+            if current and self._on_drop:
+                self._on_drop(session.iid)
         self.update(session, state=state, **changes)
 
     def publish(self, session: AgentSession) -> None:

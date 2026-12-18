@@ -6,6 +6,7 @@
 #include "ui/vnc/vncviewer.h"
 #include "ui/common/hintlabel.h"
 #include "ui/common/icons.h"
+#include "ui/common/recoverystate.h"
 #include "ui/common/viewstate.h"
 #include "ui/main/devicetree.h"
 #include "ui/main/toolbars.h"
@@ -24,6 +25,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QDialogButtonBox>
+#include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -307,9 +309,11 @@ PartitionEditorDialog::PartitionEditorDialog(CoreConnection *connection, const Q
 
     auto *layout = new QVBoxLayout(this);
     auto *intro = new HintLabel(m_recoveryOnly ? QStringLiteral(
-        "Отметьте хост. Если работает обычная система, выберите «Перезагрузить в Recovery…». "
-        "Если Recovery уже загружен, нажмите «Подключиться по IP». Recovery, загруженный на хосте вручную, "
-        "сам подключается к ядру и восстанавливает образы или ставит систему с ISO хранилища со своей консоли.")
+        "Отметьте хост. Если работает обычная система, её разметка читается по SSH: операции копятся в очереди, а "
+        "«Выполнить в Recovery» перезагружает хост в DNO Recovery, он выполняет очередь сам и возвращается в систему. "
+        "Для работы в Recovery вживую выберите «Перезагрузить в Recovery…»; если Recovery уже загружен, нажмите "
+        "«Подключиться по IP». Recovery, загруженный на хосте вручную, сам подключается к ядру и восстанавливает "
+        "образы или ставит систему с ISO хранилища со своей консоли.")
         : QStringLiteral(
         "Отметьте хост в дереве: его разметка читается по SSH. Операции копятся в очереди и сразу видны на полосах; "
         "на хосте они выполняются только по «Применить». Край раздела на полосе можно перетащить мышью. Подключение, "
@@ -369,6 +373,9 @@ PartitionEditorDialog::PartitionEditorDialog(CoreConnection *connection, const Q
     const QByteArray header = m_settings->value(QStringLiteral("header")).toByteArray();
     if (!header.isEmpty())
         m_table->header()->restoreState(header);
+    m_syncing = true;
+    m_mode->setCurrentIndex(std::max(0, m_mode->findData(m_settings->value(QStringLiteral("mode")).toString())));
+    m_syncing = false;
     rebuild();
     // Хосты, которые уже в режиме обслуживания (окно открыто заново).
     m_connection->request("GET", QStringLiteral("/partitions/agents"), QJsonObject(), {}, this, [this](const ApiResult &result) {
@@ -502,6 +509,11 @@ QWidget *PartitionEditorDialog::buildRight()
     auto *fromFile = recoveryItem(recovery::Install, QStringLiteral("Установить другой образ EFI из файла…"), "menu_folder");
     fromFile->setProperty("chooseEfi", true);
     auto *direct = recoveryItem(recovery::Connect, QStringLiteral("Подключиться по IP"), "info_connected");
+    // Не команда Recovery (data -1): окно журналов заданий и сеансов.
+    m_logsAction = new QAction(icons::icon(QStringLiteral("menu_file")), QStringLiteral("Журналы DNO Recovery на хосте…"), this);
+    m_logsAction->setProperty("dnoIconKey", QStringLiteral("menu_file"));
+    m_logsAction->setData(-1);
+    m_logsAction->setToolTip(QStringLiteral("Журналы заданий DNO Recovery и сеансов Recovery на разделе EFI хоста"));
     direct->setToolTip(QStringLiteral("Подключиться к уже загруженному Recovery без перезагрузки хоста"));
     m_recoveryMenu = group(QStringLiteral("DNO Recovery"), "recovery",
           {direct,
@@ -509,6 +521,7 @@ QWidget *PartitionEditorDialog::buildRight()
            recoveryItem(recovery::Iso, QStringLiteral("Запустить установку МОС из ISO по сети…"), "info_disk"),
            nullptr,
            recoveryItem(recovery::Status, QStringLiteral("Проверить установку и свободное место"), "scan_analyze"),
+           m_logsAction,
            recoveryItem(recovery::Install, QStringLiteral("Установить или обновить штатный образ…"), "recovery"),
            fromFile,
            recoveryItem(recovery::Rollback, QStringLiteral("Восстановить предыдущую версию…"), "snapshot_restore"),
@@ -661,6 +674,29 @@ QWidget *PartitionEditorDialog::buildRight()
     m_log->setMaximumBlockCount(5000);
     m_tabs->addTab(m_queue, QStringLiteral("Очередь"));
     m_tabs->addTab(m_log, QStringLiteral("Журнал"));
+    // Где выполнить очередь: на системе или заданием DNO Recovery.
+    auto *modeBox = new QWidget;
+    auto *modeLayout = new QHBoxLayout(modeBox);
+    modeLayout->setContentsMargins(4, 0, 0, 2);
+    modeLayout->addWidget(new QLabel(QStringLiteral("Выполнить:")));
+    m_mode = new QComboBox;
+    m_mode->addItem(QStringLiteral("На работающей системе"), QStringLiteral("system"));
+    m_mode->addItem(QStringLiteral("В DNO Recovery (с перезагрузкой)"), QStringLiteral("recovery"));
+    m_mode->setToolTip(QStringLiteral(
+        "На работающей системе: очередь выполняется сразу, занятые системой разделы (/, /usr, /var, подкачка) "
+        "не меняются.\nВ DNO Recovery: хост перезагружается в DNO Recovery, выполняет очередь сам, без связи с "
+        "программой, и возвращается в систему; так меняются и системные разделы. DNO Recovery, которого на хосте нет, "
+        "ставится перед заданием."));
+    modeLayout->addWidget(m_mode);
+    modeBox->setVisible(!m_recoveryOnly);
+    m_tabs->setCornerWidget(modeBox, Qt::TopRightCorner);
+    connect(m_mode, &QComboBox::currentIndexChanged, this, [this] {
+        if (m_syncing)
+            return;
+        m_settings->setValue(QStringLiteral("mode"), m_mode->currentData().toString());
+        requestPreview();
+        updateActions();
+    });
     lowerLayout->addWidget(m_tabs, 1);
     m_vsplit->addWidget(lower);
     m_vsplit->setStretchFactor(0, 3);
@@ -718,14 +754,15 @@ void PartitionEditorDialog::hostChanged()
     m_selected.clear();
     m_log->clear();
     rebuild();
-    if ((m_recoveryOnly && !recoveryReady()) || str(m_agents.value(iid), "state") == recovery::waiting) {
+    loadJobs();
+    const auto agent = m_agents.value(iid);
+    if (iid.isEmpty() || (m_recoveryOnly && !agent.isEmpty() && !recoveryReady())
+        || str(agent, "state") == recovery::waiting) {
         m_tabs->setCurrentWidget(m_log);
-        const auto agent = m_agents.value(iid);
         m_status->setText(iid.isEmpty() ? QStringLiteral("Отметьте хост")
-                          : agent.isEmpty() ? QStringLiteral("Выберите способ входа в Recovery")
                           : str(agent, "method") == QLatin1String("recovery") ? str(agent, "phase")
                           : QStringLiteral("Хост уже в режиме обслуживания. Откройте редактор разделов."));
-    } else if (!iid.isEmpty())
+    } else
         startInspect();
 }
 
@@ -737,7 +774,7 @@ bool PartitionEditorDialog::recoveryReady() const
 
 bool PartitionEditorDialog::startInspect()
 {
-    if (m_iid.isEmpty() || isRunning() || (m_recoveryOnly && !recoveryReady())
+    if (m_iid.isEmpty() || isRunning() || (m_recoveryOnly && !m_agents.value(m_iid).isEmpty() && !recoveryReady())
         || str(m_agents.value(m_iid), "state") == recovery::waiting)
         return false;
     const QString runId = QUuid::createUuid().toString(QUuid::Id128);
@@ -780,8 +817,10 @@ void PartitionEditorDialog::requestPreview()
     if (m_iid.isEmpty() || m_inspect.isEmpty())
         return;
     const int seq = ++m_previewSeq;
-    m_connection->request("POST", QStringLiteral("/partitions/preview"),
-                          QJsonObject{{QStringLiteral("iid"), m_iid}, {QStringLiteral("operations"), m_ops}}, {}, this,
+    QJsonObject body{{QStringLiteral("iid"), m_iid}, {QStringLiteral("operations"), m_ops}};
+    if (jobMode())
+        body.insert(QStringLiteral("mode"), QStringLiteral("recovery"));
+    m_connection->request("POST", QStringLiteral("/partitions/preview"), body, {}, this,
                           [this, seq](const ApiResult &result) {
                               if (seq != m_previewSeq)
                                   return;
@@ -799,13 +838,23 @@ void PartitionEditorDialog::requestPreview()
 void PartitionEditorDialog::applyPreview(const QJsonObject &preview)
 {
     m_preview = preview;
+    const QString reason = str(preview, "recovery_reason");
     if (!isRunning()) {
         const bool ok = preview.value(QStringLiteral("ok")).toBool(true);
-        m_status->setText(m_ops.isEmpty() ? QStringLiteral("Разметка прочитана")
-                          : ok             ? QStringLiteral("Операций в очереди: %1").arg(m_ops.size())
-                                           : QStringLiteral("В очереди ошибка: исправьте или отмените операцию"));
+        QString text = m_ops.isEmpty() ? QStringLiteral("Разметка прочитана")
+                       : ok             ? QStringLiteral("Операций в очереди: %1").arg(m_ops.size())
+                                        : QStringLiteral("В очереди ошибка: исправьте или отмените операцию");
+        if (!jobMode() && !m_recoveryOnly && !ok && preview.value(QStringLiteral("offline_ok")).toBool())
+            text = QStringLiteral("На работающей системе очередь не выполнить: выберите «Выполнить: В DNO Recovery»");
+        else if (jobMode() && !reason.isEmpty())
+            text = reason;
+        m_status->setText(text);
     }
     rebuild();
+    // Задание требует проверенного DNO Recovery: проверка запускается сама, один раз на хост.
+    if (jobMode() && !preview.value(QStringLiteral("recovery_checked")).toBool(true)
+        && !m_recoveryChecked.contains(m_iid))
+        startRecoveryCheck();
 }
 
 // --- Вид ---------------------------------------------------------------------------------------
@@ -1111,7 +1160,8 @@ void PartitionEditorDialog::updateActions()
     const bool running = isRunning();
     m_installerScreen->setEnabled(!m_iid.isEmpty() && (!running || m_runAction == recovery::commands.at(recovery::Iso)));
     const bool waiting = str(m_agents.value(m_iid), "state") == recovery::waiting;
-    const bool loaded = !waiting && !m_preview.isEmpty() && (!m_recoveryOnly || recoveryReady());
+    const bool loaded = !waiting && !m_preview.isEmpty()
+                        && (!m_recoveryOnly || recoveryReady() || m_agents.value(m_iid).isEmpty());
     const QJsonObject part = selectedPartition();
     const QJsonObject free = selectedFree();
     const QJsonObject disk = diskOf(m_selected);
@@ -1198,14 +1248,18 @@ void PartitionEditorDialog::updateActions()
     const bool rejoin = leavingRecovery && !m_iid.isEmpty() && m_hosts->singleCheckedIid() == m_iid
                         && (!running || m_runAction == QLatin1String("agent_leave"));
     if (m_recoveryOnly) {
+        // Хост в системе: разметка по SSH, очередь - заданием; сеанс Recovery на связи - работа вживую.
+        const bool editable = ready || (agent.isEmpty() && !m_iid.isEmpty());
         m_recoveryEntry->setVisible(agent.isEmpty() || waiting || leavingRecovery);
-        m_refreshButton->setVisible(ready);
-        m_toolbar->setVisible(ready);
-        m_barScroll->setVisible(ready);
-        m_table->setVisible(ready);
-        m_tabs->setTabVisible(0, ready || !m_ops.isEmpty());
+        m_refreshButton->setVisible(editable);
+        m_toolbar->setVisible(editable);
+        m_barScroll->setVisible(editable);
+        m_table->setVisible(editable);
+        m_tabs->setTabVisible(0, editable || !m_ops.isEmpty());
     }
     for (QAction *item : m_recoveryMenu->actions()) {
+        if (item == m_logsAction)
+            continue;
         if (!item->isSeparator()) {
             const auto command = item->data().toInt();
             item->setEnabled((idle && (command == recovery::Iso ? ready
@@ -1216,9 +1270,19 @@ void PartitionEditorDialog::updateActions()
     set(UndoAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
     set(ClearAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста") : QString());
     const bool ok = m_preview.value(QStringLiteral("ok")).toBool(true);
-    set(ApplyAction, true, m_ops.isEmpty() ? QStringLiteral("Очередь пуста")
-                           : !ok           ? QStringLiteral("В очереди ошибка")
-                                           : QString());
+    QString applyReason = m_ops.isEmpty() ? QStringLiteral("Очередь пуста")
+                          : !ok           ? QStringLiteral("В очереди ошибка")
+                                          : QString();
+    if (applyReason.isEmpty() && recoverystate::jobActive(str(m_jobs.value(m_iid), "state")))
+        applyReason = QStringLiteral("На хосте выполняется задание DNO Recovery");
+    if (applyReason.isEmpty() && jobMode())
+        applyReason = str(m_preview, "recovery_reason");
+    set(ApplyAction, true, applyReason);
+    action(ApplyAction)->setText(jobMode() ? QStringLiteral("Выполнить в Recovery") : QStringLiteral("Применить"));
+    m_mode->setEnabled(!running && !m_recoveryOnly);
+    // Журналы читаются с хоста в системе или из Recovery на связи (журналы заданий сервера - там же).
+    m_logsAction->setEnabled(!m_iid.isEmpty() && m_hosts->singleCheckedIid() == m_iid
+                             && (m_agents.value(m_iid).isEmpty() || recoveryReady()));
     action(RefreshAction)->setEnabled(!running && !waiting && !m_iid.isEmpty());
     m_hosts->setEnabled(!running);
     for (const auto &[button, members] : std::as_const(m_groups))
@@ -1636,17 +1700,29 @@ void PartitionEditorDialog::applyQueue()
         warnings += info.value(QStringLiteral("warnings")).toVariant().toStringList();
     }
     warnings.removeDuplicates();
-    QString text = QStringLiteral("Выполнить на хосте %1 операции:\n\n%2").arg(m_names.value(m_iid, m_iid), lines.join(QLatin1Char('\n')));
+    const bool job = jobMode();
+    QString text = job ? QStringLiteral("Выполнить на хосте %1 заданием DNO Recovery операции:\n\n%2")
+                             .arg(m_names.value(m_iid, m_iid), lines.join(QLatin1Char('\n')))
+                       : QStringLiteral("Выполнить на хосте %1 операции:\n\n%2").arg(m_names.value(m_iid, m_iid), lines.join(QLatin1Char('\n')));
     if (!warnings.isEmpty())
         text += QStringLiteral("\n\nВнимание:\n") + warnings.join(QLatin1Char('\n'));
+    if (job && m_preview.value(QStringLiteral("recovery_install")).toBool())
+        text += QStringLiteral("\n\nСначала на хост будет установлен (или обновлён) DNO Recovery из комплекта программы.");
+    if (job)
+        text += QStringLiteral("\n\nХост перезагрузится в DNO Recovery, выполнит задание сам, без связи с программой, и "
+                               "вернётся в систему. При ошибке он останется в DNO Recovery и подключится к серверу. "
+                               "Программы на хосте закроются, пользователи будут отключены.");
     text += QStringLiteral("\n\nОперации с разделами могут привести к потере данных. Сбой питания во время изменения "
                            "размера или перемещения портит раздел. Продолжить?");
     QMessageBox box(QMessageBox::Warning, windowTitleText, text, QMessageBox::Yes | QMessageBox::No, this);
     box.setDefaultButton(QMessageBox::No);
-    box.button(QMessageBox::Yes)->setText(QStringLiteral("Применить"));
+    box.button(QMessageBox::Yes)->setText(job ? QStringLiteral("Перезагрузить и выполнить") : QStringLiteral("Применить"));
     if (box.exec() != QMessageBox::Yes)
         return;
-    startApply();
+    if (job)
+        startJob();
+    else
+        startApply();
 }
 
 bool PartitionEditorDialog::startApply()
@@ -1672,6 +1748,69 @@ bool PartitionEditorDialog::startApply()
             startInspect();
     });
     return true;
+}
+
+bool PartitionEditorDialog::startJob()
+{
+    if (m_ops.isEmpty() || isRunning() || m_iid.isEmpty())
+        return false;
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    const QJsonObject body{{QStringLiteral("run_id"), runId}, {QStringLiteral("action"), recovery::jobAction},
+                           {QStringLiteral("iid"), m_iid}, {QStringLiteral("operations"), m_ops},
+                           {QStringLiteral("fingerprint"), m_fingerprint}, {QStringLiteral("confirm"), true}};
+    m_runBody = body;
+    setRunning(runId, recovery::jobAction);
+    m_status->setText(QStringLiteral("Передача задания хосту…"));
+    m_tabs->setCurrentWidget(m_log);
+    appendLog(QStringLiteral("Задание DNO Recovery: операций %1").arg(m_ops.size()));
+    m_connection->request("POST", QStringLiteral("/partitions/runs"), body, {}, this, [this, runId](const ApiResult &result) {
+        if (result.ok || runId != m_runId)
+            return;
+        setRunning({}, {});
+        m_status->setText(QStringLiteral("Задание не передано: %1").arg(result.message));
+        appendLog(m_status->text());
+        if (result.code == QLatin1String("stale"))
+            startInspect();
+    });
+    return true;
+}
+
+PartitionEditorDialog::RunMode PartitionEditorDialog::runMode() const
+{
+    return m_mode && m_mode->currentData().toString() == QLatin1String("recovery") ? RecoveryMode : SystemMode;
+}
+
+bool PartitionEditorDialog::jobMode() const
+{
+    if (m_recoveryOnly)
+        return m_agents.value(m_iid).isEmpty();
+    return runMode() == RecoveryMode;
+}
+
+void PartitionEditorDialog::setRunMode(RunMode mode)
+{
+    m_mode->setCurrentIndex(mode == RecoveryMode ? 1 : 0);
+}
+
+void PartitionEditorDialog::startRecoveryCheck()
+{
+    if (m_iid.isEmpty() || isRunning())
+        return;
+    m_recoveryChecked.append(m_iid);
+    const QString command = recovery::commands.at(recovery::Status);
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    m_runBody = {{QStringLiteral("silent"), true}};
+    setRunning(runId, command);
+    m_status->setText(QStringLiteral("Проверка DNO Recovery на хосте…"));
+    m_connection->request("POST", recovery::route,
+                          QJsonObject{{QStringLiteral("iid"), m_iid}, {QStringLiteral("action"), command},
+                                      {QStringLiteral("run_id"), runId}, {QStringLiteral("confirm"), false}},
+                          {}, this, [this, runId](const ApiResult &result) {
+                              if (!result.ok && runId == m_runId) {
+                                  setRunning({}, {});
+                                  m_status->setText(QStringLiteral("DNO Recovery не проверен: %1").arg(result.message));
+                              }
+                          });
 }
 
 void PartitionEditorDialog::setRunning(const QString &runId, const QString &action)
@@ -1718,6 +1857,11 @@ void PartitionEditorDialog::handleEvent(const QString &type, const QJsonObject &
         applyAgent(data);
         return;
     }
+    if (type == QLatin1String("partitions.job")) {
+        applyJob(data.value(QStringLiteral("job")).toObject(), data.value(QStringLiteral("lines")).toVariant().toStringList(),
+                 data.value(QStringLiteral("replace")).toBool());
+        return;
+    }
     if (m_runId.isEmpty() || str(data, "client_id") != m_connection->clientId() || str(data, "run_id") != m_runId)
         return;
     if (type == QLatin1String("partitions.state")) {
@@ -1762,7 +1906,7 @@ void PartitionEditorDialog::handleEvent(const QString &type, const QJsonObject &
         else if (state == QLatin1String("failed"))
             appendLog(QStringLiteral("Ошибка операции %1: %2").arg(index + 1).arg(str(data, "text")));
     } else if (type == QLatin1String("partitions.inspect")) {
-        if (str(data, "iid") == m_iid && (!m_recoveryOnly || recoveryReady()))
+        if (str(data, "iid") == m_iid && (!m_recoveryOnly || recoveryReady() || m_agents.value(m_iid).isEmpty()))
             applyInspect(m_iid, data.value(QStringLiteral("inspect")).toObject(), str(data, "fingerprint"));
     } else if (type == QLatin1String("partitions.finished")) {
         onFinished(data);
@@ -2015,7 +2159,31 @@ void PartitionEditorDialog::onFinished(const QJsonObject &data)
         rebuild();
         return;
     }
+    if (action == recovery::jobAction) {
+        if (ok) {
+            m_status->setText(QStringLiteral("Задание передано: хост перезагружается в DNO Recovery"));
+            m_ops = {};
+        } else {
+            m_status->setText(QStringLiteral("Задание не передано: %1").arg(error));
+            appendLog(m_status->text());
+            if (!data.value(QStringLiteral("stale")).toBool())
+                QMessageBox::warning(this, windowTitleText, error);
+        }
+        requestPreview();
+        rebuild();
+        return;
+    }
+    if (action == recovery::commands.at(recovery::Status) && body.value(QStringLiteral("silent")).toBool()) {
+        // Проверка перед заданием: итог - в причине недоступности задания (preview).
+        if (!ok)
+            appendLog(QStringLiteral("DNO Recovery не проверен: %1").arg(error));
+        requestPreview();
+        rebuild();
+        return;
+    }
     if (action.startsWith(QStringLiteral("recovery_"))) {
+        if (action == recovery::commands.at(recovery::Status))
+            requestPreview();
         m_status->setText(ok ? QStringLiteral("DNO Recovery: готово") : error);
         const auto vnc = data.value(QStringLiteral("vnc")).toObject();
         if (ok && str(vnc, "source") == QLatin1String("recovery"))
@@ -2091,6 +2259,7 @@ void PartitionEditorDialog::applyAgent(const QJsonObject &data)
         return;
     const QString state = str(data, "state");
     if (state == QLatin1String("off") || state == QLatin1String("failed")) {
+        const bool afterJob = str(m_agents.value(iid), "boot") == QLatin1String("job");
         m_agents.remove(iid);
         if (iid == m_iid) {
             if (m_recoveryOnly) {
@@ -2100,7 +2269,7 @@ void PartitionEditorDialog::applyAgent(const QJsonObject &data)
                 m_fingerprint.clear();
                 m_ops = {};
                 m_tabs->setCurrentWidget(m_log);
-                m_status->setText(QStringLiteral("Сеанс завершён. Выберите способ входа в Recovery"));
+                m_status->setText(QStringLiteral("Сеанс Recovery завершён"));
                 rebuild();
             }
             const QString text = !str(data, "error").isEmpty() ? QStringLiteral("Режим обслуживания: %1").arg(str(data, "error"))
@@ -2110,6 +2279,11 @@ void PartitionEditorDialog::applyAgent(const QJsonObject &data)
                                || m_runAction == QLatin1String("agent_enter");
             if (!text.isEmpty() && !(ownEntry && state == QLatin1String("failed")))
                 appendLog(text);
+            // Хост вернулся в систему после задания DNO Recovery: разметка читается заново.
+            // В окне Recovery хост, вернувшийся в систему, снова читается по SSH.
+            if ((afterJob || m_recoveryOnly) && state == QLatin1String("off") && m_ops.isEmpty() && !isRunning()
+                && m_hosts->singleCheckedIid() == iid)
+                startInspect();
         }
     } else {
         const auto previous = m_agents.value(iid);
@@ -2141,13 +2315,26 @@ void PartitionEditorDialog::updateAgentBar()
     if (!m_agentBar)
         return;
     const QJsonObject agent = m_agents.value(m_iid);
-    m_agentBar->setVisible(!agent.isEmpty());
-    if (agent.isEmpty())
+    const QJsonObject job = m_jobs.value(m_iid);
+    const QString jobState = str(job, "state");
+    // Плашка: хост в Recovery или режиме обслуживания, идущее задание или итог задания, ещё не просмотренный.
+    const bool jobShown = recoverystate::jobActive(jobState)
+                          || (recoverystate::jobProblem(jobState) && !job.value(QStringLiteral("acknowledged")).toBool());
+    m_agentBar->setVisible(!agent.isEmpty() || jobShown);
+    m_agentLeave->setVisible(!agent.isEmpty());
+    if (agent.isEmpty()) {
+        m_agentText->setText(jobShown ? recoverystate::stateText({}, job) : QString());
         return;
+    }
     const QString state = str(agent, "state");
+    const bool recoveryMethod = str(agent, "method") == QLatin1String("recovery");
     QString text;
-    if (state == QLatin1String("ready") && str(agent, "method") == QLatin1String("recovery")) {
-        text = QStringLiteral("DNO Recovery работает из памяти. Адрес %1. %2").arg(str(agent, "address"), str(agent, "phase"));
+    if (state == QLatin1String("ready") && recoveryMethod) {
+        text = recoverystate::stateText(agent, job);
+        if (!str(agent, "address").isEmpty())
+            text += QStringLiteral(". Адрес %1").arg(str(agent, "address"));
+        if (!str(agent, "phase").isEmpty() && str(agent, "boot") != QLatin1String("job"))
+            text += QStringLiteral(". ") + str(agent, "phase");
     } else if (state == QLatin1String("ready")) {
         const QDateTime since = QDateTime::fromSecsSinceEpoch(qint64(agent.value(QStringLiteral("since")).toDouble()));
         text = QStringLiteral("Хост в режиме обслуживания с %1: работает из памяти, диски не подключены. "
@@ -2156,16 +2343,244 @@ void PartitionEditorDialog::updateAgentBar()
     } else if (state == recovery::waiting) {
         text = QStringLiteral("Связь с Recovery потеряна. Recovery подключается к ядру сам: дождитесь "
                               "восстановления связи.");
-    } else if (state == QLatin1String("leaving") && str(agent, "method") == QLatin1String("recovery")) {
+        if (recoverystate::jobActive(str(agent.value(QStringLiteral("job")).toObject(), "state")))
+            text += QStringLiteral(" Задание выполняется на хосте и без связи.");
+    } else if (state == QLatin1String("leaving") && recoveryMethod) {
         text = QStringLiteral("Хост возвращается в систему… Если он остался в DNO Recovery или загружен в него снова, "
                               "подключитесь заново: «Подключиться по IP».");
     } else if (state == QLatin1String("leaving")) {
         text = QStringLiteral("Хост возвращается в систему…");
+    } else if (str(agent, "boot") == QLatin1String("job")) {
+        text = recoverystate::stateText(agent, job);
     } else {
         text = QStringLiteral("Переход в режим обслуживания: %1…").arg(str(agent, "phase"));
     }
     m_agentText->setText(text);
-    m_agentLeave->setEnabled(state == QLatin1String("ready") && !isRunning());
+    // Пока Recovery выполняет задание, вернуть хост нельзя: задание вернёт его само.
+    const bool jobRunning = str(agent, "boot") == QLatin1String("job")
+                            && recoverystate::jobActive(str(agent.value(QStringLiteral("job")).toObject(), "state"));
+    m_agentLeave->setEnabled(state == QLatin1String("ready") && !isRunning() && !jobRunning);
+    m_agentLeave->setToolTip(jobRunning ? QStringLiteral("Recovery выполняет задание и вернёт хост в систему сам")
+                                        : QString());
+}
+
+// --- Задания DNO Recovery ----------------------------------------------------------------------
+
+void PartitionEditorDialog::loadJobs()
+{
+    const QString iid = m_iid;
+    if (iid.isEmpty())
+        return;
+    m_connection->request("GET", QStringLiteral("/partitions/jobs"), QJsonValue(),
+                          {{QStringLiteral("iid"), iid}, {QStringLiteral("active"), QStringLiteral("1")}}, this,
+                          [this, iid](const ApiResult &result) {
+                              if (!result.ok || iid != m_iid)
+                                  return;
+                              const QJsonArray items = result.object().value(QStringLiteral("items")).toArray();
+                              if (items.isEmpty())
+                                  return;
+                              const QJsonObject job = items.first().toObject();
+                              m_jobs.insert(iid, job);
+                              const QString id = str(job, "id");
+                              // Журнал задания с начала: окно открыто во время задания или после него.
+                              m_connection->request(
+                                  "GET", QStringLiteral("/partitions/jobs/%1/log").arg(id), QJsonValue(), {}, this,
+                                  [this, iid, job](const ApiResult &log) {
+                                      if (iid != m_iid)
+                                          return;
+                                      appendLog(QStringLiteral("Задание DNO Recovery от %1: %2")
+                                                    .arg(QDateTime::fromSecsSinceEpoch(qint64(job.value(QStringLiteral("created")).toDouble()))
+                                                             .toString(QStringLiteral("dd.MM HH:mm")),
+                                                         recoverystate::jobStateText(str(job, "state"))));
+                                      if (log.ok) {
+                                          for (const QJsonValue &line : log.object().value(QStringLiteral("lines")).toArray())
+                                              appendLog(QStringLiteral("Recovery: ") + str(line.toObject(), "text"));
+                                      }
+                                      if (!str(job, "error").isEmpty())
+                                          appendLog(QStringLiteral("Ошибка задания: ") + str(job, "error"));
+                                      if (!recoverystate::jobActive(str(job, "state")))
+                                          acknowledgeJob(job);
+                                  });
+                              updateAgentBar();
+                              updateActions();
+                          });
+}
+
+void PartitionEditorDialog::applyJob(const QJsonObject &job, const QStringList &lines, bool replaced)
+{
+    const QString iid = str(job, "iid");
+    const QString id = str(job, "id");
+    if (iid.isEmpty() || id.isEmpty())
+        return;
+    const QJsonObject previous = m_jobs.value(iid);
+    if (!previous.isEmpty() && str(previous, "id") != id
+        && job.value(QStringLiteral("created")).toDouble() < previous.value(QStringLiteral("created")).toDouble())
+        return;
+    m_jobs.insert(iid, job);
+    if (iid == m_iid) {
+        // Журнал целиком с раздела EFI (после возврата хоста) повторил бы строки, пришедшие по ходу.
+        if (replaced)
+            appendLog(QStringLiteral("Журнал задания прочитан с хоста: «DNO Recovery > Журналы DNO Recovery на хосте…»"));
+        else
+            for (const QString &line : lines)
+                appendLog(QStringLiteral("Recovery: ") + line);
+        const QString state = str(job, "state");
+        if (state != str(previous, "state") || str(previous, "id") != id) {
+            QString text = QStringLiteral("Задание DNO Recovery: %1").arg(recoverystate::jobStateText(state));
+            if (!str(job, "error").isEmpty())
+                text += QStringLiteral(": ") + str(job, "error");
+            appendLog(text);
+            if (!isRunning())
+                m_status->setText(text);
+            if (!recoverystate::jobActive(state)) {
+                if (isVisible())
+                    acknowledgeJob(job);
+                // Хост в системе: разметка после задания.
+                if (state != QLatin1String("failed") && m_agents.value(iid).isEmpty() && m_ops.isEmpty() && !isRunning())
+                    startInspect();
+            }
+        }
+    }
+    updateAgentBar();
+    updateActions();
+}
+
+void PartitionEditorDialog::acknowledgeJob(const QJsonObject &job)
+{
+    if (job.value(QStringLiteral("acknowledged")).toBool() || recoverystate::jobActive(str(job, "state")))
+        return;
+    m_connection->request("POST", QStringLiteral("/partitions/jobs/%1/ack").arg(str(job, "id")), QJsonObject(), {}, this,
+                          [](const ApiResult &) {});
+}
+
+QDialog *PartitionEditorDialog::openRecoveryLogs()
+{
+    if (m_iid.isEmpty())
+        return nullptr;
+    const QString iid = m_iid;
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QStringLiteral("Журналы DNO Recovery - %1").arg(m_names.value(iid, iid)));
+    dialog->setObjectName(QStringLiteral("recoveryLogs"));
+    dialog->resize(980, 600);
+    auto *layout = new QVBoxLayout(dialog);
+    auto *hint = new HintLabel(QStringLiteral(
+        "Задания - журналы, которые хранит сервер. Сеансы - журналы DNO Recovery на разделе EFI хоста: их пишет каждый "
+        "запуск Recovery (вручную, оператором, заданием); читаются по SSH из системы или по связи с Recovery."));
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto *split = new QSplitter(Qt::Horizontal);
+    auto *list = new QListWidget;
+    list->setObjectName(QStringLiteral("logList"));
+    auto *text = new QPlainTextEdit;
+    text->setObjectName(QStringLiteral("logText"));
+    text->setReadOnly(true);
+    text->setLineWrapMode(QPlainTextEdit::NoWrap);
+    text->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    split->addWidget(list);
+    split->addWidget(text);
+    split->setStretchFactor(1, 1);
+    split->setSizes({300, 680});
+    layout->addWidget(split, 1);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    auto *refresh = buttons->addButton(QStringLiteral("Обновить"), QDialogButtonBox::ActionRole);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
+    constexpr int JobRole = Qt::UserRole + 1;
+    constexpr int FileRole = Qt::UserRole + 2;
+    // Номер заполнения: ответ прежнего «Обновить» в новый список не попадает.
+    const auto fill = [this, iid, list] {
+        const int generation = list->property("generation").toInt() + 1;
+        list->setProperty("generation", generation);
+        list->clear();
+        auto *jobsHead = new QListWidgetItem(QStringLiteral("Задания"));
+        jobsHead->setFlags(Qt::NoItemFlags);
+        list->addItem(jobsHead);
+        m_connection->request("GET", QStringLiteral("/partitions/jobs"), QJsonValue(), {{QStringLiteral("iid"), iid}}, list,
+                              [list, generation](const ApiResult &result) {
+                                  if (list->property("generation").toInt() != generation)
+                                      return;
+                                  int row = 1;
+                                  const QJsonArray items = result.object().value(QStringLiteral("items")).toArray();
+                                  if (!result.ok || items.isEmpty()) {
+                                      auto *none = new QListWidgetItem(result.ok ? QStringLiteral("  нет") : result.message);
+                                      none->setFlags(Qt::NoItemFlags);
+                                      list->insertItem(row, none);
+                                      return;
+                                  }
+                                  for (const QJsonValue &value : items) {
+                                      const QJsonObject job = value.toObject();
+                                      const QString when = QDateTime::fromSecsSinceEpoch(
+                                          qint64(job.value(QStringLiteral("created")).toDouble())).toString(QStringLiteral("dd.MM.yyyy HH:mm"));
+                                      auto *item = new QListWidgetItem(QStringLiteral("  %1: %2").arg(
+                                          when, recoverystate::jobStateText(job.value(QStringLiteral("state")).toString())));
+                                      item->setData(JobRole, job.value(QStringLiteral("id")).toString());
+                                      item->setToolTip(recoverystate::stateText({}, job));
+                                      list->insertItem(row++, item);
+                                  }
+                              });
+        auto *sessionsHead = new QListWidgetItem(QStringLiteral("Сеансы на хосте"));
+        sessionsHead->setFlags(Qt::NoItemFlags);
+        list->addItem(sessionsHead);
+        m_connection->request("GET", QStringLiteral("/partitions/recovery-logs/%1").arg(iid), QJsonValue(), {}, list,
+                              [list, generation](const ApiResult &result) {
+                                  if (list->property("generation").toInt() != generation)
+                                      return;
+                                  const QJsonArray items = result.object().value(QStringLiteral("items")).toArray();
+                                  if (!result.ok || items.isEmpty()) {
+                                      auto *none = new QListWidgetItem(result.ok ? QStringLiteral("  нет") : QStringLiteral("  ") + result.message);
+                                      none->setFlags(Qt::NoItemFlags);
+                                      none->setToolTip(result.message);
+                                      list->addItem(none);
+                                      return;
+                                  }
+                                  for (const QJsonValue &value : items) {
+                                      const QJsonObject entry = value.toObject();
+                                      const QString name = entry.value(QStringLiteral("name")).toString();
+                                      auto *item = new QListWidgetItem(QStringLiteral("  %1 (%2 КиБ)").arg(
+                                          name).arg((entry.value(QStringLiteral("size")).toInteger() + 1023) / 1024));
+                                      item->setData(FileRole, name);
+                                      list->addItem(item);
+                                  }
+                              });
+    };
+    connect(refresh, &QPushButton::clicked, dialog, fill);
+    connect(list, &QListWidget::currentItemChanged, dialog, [this, iid, text](QListWidgetItem *item) {
+        if (!item)
+            return;
+        const QString job = item->data(JobRole).toString();
+        const QString name = item->data(FileRole).toString();
+        if (job.isEmpty() && name.isEmpty())
+            return;
+        text->setPlainText(QStringLiteral("Чтение…"));
+        if (!job.isEmpty()) {
+            m_connection->request("GET", QStringLiteral("/partitions/jobs/%1/log").arg(job), QJsonValue(), {}, text,
+                                  [text](const ApiResult &result) {
+                                      if (!result.ok) {
+                                          text->setPlainText(result.message);
+                                          return;
+                                      }
+                                      QStringList lines;
+                                      for (const QJsonValue &value : result.object().value(QStringLiteral("lines")).toArray()) {
+                                          const QJsonObject line = value.toObject();
+                                          lines << QStringLiteral("%1 %2").arg(
+                                              QDateTime::fromSecsSinceEpoch(qint64(line.value(QStringLiteral("at")).toDouble()))
+                                                  .toString(QStringLiteral("HH:mm:ss")),
+                                              line.value(QStringLiteral("text")).toString());
+                                      }
+                                      text->setPlainText(lines.isEmpty() ? QStringLiteral("Журнал пуст") : lines.join(QLatin1Char('\n')));
+                                  });
+            return;
+        }
+        m_connection->request("GET", QStringLiteral("/partitions/recovery-logs/%1").arg(iid), QJsonValue(),
+                              {{QStringLiteral("name"), name}}, text, [text](const ApiResult &result) {
+                                  text->setPlainText(result.ok ? result.object().value(QStringLiteral("text")).toString()
+                                                               : result.message);
+                              });
+    });
+    fill();
+    dialog->show();
+    return dialog;
 }
 
 void PartitionEditorDialog::openRecoveryScreen()
@@ -2178,6 +2593,10 @@ void PartitionEditorDialog::runRecovery(QAction *item)
 {
     if (!item->isEnabled() || item->isSeparator())
         return;
+    if (item == m_logsAction) {
+        openRecoveryLogs();
+        return;
+    }
     const auto index = static_cast<recovery::Command>(item->data().toInt());
     const QString title = QStringLiteral("DNO Recovery");
     const auto host = m_iid;

@@ -115,6 +115,36 @@ assert not agent.load_profile(conf, True).get("automatic")
 assert not (conf.parent / "once.json").exists() and not (conf.parent / "network.json").exists()
 host.efi_bootmgr(["-N"])
 print("DNO Recovery BootNext OK")
+# Задание: запись на ESP скриптом хоста, вид загрузки job, выполнение на временном диске без
+# перезагрузки (её заменяет чтение профиля), итог и журнал на ESP. Раздел EFI Recovery задание не меняет.
+esp_uuid = next(n["partuuid"] for n in host.lsblk_nodes() if n["path"] == "/dev/vda2")
+fresh = host.inspect()
+assert not model.simulate(fresh, [dict(op="label", part="/dev/vda2", label="X")], offline=True,
+                          locked=[esp_uuid])["ok"]
+ops = [dict(op="label", part="/dev/vda1", label="dnojob")]
+checked = model.simulate(fresh, ops, offline=True, locked=[esp_uuid])
+assert checked["ok"], checked["operations"]
+touched = model.touched_disks(fresh, ops)
+job = dict(id="vmjob", version=1, ops=ops, total=1, texts=[s["text"] for s in checked["steps"]], esp=esp_uuid,
+           fingerprint=model.offline_fingerprint(fresh, touched), disks=model.job_disks(fresh, touched), host="vm",
+           created=0, lease_ttl=600)
+host.recovery(dict(params, action="job", port=49001, job=job))
+assert host.efi_var("BootNext") and (conf.parent / "job.json").exists()
+loaded = agent.load_profile(conf, True)
+assert loaded["boot"] == "job" and loaded["job"]["id"] == "vmjob" and (conf.parent / "job.running.json").exists()
+host.efi_bootmgr(["-N"])
+host.run(["umount", "/boot/efi"])
+loaded["esp"] = dict(device="/dev/vda2", folder="EFI/DNO", partuuid=esp_uuid, writable=True)
+import job_runner  # noqa: E402 - модуль задания тянет журнал консоли
+
+assert job_runner.run(loaded), job_runner.public()
+assert any(n["path"] == "/dev/vda1" and n["label"] == "dnojob" for n in host.lsblk_nodes())
+host.run(["mount", "/dev/vda2", "/boot/efi"])
+files = host.recovery_job_files("job_result", str(conf.parent), {"job": "vmjob"})
+assert files["result"]["state"] == "done" and "Задание выполнено" in files["log"], files
+assert sorted(host.recovery_job_files("job_clear", str(conf.parent), {"job": "vmjob"})["removed"]) == [
+    "job.log", "job.result.json", "job.running.json"]
+print("DNO Recovery job OK", flush=True)
 print(host.recovery(dict(action="rollback")))
 assert agent.load_profile(conf, True)["port"] == usb["port"]
 print(host.recovery(dict(action="remove")))

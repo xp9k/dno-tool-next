@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import errno
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -27,7 +29,10 @@ status = "Локальный режим"
 active_dev = ""
 address_mode = ""
 shutdown = threading.Event()
+# Хотя бы один канал ядра на связи (набор ядра и приём прямого подключения считаются отдельно).
 connected = threading.Event()
+channels = 0
+channels_lock = threading.Lock()
 # Запрос консоли к ядру (хранилище образов): ядро видит его в agent-status и отвечает store-reply.
 request: dict[str, Any] | None = None
 console = False
@@ -36,6 +41,39 @@ refusal = ""
 refused_at = 0.0
 replies: dict[str, dict[str, Any]] = {}
 answered = threading.Condition()
+# Что ядро видит в agent-status. mode - вид загрузки (manual, operator, job; после ошибки задания -
+# operator), activity - экран консоли (menu, locked, operator, job, install, images, disks, efi, smart,
+# network), leaving - Recovery уходит (reboot, poweroff, iso), identity - признаки машины для
+# сопоставления с хостом списка, profile - профиль загрузки (файлы на ESP).
+mode = "manual"
+activity = "menu"
+leaving = ""
+identity: dict[str, Any] = {}
+profile: dict[str, Any] = {}
+# Последний запрос ядра по любому каналу (набор ядра и прямое подключение): правило простоя считает от него.
+last_contact = 0.0
+# Каждый ответ agent-status: перед уходом Recovery ждёт, чтобы ядро увидело leaving.
+polled = threading.Event()
+# Команды, которые не дают отметок шагов: им не нужна подмена step_mark (её держит задание).
+QUIET = ("agent-status", "job-log", "recovery-logs", "store-reply", "core-refuse", "inspect", "efi-inspect",
+         "lease", "unlease", "cleanup", "cancel")
+
+
+def announce_leaving(kind: str, wait: float = 4) -> None:
+    """Recovery уходит (перезагрузка, выключение, ISO): ядро на связи увидит это следующим опросом."""
+    global leaving
+    leaving = kind
+    record({"reboot": "Перезагрузка", "poweroff": "Выключение", "iso": "Запуск ISO"}.get(kind, kind))
+    if connected.is_set():
+        polled.clear()
+        polled.wait(wait)
+    try:
+        from profile_efi import flush_session_log
+
+        if profile:
+            flush_session_log(profile)
+    except Exception:  # noqa: BLE001 - уход не зависит от журнала
+        pass
 
 
 def network(dev: str, cfg: dict[str, Any]) -> None:
@@ -49,7 +87,7 @@ def network(dev: str, cfg: dict[str, Any]) -> None:
         host.run(["ip", "link", "set", dev, "address", cloned])
     host.run(["ip", "link", "set", dev, "up"])
     if cfg.get("dhcp") or not cfg.get("address"):
-        host.run(["udhcpc", "-i", dev, "-s", "/dhcp", "-q", "-n", "-t", "4"], timeout=25)
+        host.run(dhcp_command(dev, cfg), timeout=25)
         active_dev, address_mode = dev, "DHCP"
         record(f"{dev}: получен адрес по DHCP")
         return
@@ -70,13 +108,54 @@ def network(dev: str, cfg: dict[str, Any]) -> None:
     record(f"{dev}: {address}, шлюз {gateway or '-'}")
 
 
+def dhcp_command(dev: str, cfg: dict[str, Any]) -> list[str]:
+    """udhcpc представляется серверу DHCP так же, как система: тот же идентификатор клиента (none - без него,
+    как dhclient МОС; по умолчанию udhcpc шлёт 01 и MAC, и сервер выдавал Recovery новый адрес) и просьба
+    о прежнем адресе."""
+    command = ["udhcpc", "-i", dev, "-s", "/dhcp", "-q", "-n", "-t", "4"]
+    client = str(cfg.get("client_id") or "")
+    if client == "none":
+        command.append("-C")
+    elif re.fullmatch(r"(?:[0-9a-f]{2}){2,64}", client):
+        command += ["-x", "0x3d:" + client]
+    try:
+        command += ["-r", str(ipaddress.IPv4Address(str(cfg.get("address") or "")))]
+    except ValueError:
+        pass
+    return command
+
+
+def link_error(error: BaseException) -> str:
+    """Причина, по которой нет связи с сервером, коротко для строки состояния."""
+    text = str(error)
+    if isinstance(error, ssl.SSLCertVerificationError):
+        if "valid" in text or "expired" in text:
+            return "сертификат сервера не прошёл проверку срока: проверьте часы компьютера"
+        return "у сервера другой ключ: Recovery установлен другой программой"
+    if isinstance(error, ssl.SSLError):
+        if "UNKNOWN_CA" in text or "DECRYPT_ERROR" in text:
+            return "сервер не принял Recovery: установите Recovery с этого сервера"
+        if "BAD_CERTIFICATE" in text or "CERTIFICATE_EXPIRED" in text:
+            return "сервер отклонил сертификат Recovery: проверьте часы сервера"
+        return "ошибка TLS"
+    if isinstance(error, ConnectionRefusedError):
+        return "порт закрыт: программа на сервере не запущена или приём Recovery выключен"
+    if isinstance(error, (socket.timeout, TimeoutError)):
+        return "сервер не отвечает: адрес, сеть или брандмауэр сервера"
+    if isinstance(error, OSError) and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL):
+        return "нет маршрута к серверу: проверьте сеть (F2)"
+    if isinstance(error, ConnectionError):
+        return "соединение разорвано"
+    return text or type(error).__name__
+
+
 def interfaces() -> dict[str, str]:
     return {p.joinpath("address").read_text().strip(): p.name for p in Path("/sys/class/net").iterdir()
             if p.joinpath("device").exists()}
 
 
 def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
-    global refusal, refused_at
+    global refusal, refused_at, leaving
     command = args[0]
     if command == "lease":
         return host.lease(args[1], int(args[2]))
@@ -87,11 +166,28 @@ def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
     if command == "agent-leave":
         if host.lease_holder():
             raise ValueError("Диск занят")
+        leaving = "reboot"
         shutdown.set()
         return {"scheduled": True}
     if command == "agent-status":
+        import job_runner
+
+        job = job_runner.public() or (profile.get("interrupted") and dict(profile["interrupted"], state="interrupted",
+                                                                           step=-1, text="", error="")) or {}
+        polled.set()
         return dict(host.agent_status(), screen_tls=True, screen_shared_x=True, image_stream=True, store=True,
-                    request=request, console=console, install=True, manual=not automatic_boot)
+                    request=request, console=console, install=True, manual=not automatic_boot, mode=mode,
+                    activity=activity, leaving=leaving, job=job, identity=identity, jobs=1,
+                    fast=bool(leaving or job.get("state") in ("checking", "running")))
+    if command == "job-log":
+        import job_runner
+
+        return job_runner.log_since(int(host.decode_arg(args[1]).get("since") or 0) if len(args) > 1 else 0)
+    if command == "recovery-logs":
+        from profile_efi import read_logs
+
+        params = host.decode_arg(args[1]) if len(args) > 1 else {}
+        return read_logs(profile, str(params.get("name") or ""))
     if command in ("inspect", "efi-inspect"):
         return {"inspect": host.inspect, "efi-inspect": host.efi_inspect}[command]()
     params = host.decode_arg(args[1])
@@ -165,6 +261,20 @@ def wait_reply(identifier: str, deadline: float, cancel: Any = None) -> dict[str
     return reply
 
 
+# X509_V_FLAG_NO_CHECK_TIME OpenSSL (в модуле ssl Python нет имени).
+NO_CHECK_TIME = 0x200000
+# Часы раньше этого времени (2024-01-01 UTC) заведомо неверны: консоль пишет об этом в журнал.
+CLOCK_FLOOR = 1704067200
+
+
+def clock_warning() -> str:
+    """Предупреждение о сброшенных часах компьютера или пустая строка."""
+    if time.time() >= CLOCK_FLOOR:
+        return ""
+    return ("Часы компьютера показывают %s: проверьте дату в BIOS (батарейка). Связи с сервером это не мешает"
+            % time.strftime("%d.%m.%Y %H:%M", time.gmtime(time.time())))
+
+
 def tls_context(cert: str, listen: bool = False) -> ssl.SSLContext:
     """Доверяем только сертификату ядра из recovery.conf. Адрес задаёт маршрут, а не ключ."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if listen else ssl.PROTOCOL_TLS_CLIENT)
@@ -172,8 +282,22 @@ def tls_context(cert: str, listen: bool = False) -> ssl.SSLContext:
     context.check_hostname = False
     context.verify_mode = ssl.CERT_REQUIRED
     context.load_verify_locations(cadata=base64.b64decode(cert, validate=True))
+    # Доверие задаёт закреплённый сертификат, срок его действия не проверяется: часы компьютера бывают сброшены
+    # (батарейка BIOS), и с датой раньше 2020 года проверка срока отвергала ядро («bad certificate»).
+    context.verify_flags |= NO_CHECK_TIME
     context.load_cert_chain("/agent.pem")
     return context
+
+
+def channel_state(up: bool) -> None:
+    """Канал ядра появился или пропал: connected - пока на связи хотя бы один из них."""
+    global channels
+    with channels_lock:
+        channels = max(0, channels + (1 if up else -1))
+        if channels:
+            connected.set()
+        else:
+            connected.clear()
 
 
 def open_channel(cfg: dict[str, Any], cancel: threading.Event, deadline: float) -> socket.socket:
@@ -198,8 +322,18 @@ def open_channel(cfg: dict[str, Any], cancel: threading.Event, deadline: float) 
 
 
 def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> None:
+    """Один канал ядра (набор или приём прямого подключения); канал, ушедший со связью, снимается со счёта."""
+    up = {"on": False}
+    try:
+        serve_channel(cfg, automatic, cancel, up)
+    finally:
+        if up["on"]:
+            channel_state(False)
+
+
+def serve_channel(cfg: dict[str, Any], automatic: bool, cancel: threading.Event, up: dict[str, bool]) -> None:
     """Взаимная проверка TLS до первой команды, повторная доставка результата при обрыве."""
-    global status
+    global status, last_contact
     try:
         context = tls_context(cfg["public_key_cert"], bool(cfg.get("listen")))
     except (OSError, KeyError, ValueError) as error:
@@ -230,10 +364,11 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                     identifier, args = message["id"], message["args"]
                     # После первого запроса ядро проверяет состояние каждую минуту.
                     sock.settimeout(150)
+                    last_contact = time.monotonic()
                     if not mine and args[0] != "core-refuse":
-                        mine = True
+                        mine = up["on"] = True
                         attempts = 0
-                        connected.set()
+                        channel_state(True)
                         status = "Сервер на связи: " + cfg["peer"]
                         record("Сервер на связи: " + where)
                     last = time.monotonic()
@@ -262,7 +397,8 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                             with lock:
                                 if cancel.is_set():
                                     return
-                                host.step_mark = step
+                                if args[0] not in QUIET:
+                                    host.step_mark = step
                                 if args[0] in ("send", "receive"):
                                     previous["result"] = image_stream(args, sock, reader)
                                 else:
@@ -271,34 +407,41 @@ def connect(cfg: dict[str, Any], automatic: bool, cancel: threading.Event) -> No
                             previous["error"] = str(error)
                             record(str(error))
                         finally:
-                            host.step_mark = step_record
+                            if args[0] not in QUIET:
+                                host.step_mark = step_record
                     if mine:
                         status = "Сервер на связи: " + cfg["peer"]
-                    last = time.monotonic()
+                    last = last_contact = time.monotonic()
                     sock.sendall(json.dumps(previous).encode() + b"\n")
         except (OSError, ValueError, KeyError) as error:
             if mine:
-                connected.clear()
-                mine = False
+                mine = up["on"] = False
+                channel_state(False)
             if cancel.is_set():
                 return
             refused = refused_at and time.monotonic() - refused_at < 10
             attempts += 1
             delay = 1 if cfg.get("listen") else 30 if refused else 5 if attempts <= 6 else 15
+            # Ядро работает через другой канал (например, само подключилось к Recovery): связь есть,
+            # строка состояния и журнал о потере связи молчат.
+            if connected.is_set() and not refused:
+                cancel.wait(delay)
+                continue
             if not quiet:
                 if refused:
                     status = "Сервер не принял: " + refusal
                 elif persistent:
-                    status = f"Нет связи с сервером {where}, повтор через {delay} с"
+                    status = f"Нет связи с сервером {where}: {link_error(error)}. Повтор через {delay} с"
                 else:
-                    status = "Нет связи с сервером. Повтор"
+                    status = f"Нет связи с сервером: {link_error(error)}. Повтор"
             # Повторы набора не засоряют журнал: пишется первая ошибка и каждая двадцатая.
             if not quiet and (attempts == 1 or attempts % 20 == 0 or refused):
                 record(f"Нет связи с сервером {where}: {error}" if persistent else "Нет связи с сервером: " + str(error))
             if not automatic and not previous and not cfg.get("listen") and not persistent:
                 status = "Нет связи. F4 журнал"
                 return
-            if automatic and time.monotonic() - last > 1800 and not lock.locked() and not host.lease_holder():
+            if automatic and time.monotonic() - max(last, last_contact) > 1800 and not lock.locked() \
+                    and not host.lease_holder():
                 shutdown.set()
                 break
             cancel.wait(delay)
@@ -312,7 +455,6 @@ def start(cfg: dict[str, Any], automatic: bool = False, *, cancel: threading.Eve
     global status
     if not cfg.get("quiet"):
         status = ("Ожидание сервера " if cfg.get("listen") else "Подключение к серверу ") + f"{cfg['peer']}:{cfg['port']}"
-        connected.clear()
     worker = threading.Thread(target=connect, args=(cfg, automatic, cancel), daemon=True)
     worker.start()
     return worker

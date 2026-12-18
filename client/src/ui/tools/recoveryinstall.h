@@ -50,6 +50,8 @@ private:
     void dispatch();
     void finish(const QString &run, const QJsonObject &result);
     void setCell(const QString &iid, Column column, const QString &text);
+    // Состояние хоста в DNO Recovery (событие partitions.agent) в колонке «Состояние».
+    void showAgent(const QJsonObject &agent);
     void connectionLost();
 
     CoreConnection *m_connection;

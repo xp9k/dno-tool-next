@@ -99,6 +99,27 @@ with patch.object(menu.agent, "start") as start:
     assert start.call_args_list[0].args[0] == dict(ui.profile, persistent=True)
     assert start.call_args_list[1].args[0] == dict(ui.profile, listen=True, quiet=True)
 assert not hasattr(menu.Menu, "pair")
+# Вход оператора и задание тоже набирают ядро сами (рядом приём прямого подключения): ядро не хранит
+# сеансы, после его перезапуска сеанс возвращается только набором. Правило простоя - у входа и задания.
+with patch.object(menu.agent, "start") as start, patch.object(menu.threading, "Thread") as thread:
+    for boot, automatic, operator, job in (("operator", True, True, False), ("job", True, False, True),
+                                           ("manual", False, False, False)):
+        start.reset_mock()
+        ui = console(80, 25)
+        cfg = dict(ui.profile, peer="192.0.2.1", port=8810, boot=boot, automatic=automatic)
+        ui.connect_core(cfg)
+        assert (ui.operator, ui.job_mode) == (operator, job), boot
+        assert start.call_count == 2 and start.call_args_list[0].args == (dict(cfg, persistent=True), automatic)
+        assert start.call_args_list[1].args[0] == dict(cfg, listen=True, quiet=True)
+        assert (thread.call_args is not None and thread.call_args.kwargs.get("target") == ui.run_job) == job
+        thread.reset_mock()
+# Связь есть, пока на связи хотя бы один из двух каналов.
+menu.agent.channel_state(True)
+menu.agent.channel_state(True)
+menu.agent.channel_state(False)
+assert menu.agent.connected.is_set()
+menu.agent.channel_state(False)
+assert not menu.agent.connected.is_set()
 for key in (curses.KEY_F3, ord("0")):
     assert console(80, 25, [key, curses.KEY_F4]).choose("Меню", list(TOOLS), True) == 5
 
@@ -477,8 +498,7 @@ with patch.object(menu.agent, "ask_core", side_effect=ask), \
     calls.clear()
     D = curses.KEY_DOWN
     ui = console(80, 25, [10,                       # образ
-                          32, 10,                   # диск отмечен целиком
-                          10,                       # «Диском целиком»
+                          10,                       # «Диск /dev/sda целиком»
                           10,                       # диск назначения vda
                           D, 10,                    # выравнивание: растянуть последний раздел
                           curses.KEY_RIGHT, 10,     # подтверждение
@@ -489,14 +509,20 @@ with patch.object(menu.agent, "ask_core", side_effect=ask), \
     assert calls[1][1] == dict(image="pc1.dnoimg", disk=disk)
     assert calls[2][1] == dict(image="pc1.dnoimg", disk=disk, plan_hash="hd")
     assert "Разделы восстановлены" in "\n".join(ui.screen.rows) and ui.job is None
-    # Отмечен один раздел диска: обычное восстановление раздела, диск целиком не предлагается.
+    # Отдельные разделы: дерево без отметок, один раздел диска - обычное восстановление раздела; Esc с места
+    # возвращает к выбору «что», затем к образам.
     calls.clear()
     answers["plan"] = dict(id="p", choices=[dict(value="replace:/dev/vda2", text="Заменить /dev/vda2", enabled=True,
                                                  reason="")], choice="replace:/dev/vda2", active=True, plan_hash="h",
                            warnings=[], mount="/home")
-    ui = console(80, 25, [10, D, D, 32, 10, 27, 27, 27])
+    titles = []
+    ui = console(80, 25, [10, D, 10, 10, D, D, 32, 10, 27, 27, 27])
+    original_choose = ui.choose
+    ui.choose = lambda title, *a, **k: titles.append(title) or original_choose(title, *a, **k)
     ui.restore()
     assert [kind for kind, _ in calls] == ["catalog", "plan"] and "disk" not in calls[1][1]
+    assert [t.split(".")[0] for t in titles] == ["Шаг 1 из 4", "Шаг 2 из 4", "Шаг 3 из 4", "Шаг 2 из 4",
+                                                 "Шаг 1 из 4"], titles
 
 # Установка с ISO хранилища сервера: каталог, язык, подтверждение, запрос install, ошибка запуска.
 answers = [{"directory": "/data/iso", "items": [
@@ -532,4 +558,66 @@ assert direct == [{"iso": "mos.iso", "lang": "ru_RU", "screen": False}], direct
 assert [kind for kind, _ in asked] == ["iso_catalog", "install"]
 assert asked[1][1] == {"iso": "mos.iso", "lang": "ru_RU", "screen": True}
 assert not image_menu.agent.console
+# Задание DNO Recovery: во время шага F9 и F10 не действуют, после ошибки - обычный режим и перезагрузка.
+import job_runner
+
+menu.agent.profile = {"job": {"texts": ["Удаление раздела /dev/sda2 (btrfs, 60 ГиБ)",
+                                        "Изменение размера /dev/sda3 до 30 ГиБ"]}}
+for w, h in ((60, 20), (80, 25), (106, 33), (160, 50)):
+    job_runner.state.clear()
+    job_runner.state.update(id="j1", state="running", step=1, total=2, text="Изменение размера", error="",
+                            steps=[["done", ""], ["running", ""]])
+    ui = console(w, h, [curses.KEY_F9, curses.KEY_F10, curses.KEY_F4])
+    assert ui.job_view() == 0
+    page = "\n".join(ui.screen.rows)
+    assert "Выполняется задание" in page and "Изменение размера" in page and "Не выключайте" in page
+    assert "F9" not in page
+    job_runner.state.update(state="failed", error="Шаг 2: нет места на диске", steps=[["done", ""], ["failed", "нет места"]])
+    ui = console(w, h, [curses.KEY_F9])
+    assert ui.job_view() == 1
+    page = "\n".join(ui.screen.rows)
+    assert "Задание не выполнено" in page and "нет места" in page and "F9" in page
+    assert console(w, h, [curses.KEY_F10]).job_view() == 2
+job_runner.state.clear()
+menu.agent.profile = {}
+# Длинная строка состояния бежит по кругу, пока она видна, экран перерисовывается чаще.
+import ssl
+
+import console as console_ui
+
+menu.agent.status = ("Нет связи с сервером 192.168.1.209:8810: сервер не отвечает: адрес, сеть или брандмауэр "
+                     "сервера. Повтор через 5 с")
+frames, delays = [], []
+for moment in (0.0, 1.0, 5.0, 12.0, 20.0, 26.0):
+    ui = console(80, 25, [10])
+    ui.screen.timeout = delays.append
+    with patch.object(console_ui.time, "monotonic", return_value=moment):
+        assert ui.choose("Меню", list(TOOLS), True) == 0
+    frames.append(ui.screen.rows[2])
+assert frames[0] == frames[1] and "Нет связи с сервером" in frames[0], frames[:2]
+assert len(set(frames)) >= 4 and any("брандмау" in frame for frame in frames), frames
+assert int(console_ui.TICKER_STEP * 1000) in delays
+menu.agent.status = "Сервер на связи: 10.1.2.3"
+delays.clear()
+ui = console(80, 25, [10])
+ui.screen.timeout = delays.append
+ui.choose("Меню", list(TOOLS), True)
+assert delays and set(delays) == {1000}, delays
+# Причина отказа связи в строке состояния и DHCP с идентификатором системы.
+agent = menu.agent
+assert agent.link_error(TimeoutError()).startswith("сервер не отвечает")
+assert "другой ключ" in agent.link_error(ssl.SSLCertVerificationError("certificate verify failed"))
+assert "не принял" in agent.link_error(ssl.SSLError(1, "[SSL: TLSV1_ALERT_UNKNOWN_CA] tlsv1 alert unknown ca"))
+assert "часы" in agent.link_error(ssl.SSLCertVerificationError(1, "certificate verify failed: certificate is not yet valid"))
+with patch.object(agent.time, "time", return_value=0):
+    assert "01.01.1970" in agent.clock_warning()
+assert agent.clock_warning() == ""
+assert "порт закрыт" in agent.link_error(ConnectionRefusedError())
+base = ["udhcpc", "-i", "eth0", "-s", "/dhcp", "-q", "-n", "-t", "4"]
+assert agent.dhcp_command("eth0", {}) == base
+assert agent.dhcp_command("eth0", {"dhcp": True, "client_id": "none", "address": "192.168.1.106"}) == \
+    base + ["-C", "-r", "192.168.1.106"]
+assert agent.dhcp_command("eth0", {"dhcp": True, "client_id": "01525400aabbcc", "address": "bad"}) == \
+    base + ["-x", "0x3d:01525400aabbcc"]
+assert agent.dhcp_command("eth0", {"client_id": "01;reboot"}) == base
 print("DNO Recovery console OK")
