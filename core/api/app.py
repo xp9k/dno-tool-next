@@ -1726,25 +1726,37 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
         if not token_matches(runtime.token, bearer_token(ws.headers.get("authorization"))):
             await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="unauthorized")
             return
-        from protocol.recovery import SCREEN_PORT, SCREEN_SOURCE
-        if ws.query_params.get("source") == SCREEN_SOURCE:
+        from protocol.recovery import CONSOLE_PORT, CONSOLE_SOURCE, SCREEN_PORT, SCREEN_SOURCE
+        if ws.query_params.get("source") in (SCREEN_SOURCE, CONSOLE_SOURCE):
             from core.hosts.partitions.recovery import screen_error, screen_tls
             from core.nodes.tunnel import relay_tcp
 
+            # Экран консоли Recovery, а без неё экран установщика ISO, который Recovery запустил вместо себя.
+            ports = (CONSOLE_PORT, SCREEN_PORT) if ws.query_params.get("source") == CONSOLE_SOURCE else (SCREEN_PORT,)
+            address = ""
             try:
-                address = str(store.get(ref).get("host") or "")
+                session = runtime.partitions.agents.get(ref)
+                address = session.address if session is not None and session.method == "recovery" else ""
+                address = address or str(store.get(ref).get("host") or "")
                 context = await asyncio.to_thread(screen_tls, ref)
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(address, SCREEN_PORT, ssl=context), 6)
             except NotFound:
                 await ws.close(code=CLOSE_NOT_FOUND, reason="Хост не найден")
                 return
-            except OSError as error:
-                reason = f"{address}:{SCREEN_PORT}: {screen_error(error)}"
-                await ws.close(code=CLOSE_UNAVAILABLE, reason=close_reason(reason))
-                return
             except ValueError:
                 await ws.close(code=CLOSE_UNAVAILABLE, reason="Проверьте адрес хоста и сертификат экрана")
+                return
+            reader = writer = None
+            reason = ""
+            for port in ports:
+                try:
+                    reader, writer = await asyncio.wait_for(asyncio.open_connection(address, port, ssl=context), 6)
+                    break
+                except OSError as error:
+                    reason = reason or f"{address}:{port}: {screen_error(error)}"
+                except ValueError:
+                    reason = reason or "Проверьте адрес хоста и сертификат экрана"
+            if writer is None:
+                await ws.close(code=CLOSE_UNAVAILABLE, reason=close_reason(reason))
                 return
             try:
                 await relay_tcp(ws, reader, writer)

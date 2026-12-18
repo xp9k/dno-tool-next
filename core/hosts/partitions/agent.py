@@ -9,7 +9,7 @@
 waiting (Recovery потерял связь, допускается повторное подключение),
 leaving (возврат в систему), off (сеанс закончен), failed. Событие partitions.agent получают все
 программы: {iid, state, phase, method, address, since, error, note, manual, boot, activity, leaving, job,
-matched}. Для Recovery boot - вид загрузки (operator, manual, job), activity и leaving - что Recovery
+matched, console_screen}. Для Recovery boot - вид загрузки (operator, manual, job), activity и leaving - что Recovery
 делает по своему ответу, job - ход задания.
 """
 
@@ -60,6 +60,8 @@ class AgentSession:
     job: dict[str, Any] = field(default_factory=dict)
     # Ручной Recovery узнан как хост списка (по признакам машины).
     matched: bool = False
+    # Recovery принимает ядро на экран консоли (CONSOLE_PORT): окно «Экран консоли» программы.
+    console_screen: bool = False
     started: float = field(default_factory=time.time)
 
     def login(self) -> CredentialsResult:
@@ -69,7 +71,8 @@ class AgentSession:
         return {"iid": self.iid, "state": self.state, "phase": self.phase, "method": self.method,
                 "address": self.address, "since": self.since, "error": self.error, "note": self.note,
                 "manual": self.manual, "boot": self.boot, "activity": self.activity, "leaving": self.leaving,
-                "job": dict(self.job), "matched": self.matched}
+                "job": dict(self.job), "matched": self.matched,
+                "console_screen": self.console_screen}
 
 
 def new_session(iid: str, op: str, method: str) -> AgentSession:

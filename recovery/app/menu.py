@@ -116,6 +116,21 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         if self.job_mode:
             threading.Thread(target=self.run_job, args=(cfg,), name="job", daemon=True).start()
 
+    @staticmethod
+    def start_screen(cfg: dict[str, Any]) -> None:
+        """Экран консоли для ядра (VNC в программе): принимает только ядро из профиля."""
+        if not cfg.get("public_key_cert"):
+            return
+        try:
+            import screen
+        except Exception as error:  # noqa: BLE001 - без экрана консоли Recovery работает как прежде
+            agent.record(f"Экран консоли: {error}")
+            return
+        try:
+            screen.start(agent.tls_context(cfg["public_key_cert"], listen=True), agent.record)
+        except Exception as error:  # noqa: BLE001 - без экрана консоли Recovery работает как прежде
+            agent.record(f"Экран консоли: {error}")
+
     def start_workers(self, cfg: dict[str, Any], automatic: bool = False) -> None:
         """Recovery сам набирает ядро (повторяя, пока оно не ответит) и рядом принимает прямое подключение
         ядра («Подключиться по IP», вход оператора). automatic - правило простоя входа оператора и задания:
@@ -210,6 +225,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                 if cfg.get("boot") != "job":
                     threading.Thread(target=self.read_identity, name="identity", daemon=True).start()
                 start_session_log(cfg, lambda: agent.lock.locked() or bool(host.lease_holder()))
+                self.start_screen(cfg)
                 self.connect_core(cfg)
         except Exception as error:
             agent.record(str(error))

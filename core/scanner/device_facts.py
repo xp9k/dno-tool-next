@@ -91,6 +91,93 @@ def get_mac_address(
     return None
 
 
+def neighbor_table(stop_event: threading.Event | None = None, timeout: float = 3.0) -> dict[str, set[str]]:
+    """Соседи IPv4 из таблицы ARP этого компьютера: MAC -> адреса (только разрешённые записи)."""
+    table: dict[str, set[str]] = {}
+    windows = platform.system().lower() == "windows"
+    if not windows:
+        try:
+            for line in Path("/proc/net/arp").read_text().splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 4 and int(parts[2], 16) & 2:
+                    mac = normalize_mac(parts[3])
+                    if mac:
+                        table.setdefault(mac, set()).add(parts[0])
+        except (OSError, ValueError):
+            pass
+        if table:
+            return table
+    command = ["arp", "-a"] if windows else ["ip", "-4", "neigh", "show"]
+    result = run_process(command, timeout, stop_event)
+    if result.reason != "completed" or result.returncode != 0:
+        return table
+    for line in decode_output(result.output).splitlines():
+        if re.search(r"\b(INCOMPLETE|FAILED)\b", line):
+            continue
+        address = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", line)
+        match = re.search(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b", line)
+        mac = normalize_mac(match[0]) if match else None
+        if address and mac:
+            table.setdefault(mac, set()).add(address[1])
+    return table
+
+
+# Сколько адресов своей сети можно опросить, чтобы заполнить таблицу ARP (/22).
+STIR_LIMIT = 1024
+
+
+def stir_network(address: str) -> bool:
+    """Записи ARP для всей своей сети, в которой лежит address: по одному пустому UDP на каждый адрес (порт 9,
+    discard). Ответы не нужны: система сама спрашивает MAC каждого адреса. False - адрес не в своей сети."""
+    try:
+        target = ipaddress.IPv4Address(address)
+    except ValueError:
+        return False
+    network = None
+    for addresses in psutil.net_if_addrs().values():
+        for item in addresses:
+            if item.family != socket.AF_INET or not item.netmask:
+                continue
+            try:
+                candidate = ipaddress.IPv4Network(f"{item.address}/{item.netmask}", strict=False)
+            except ValueError:
+                continue
+            if target in candidate and not candidate.is_loopback and candidate.num_addresses <= STIR_LIMIT:
+                network = candidate
+    if network is None:
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setblocking(False)
+        for host in network.hosts():
+            try:
+                sock.sendto(b"", (str(host), 9))
+            except OSError:
+                continue
+    return True
+
+
+def find_ip_by_mac(macs: Collection[str], near: str, stop_event: threading.Event | None = None,
+                   stir: bool = True) -> str | None:
+    """Адрес соседа с одним из MAC по таблице ARP. Нет записи - опрос своей сети, где лежал прежний адрес
+    near (только сеть этого компьютера: за маршрутизатором MAC не виден), и повторное чтение таблицы."""
+    wanted = {mac for mac in (normalize_mac(str(value)) for value in macs) if mac}
+    if not wanted:
+        return None
+    event = stop_event or threading.Event()
+
+    def lookup() -> str | None:
+        table = neighbor_table(event)
+        found = sorted(ip for mac in wanted for ip in table.get(mac, ()))
+        return next((ip for ip in found if ip != near), found[0] if found else None)
+
+    found = lookup()
+    if found or not stir or event.is_set() or not stir_network(near):
+        return found
+    if event.wait(2.0):
+        return None
+    return lookup()
+
+
 def _local_mac_address(ip_address: str) -> tuple[bool, str | None]:
     """Найти MAC только у интерфейса с точным IPv4, включая вторичные адреса.
 

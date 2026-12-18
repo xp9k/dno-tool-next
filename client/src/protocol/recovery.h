@@ -10,6 +10,11 @@ inline const QString isoPercent = QStringLiteral("percent");
 inline const QString route = QStringLiteral("/recovery");
 inline const QString screenQuery = QStringLiteral("source=recovery");
 inline constexpr quint16 screenPort = 8811;
+// Экран консоли DNO Recovery; без консоли (хост перешёл в установщик ISO) ядро ведёт туннель к экрану установщика.
+inline const QString consoleQuery = QStringLiteral("source=recovery-console");
+inline constexpr quint16 consolePort = 8812;
+// Имя экрана консоли в ServerInit: по нему окно отличает консоль от установщика.
+inline const QString consoleDesktop = QStringLiteral("DNO Recovery");
 inline const QString espPartuuid = QStringLiteral("esp_partuuid");
 inline const QString bootOnly = QStringLiteral("boot_only");
 inline const QString waiting = QStringLiteral("waiting");

@@ -265,6 +265,7 @@ class CoreRuntime:
 
         self.partitions.jobs = RecoveryJobs(self.storage, self.hub.publish)
         self.partitions.host_list = self.store.hosts
+        self.partitions.update_host = self.store.update_host
         # Приём подключений DNO Recovery: один порт на машину, у системного runtime.
         if self.tenant:
             self.recovery_listener = self.machine.recovery_listener

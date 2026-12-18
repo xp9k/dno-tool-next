@@ -142,6 +142,8 @@ public:
         quint16 port = 0;
         QString password;
         bool recovery = false;
+        // Экран консоли DNO Recovery: после запуска установки ISO с консоли то же окно показывает установщик.
+        bool console = false;
     };
 
     // veyon - экран через Veyon Server хоста (туннель ядра выполняет вход Veyon); direct - адрес host,
@@ -164,6 +166,7 @@ public:
     quint16 port() const { return m_port; }
     bool isDirect() const { return m_direct; }
     bool isRecoveryScreen() const { return m_direct && m_tunnel; }
+    bool isRecoveryConsole() const { return m_console; }
     static QSize recoveryDesktopSize(QSize viewport);
     void manualReconnect();
     QList<QRect> availableScreens() const;
@@ -262,6 +265,7 @@ private:
     bool m_veyon = false;
     // Экран установщика: параметры заданы окном, ядро их не знает.
     bool m_direct = false;
+    bool m_console = false;
     // Пользователь сеанса от Veyon Server (полное имя, иначе логин) - в заголовке, как у Veyon.
     QString m_veyonUser;
     bool m_passwordEntered = false;
@@ -334,6 +338,9 @@ VncViewerWindow *findVncViewer(const QString &iid);
 // не то же, что окно VNC хоста; повторный вызов поднимает его с новыми параметрами.
 VncViewerWindow *openInstallerViewer(CoreConnection *connection, const QString &iid, const QString &name,
                                      const QString &host, quint16 port, const QString &password, bool recoveryScreen = false);
+// Экран консоли DNO Recovery хоста (туннель ядра); после перехода хоста в установщик ISO окно показывает его экран.
+VncViewerWindow *openRecoveryConsole(CoreConnection *connection, const QString &iid, const QString &name,
+                                     const QString &host);
 // Закрыть все окна VNC и дождаться потоков соединений (выход из программы).
 void closeAllVncViewers();
 

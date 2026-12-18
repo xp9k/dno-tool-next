@@ -54,7 +54,7 @@ import socket
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from core.commands.device import Device
@@ -106,6 +106,9 @@ RUN_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
 LEASE_TTL = 24 * 3600
 # Как часто ожидание Recovery проверяет, не загрузилась ли вместо него система (с).
 RECOVERY_SYSTEM_CHECK = 20
+# Хост не отвечает по адресу из списка: не чаще этого ядро опрашивает свою сеть, чтобы найти его MAC в таблице
+# ARP (система после восстановления образа или переустановки получает от DHCP другой адрес).
+RELOCATE_EVERY = 60.0
 
 LABELS = {**{a: "DNO Recovery" for a in ACTIONS if a.startswith("recovery_")},
           "inspect": "Анализ разметки", "apply": "Применение операций", "mount": "Подключение раздела",
@@ -225,6 +228,10 @@ class PartitionService:
         self._job_collecting = threading.Lock()
         # Хосты списка (runtime: HostStore.hosts) - для сопоставления ручного Recovery с хостом.
         self.host_list: Callable[[], list[dict[str, Any]]] = lambda: []
+        # Правка записи хоста (HostStore.update_host): новый адрес хоста, найденного по MAC.
+        self.update_host: Callable[[str, dict[str, Any], int | None], Any] | None = None
+        # Когда ядро последний раз опрашивало сеть хоста (iid -> monotonic).
+        self._stirred: dict[str, float] = {}
 
     # ------------------------------------------------------------------ анализ в памяти
 
@@ -902,18 +909,102 @@ class PartitionService:
         known = {value for value in (session.boot_before, session.boot_id) if value}
         if not known or device is None or session.link is None:
             return False
-        connection = CloneConnection(device, self._connect_settings(), abort)
-        try:
-            status = connection.open().run_script(["agent-status"], timeout=20)
-        except (RemoteError, Aborted, OSError):
+        reply = self._system_reply(session.iid, device, abort)
+        if reply is None:
             return False
-        finally:
-            connection.close()
+        _connection, status, used = reply
         booted = str(status.get("boot_id") or "")
         # Адрес мог перейти к другой машине: её ответ не говорит о хосте ничего.
-        if not self._same_machine(session.iid, status, session.link.machine_before):
+        if used is device and not self._same_machine(session.iid, status, session.link.machine_before):
             return False
-        return bool(booted) and booted not in known and not status.get("agent")
+        if not booted or booted in known or status.get("agent"):
+            return False
+        self._record_address(session.iid, device, used)
+        return True
+
+    def _system_reply(self, iid: str, device: Device, abort: threading.Event,
+                      keep: bool = False) -> tuple[CloneConnection | None, dict[str, Any], Device] | None:
+        """agent-status хоста по SSH: по адресу из списка, а если он молчит - по адресу, под которым MAC хоста
+        виден в таблице ARP ядра (ответ оттуда засчитывается, только если MAC ответа - этого хоста).
+        (соединение при keep, ответ, адрес ответа) или None."""
+        for target in (device, None):
+            if target is None:
+                target = self._relocated(iid, device, abort)
+                if target is None:
+                    return None
+            connection = CloneConnection(target, self._connect_settings(), abort)
+            try:
+                status = connection.open().run_script(["agent-status"], timeout=20)
+            except (RemoteError, Aborted, OSError):
+                connection.close()
+                continue
+            if target is not device and not self._same_hardware(iid, device, status):
+                connection.close()
+                return None
+            if not keep:
+                connection.close()
+            return (connection if keep else None), status, target
+        return None
+
+    def _host_macs(self, iid: str, device: Device) -> set[str]:
+        """MAC хоста: поле записи и признаки, запомненные анализом в системе и входом в Recovery."""
+        macs = {_mac(device.mac_address)}
+        if self._recovery_data:
+            try:
+                known = self._recovery_data.get(iid, "identity") or {}
+            except Exception:  # noqa: BLE001 - данные не читаются: остаётся поле MAC
+                known = {}
+            macs |= {_mac(mac) for mac in known.get("macs") or []}
+        return macs - {""}
+
+    def _same_hardware(self, iid: str, device: Device, status: dict[str, Any]) -> bool:
+        """Ответ с другого адреса - от этого хоста: среди MAC ответа есть MAC хоста."""
+        identity = status.get("identity") if isinstance(status.get("identity"), dict) else {}
+        macs = {_mac(mac) for mac in identity.get("macs") or []} - {""}
+        return bool(macs & self._host_macs(iid, device))
+
+    def _relocated(self, iid: str, device: Device, abort: threading.Event) -> Device | None:
+        """Хост не отвечает по адресу из списка: его MAC под другим адресом в таблице ARP ядра. Сеть опрашивается
+        не чаще RELOCATE_EVERY, только своя сеть ядра (за маршрутизатором MAC не виден)."""
+        macs = self._host_macs(iid, device)
+        if not macs:
+            return None
+        from core.scanner.device_facts import find_ip_by_mac
+
+        now = time.monotonic()
+        stir = now - self._stirred.get(iid, now - 2 * RELOCATE_EVERY) >= RELOCATE_EVERY
+        if stir:
+            self._stirred[iid] = now
+        try:
+            found = find_ip_by_mac(macs, device.host, abort, stir=stir)
+        except Exception:  # noqa: BLE001 - без таблицы ARP остаётся адрес из списка
+            log.debug("Поиск хоста %s по MAC не выполнен", iid, exc_info=True)
+            return None
+        if not found or found == device.host:
+            return None
+        return replace(device, host=found)
+
+    def _record_address(self, iid: str, device: Device, used: Device) -> None:
+        """Хост ответил с другого адреса: адрес записи хоста меняется на него (только IPv4 в записи, не имя DNS,
+        и если адрес не указан у другого хоста), чтобы дальше программа работала с ним по новому адресу."""
+        if used is device or used.host == device.host or self.update_host is None or iid.startswith(MANUAL_PREFIX):
+            return
+        try:
+            ipaddress.IPv4Address(device.host)
+        except ValueError:
+            return
+        try:
+            other = next((host for host in self.host_list()
+                          if str(host.get("iid")) != iid and str(host.get("host") or "") == used.host), None)
+            if other is not None:
+                log.warning("Хост %s отвечает с адреса %s, но этот адрес указан у хоста «%s»: запись не изменена",
+                            iid, used.host, other.get("name"))
+                return
+            self.update_host(iid, {"host": used.host}, None)
+            log.info("Хост %s вернулся в систему с другим адресом: %s -> %s (найден по MAC)", iid, device.host,
+                     used.host)
+        except Exception:  # noqa: BLE001 - запись хоста не обязательна для итога
+            log.warning("Адрес хоста %s не обновлён", iid, exc_info=True)
 
     def _same_machine(self, iid: str, status: dict[str, Any], before: str) -> bool:
         """Ответ agent-status по адресу хоста - от этой машины: machine-id системы прежний, а если система
@@ -1201,7 +1292,8 @@ class PartitionService:
     def _status_fields(status: dict[str, Any]) -> dict[str, Any]:
         """Что Recovery сообщил о себе в agent-status: вид загрузки, занятие, уход, задание."""
         fields: dict[str, Any] = {"activity": str(status.get("activity") or "")[:32],
-                                  "leaving": str(status.get("leaving") or "")[:16]}
+                                  "leaving": str(status.get("leaving") or "")[:16],
+                                  "console_screen": status.get("console_screen") is True}
         mode = status.get("mode")
         if mode in ("manual", "operator", "job"):
             fields["boot"] = mode
@@ -1568,22 +1660,20 @@ class PartitionService:
         except (NotFound, Invalid):
             return None
         before = record.get("boot_before") or ""
-        connection = CloneConnection(device, self._connect_settings(), threading.Event())
-        try:
-            connection.open()
-            status = connection.run_script(["agent-status"], timeout=20)
-        except (RemoteError, Aborted, OSError):
-            connection.close()
+        reply = self._system_reply(session.iid, device, threading.Event(), keep=True)
+        if reply is None:
             return None
+        connection, status, used = reply
         booted = str(status.get("boot_id") or "")
         machine = str(status.get("machine_id") or "")
         recorded = str(record.get("machine_id") or "")
         known = {value for value in (before, session.boot_id) if value}
         stale = booted == before and time.time() - record["created"] > 35 * 60
         if (status.get("agent") or not booted or (booted in known and not stale)
-                or (recorded and machine and not self._same_machine(session.iid, status, recorded))):
+                or (used is device and recorded and machine and not self._same_machine(session.iid, status, recorded))):
             connection.close()
             return None
+        self._record_address(session.iid, device, used)
         return connection, bool(recorded and machine and machine != recorded)
 
     def _collect_job(self, session: AgentSession, job_id: str, connection: CloneConnection,
@@ -1923,20 +2013,30 @@ class PartitionService:
         deadline = time.monotonic() + AGENT_WINDOW
         if run.abort.wait(AGENT_POLL):
             raise Aborted()
+        # Система после восстановления образа или переустановки может получить другой адрес: тогда хост ищется
+        # по MAC (таблица ARP ядра), а запись хоста получает новый адрес.
+        listed = run.device
         while time.monotonic() < deadline:
             connection = None
+            answered = False
             try:
                 connection = self._connection(run, session if agent else None)
                 status = connection.run_script(["agent-status"], timeout=60)
+                answered = True
                 mark = status.get("agent") or {}
                 if agent and mark.get("op") == session.op:
                     session.boot_id = str(status.get("boot_id") or "")
                     return connection
                 if not agent and not mark:
-                    return connection
+                    if run.device is listed or self._same_hardware(run.iid, listed, status):
+                        self._record_address(run.iid, listed, run.device)
+                        return connection
+                    run.device = listed
             except (RemoteError, Aborted):
                 if run.abort.is_set():
                     raise Aborted() from None
+            if not agent and not answered:
+                run.device = self._relocated(run.iid, listed, run.abort) or listed
             if agent and connection is not None:
                 connection.close()
                 connection = None
@@ -1953,9 +2053,13 @@ class PartitionService:
                         raise Aborted() from None
             if connection is not None:
                 connection.close()
-            self._state(run, "rebooting", "Ожидание хоста" if agent else "Ожидание системы")
+            waiting = "Ожидание хоста" if agent else "Ожидание системы"
+            if run.device is not listed:
+                waiting += f": {listed.host} не отвечает, хост найден по MAC на {run.device.host}"
+            self._state(run, "rebooting", waiting)
             if run.abort.wait(AGENT_POLL):
                 raise Aborted()
+        run.device = listed
         return None
 
     def _inspect(self, run: _Run, connection: CloneConnection, phase: str = "Анализ разметки") -> dict[str, Any]:

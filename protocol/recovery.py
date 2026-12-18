@@ -8,6 +8,10 @@ IMAGE_MODE = "recovery"
 ISO_PERCENT = "percent"
 SCREEN_PORT = 8811
 SCREEN_SOURCE = "recovery"
+# Экран консоли DNO Recovery (recovery/app/screen.py). Туннель с CONSOLE_SOURCE ведёт к консоли, а когда её
+# нет (Recovery передал хост установщику ISO), к экрану установщика: одно окно от меню до установки.
+CONSOLE_PORT = 8812
+CONSOLE_SOURCE = "recovery-console"
 # Вид загрузки DNO Recovery (поле boot сеанса): вручную, оператором, для задания.
 BOOT_KINDS = ("manual", "operator", "job")
 # Состояния записи задания (GET /partitions/jobs, событие partitions.job): идущие и итоговые.

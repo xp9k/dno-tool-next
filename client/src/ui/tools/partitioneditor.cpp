@@ -557,6 +557,12 @@ QWidget *PartitionEditorDialog::buildRight()
     m_agentText->setWordWrap(true);
     m_agentText->setTextInteractionFlags(Qt::TextSelectableByMouse);
     agentLayout->addWidget(m_agentText, 1);
+    m_agentConsole = new QPushButton(icons::icon(QStringLiteral("menu_vnc")), QStringLiteral("Экран консоли"));
+    m_agentConsole->setProperty("dnoIconKey", QStringLiteral("menu_vnc"));
+    m_agentConsole->setToolTip(QStringLiteral("Консоль DNO Recovery хоста по VNC. Установка МОС, запущенная с консоли "
+                                              "по сети, продолжается в том же окне"));
+    agentLayout->addWidget(m_agentConsole);
+    connect(m_agentConsole, &QPushButton::clicked, this, &PartitionEditorDialog::openRecoveryConsole);
     m_agentLeave = new QPushButton(QStringLiteral("Вернуться в систему"));
     agentLayout->addWidget(m_agentLeave);
     connect(m_agentLeave, &QPushButton::clicked, this, &PartitionEditorDialog::leaveAgent);
@@ -2322,6 +2328,9 @@ void PartitionEditorDialog::updateAgentBar()
                           || (recoverystate::jobProblem(jobState) && !job.value(QStringLiteral("acknowledged")).toBool());
     m_agentBar->setVisible(!agent.isEmpty() || jobShown);
     m_agentLeave->setVisible(!agent.isEmpty());
+    m_agentConsole->setVisible(str(agent, "method") == QLatin1String("recovery")
+                               && agent.value(QStringLiteral("console_screen")).toBool());
+    m_agentConsole->setEnabled(str(agent, "state") == QLatin1String("ready"));
     if (agent.isEmpty()) {
         m_agentText->setText(jobShown ? recoverystate::stateText({}, job) : QString());
         return;
@@ -2587,6 +2596,12 @@ void PartitionEditorDialog::openRecoveryScreen()
 {
     const auto name = m_names.value(m_iid, m_iid);
     openInstallerViewer(m_connection, m_iid, name, name, recovery::screenPort, {}, true);
+}
+
+void PartitionEditorDialog::openRecoveryConsole()
+{
+    const auto name = m_names.value(m_iid, m_iid);
+    dno::openRecoveryConsole(m_connection, m_iid, name, name);
 }
 
 void PartitionEditorDialog::runRecovery(QAction *item)
