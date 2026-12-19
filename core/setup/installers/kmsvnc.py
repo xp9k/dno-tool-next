@@ -18,9 +18,9 @@ from core.setup.installers.system_vnc import (
 from core.setup.templates import _KMSVNC_SERVICE_TEMPLATE
 
 RPM = BundledRpm(
-    file_name="kmsvnc-0.0.6-16.20240625git190db24.dno-rosa2021.1.x86_64.rpm",
-    sha256="72dc6624d6f7aa8e1e0e911d3842d66564cf72d32e2a555478d885962863f0d3",
-    evr="0.0.6-16.20240625git190db24.dno",
+    file_name="kmsvnc-0.0.6-17.20240625git190db24.dno-rosa2021.1.x86_64.rpm",
+    sha256="461013f3901796c79ec41e00739b51bef11a62c75815d08e70ae791a7986de4e",
+    evr="0.0.6-17.20240625git190db24.dno",
 )
 RPM_ARCH = "x86_64"
 # Старшая версия символов glibc в программе (objdump -T): пакет собран
@@ -157,6 +157,8 @@ class KmsvncBackend(SystemVncBackend):
     PASSWORD_REQUIRED = True
     # Видеокарта, выбранная проверкой хоста (host_problem).
     _card = ""
+    # Ключ экрана записан (extra_files): служба запускается с TLS.
+    _tls = False
     FAILURE_HINT = (
         "kmsvnc читает экран из видеокарты: если формат кадра или драйвер "
         "не поддерживается, выберите x11vnc (X11) или KRFB (Wayland KDE)."
@@ -166,6 +168,24 @@ class KmsvncBackend(SystemVncBackend):
         # Простой текст, одна строка: kmsvnc берёт первые 8 символов.
         return password + "\n"
 
+    def password_required(self) -> bool:
+        return self.parameters.vnc_password_login
+
+    def uses_password(self) -> bool:
+        return self.parameters.vnc_password_login
+
+    def extra_files(self, device) -> list:
+        # Ключ экрана хоста и сертификат ядра: ядро входит по TLS без пароля, тем же путём, что в
+        # консоль DNO Recovery и установщик ISO на этом порту.
+        from core.hosts import screen
+
+        self._tls = bool(getattr(device, "iid", ""))
+        if not self._tls:
+            return []
+        files = screen.kmsvnc_files(device.iid)
+        return [(screen.KMSVNC_KEY, files[screen.KMSVNC_KEY], 0o600, "-----BEGIN PRIVATE KEY-----"),
+                (screen.KMSVNC_TRUST, files[screen.KMSVNC_TRUST], 0o644, "-----BEGIN CERTIFICATE-----")]
+
     def host_problem(self, run_cmd) -> Optional[str]:
         check = inspect_host(run_cmd)
         self._card = check.card
@@ -174,5 +194,12 @@ class KmsvncBackend(SystemVncBackend):
     def unit_text(self, port: int) -> str:
         # Видеокарта с монитором: по умолчанию kmsvnc берёт первую
         # /dev/dri/cardN, на машинах с двумя видеокартами это может быть не та.
-        text = self.UNIT_TEMPLATE.format(port=port, card=self._card)
+        from core.hosts import screen
+
+        tls = f"--tls-key {screen.KMSVNC_KEY} --tls-trust {screen.KMSVNC_TRUST}" if self._tls else ""
+        if self.parameters.vnc_password_login or not tls:
+            auth, required = f"--password-file {PASSWORD_FILE} {tls}".strip(), PASSWORD_FILE
+        else:
+            auth, required = f"--tls-only {tls}", screen.KMSVNC_KEY
+        text = self.UNIT_TEMPLATE.format(port=port, card=self._card, auth=auth, required=required)
         return text if self._card else text.replace(" -d  ", " ")

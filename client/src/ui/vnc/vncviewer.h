@@ -20,6 +20,7 @@
 // блокировкой. Окна живут независимо от главного окна, по одному на хост;
 // closeAllVncViewers закрывает их при выходе.
 
+#include "protocol/recovery.h"
 #include "ui/common/viewstate.h"
 #include "vnc/keymap.h"
 #include "vnc/rfb.h"
@@ -137,17 +138,14 @@ public:
     static constexpr int MinResolutionSide = 400;
     static constexpr int ScreenDetectDelayMs = 1500;
 
-    // Подключение без запроса к ядру (экран установщика системы: адрес, порт и пароль известны окну).
+    // Подключение без запроса к ядру: адрес, порт и пароль известны окну (проверки окна без ядра).
     struct Direct {
         quint16 port = 0;
         QString password;
-        bool recovery = false;
-        // Экран консоли DNO Recovery: после запуска установки ISO с консоли то же окно показывает установщик.
-        bool console = false;
     };
 
     // veyon - экран через Veyon Server хоста (туннель ядра выполняет вход Veyon); direct - адрес host,
-    // порт и пароль заданы сразу (без GET /hosts/{iid}/vnc), заголовок «Установка - <хост>».
+    // порт и пароль заданы сразу (без GET /hosts/{iid}/vnc).
     VncViewerWindow(CoreConnection *connection, const QString &iid, const QString &name, const QString &host,
                     bool control, bool veyon = false, const std::optional<Direct> &direct = std::nullopt);
     ~VncViewerWindow() override;
@@ -165,8 +163,9 @@ public:
     QString host() const { return m_host; }
     quint16 port() const { return m_port; }
     bool isDirect() const { return m_direct; }
-    bool isRecoveryScreen() const { return m_direct && m_tunnel; }
-    bool isRecoveryConsole() const { return m_console; }
+    // Что сейчас на порту VNC хоста, по имени экрана: консоль DNO Recovery или установщик ISO.
+    bool isRecoveryConsole() const { return m_desktopName == recovery::consoleDesktop; }
+    bool isRecoveryScreen() const { return isRecoveryConsole() || m_desktopName == recovery::installerDesktop; }
     static QSize recoveryDesktopSize(QSize viewport);
     void manualReconnect();
     QList<QRect> availableScreens() const;
@@ -265,7 +264,6 @@ private:
     bool m_veyon = false;
     // Экран установщика: параметры заданы окном, ядро их не знает.
     bool m_direct = false;
-    bool m_console = false;
     // Пользователь сеанса от Veyon Server (полное имя, иначе логин) - в заголовке, как у Veyon.
     QString m_veyonUser;
     bool m_passwordEntered = false;
@@ -304,6 +302,8 @@ private:
     bool m_clipboard = true;
     bool m_closing = false;
     bool m_lowColor = false;
+    // Текущее подключение запрошено с 8 битами на пиксель.
+    bool m_workerLowColor = false;
     int m_quality = vnc::DefaultQuality;
     QString m_codec;
     int m_fps = 0;
@@ -336,11 +336,12 @@ VncViewerWindow *openVncViewer(CoreConnection *connection, const QString &iid, c
 VncViewerWindow *findVncViewer(const QString &iid);
 // Экран установщика системы на хосте iid (VNC установщика с адреса host:port и паролем): своё окно,
 // не то же, что окно VNC хоста; повторный вызов поднимает его с новыми параметрами.
-VncViewerWindow *openInstallerViewer(CoreConnection *connection, const QString &iid, const QString &name,
-                                     const QString &host, quint16 port, const QString &password, bool recoveryScreen = false);
-// Экран консоли DNO Recovery хоста (туннель ядра); после перехода хоста в установщик ISO окно показывает его экран.
-VncViewerWindow *openRecoveryConsole(CoreConnection *connection, const QString &iid, const QString &name,
-                                     const QString &host);
+// Экран хоста из окон дисков: окно VNC хоста (туннель ядра), неподключённое переподключается.
+VncViewerWindow *openHostScreen(CoreConnection *connection, const QString &iid, const QString &name,
+                               const QString &host);
+// Прямое подключение без ядра (проверки окна): своё окно, ключ «<iid>|direct».
+VncViewerWindow *openVncViewerDirect(CoreConnection *connection, const QString &iid, const QString &name,
+                                     const QString &host, quint16 port, const QString &password);
 // Закрыть все окна VNC и дождаться потоков соединений (выход из программы).
 void closeAllVncViewers();
 

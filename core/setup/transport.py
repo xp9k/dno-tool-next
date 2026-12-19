@@ -8,12 +8,20 @@ import time
 from core.context import CtxTimer
 
 
-def probe_rfb_banner(host, port, abort):
-    """Verify operator-side reachability without input or framebuffer requests."""
+def probe_rfb_banner(host, port, abort, iid=""):
+    """Verify operator-side reachability without input or framebuffer requests.
+
+    С iid экран хоста проверяется так же, как его открывает ядро: TLS с ключом ядра, затем без TLS
+    (kmsvnc со входом только по TLS на простое подключение не отвечает)."""
     connection = None
     try:
         if abort.is_set():
             return False
+        if iid:
+            from core.hosts import screen
+
+            connection, banner, _tls = screen.connect(host, port, iid, 3.0)
+            return banner in (b"RFB 003.003\n", b"RFB 003.007\n", b"RFB 003.008\n")
         connection = socket.create_connection((host, port), timeout=3)
         deadline = time.monotonic() + 3
         banner = bytearray()
@@ -26,7 +34,7 @@ def probe_rfb_banner(host, port, abort):
                 return False
             banner.extend(part)
         return bytes(banner) in (b"RFB 003.003\n", b"RFB 003.007\n", b"RFB 003.008\n")
-    except OSError:
+    except (OSError, EOFError, ValueError):
         return False
     finally:
         if connection is not None:

@@ -6,6 +6,7 @@
 #include <QPair>
 #include <QWidget>
 
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -25,13 +26,16 @@ class VncConfigWidget : public QWidget
     Q_OBJECT
 
 public:
-    // settings - ответ GET /vnc/settings (vnc_port, vnc_password, kmsvnc_version).
+    // settings - ответ GET /vnc/settings (vnc_port, vnc_password, vnc_password_login, kmsvnc_version).
     explicit VncConfigWidget(const QJsonObject &settings, QWidget *parent = nullptr);
 
     // Сервер, который ставит мастер: строка над полями и описание под ними.
     void showServer(const QString &banner, const QString &server);
     int port() const;
     QString password() const;
+    // Вход по паролю VNC у kmsvnc для сторонних клиентов; программа входит по TLS без пароля.
+    bool passwordLogin() const;
+    QCheckBox *passwordLoginBox() const { return m_passwordLogin; }
 
     QSpinBox *portSpin() const { return m_port; }
     QLineEdit *passwordEdit() const { return m_password; }
@@ -50,6 +54,7 @@ private:
     QLineEdit *m_password;
     QPushButton *m_generate;
     QPushButton *m_show;
+    QCheckBox *m_passwordLogin;
     QLabel *m_hint;
     QLabel *m_banner = nullptr;
 };

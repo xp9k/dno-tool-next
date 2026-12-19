@@ -141,7 +141,7 @@ def _read_fallback(value: Any, default: Any) -> Any:
 # Серверы VNC, которые ставит мастер настройки.
 VNC_SERVERS = ("kmsvnc", "x11vnc", "krfb")
 # Версия пакета kmsvnc для подписи в списке серверов (пакет ставит мастер, этап E).
-KMSVNC_VERSION = "0.0.6-16"
+KMSVNC_VERSION = "0.0.6-17"
 
 ChangeListener = Callable[[str, dict[str, Any]], None]
 _MISSING = object()
@@ -433,12 +433,18 @@ class SettingsStore:
         return {
             "vnc_port": port if type(port) is int and 1 <= port <= 65535 else 5900,
             "vnc_password": reveal_vnc_password(document, self._db.box),
+            # Вход по паролю для сторонних клиентов VNC; ядро входит в kmsvnc по TLS без пароля.
+            "vnc_password_login": section.get("password_login", True) is not False,
             "kmsvnc_version": KMSVNC_VERSION,
         }
 
-    def set_vnc(self, port: Any = None, password: Any = None) -> dict[str, Any]:
-        """Изменить порт и пароль VNC; None - оставить, пустой пароль - без пароля."""
+    def set_vnc(self, port: Any = None, password: Any = None, password_login: Any = None) -> dict[str, Any]:
+        """Изменить порт, пароль VNC и вход по паролю; None - оставить, пустой пароль - без пароля."""
         changes: dict[str, Any] = {}
+        if password_login is not None:
+            if type(password_login) is not bool:
+                raise Invalid("Вход по паролю VNC - да или нет")
+            changes["password_login"] = password_login
         if port is not None:
             if type(port) is not int or not 1 <= port <= 65535:
                 raise Invalid("Порт VNC должен быть от 1 до 65535")

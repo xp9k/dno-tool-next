@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import datetime
 import errno
-import hashlib
-import hmac
 import json
 import queue
 import secrets
@@ -19,16 +16,11 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from core.hosts.clone.remote import RemoteError
-from cryptography import x509
-from cryptography.x509.oid import NameOID
 
 from core.nodes.transport import load_node_tls
 from core.setup import recovery_image, recovery_keys
-from protocol.recovery import SCREEN_PORT
 
 
 def local_address(host: str) -> str:
@@ -54,75 +46,6 @@ def _tls_context(direct: bool = False) -> ssl.SSLContext:
     # у которого часы компьютера бывают сброшены.
     context.verify_flags |= 0x200000
     return context
-
-
-INSTALL_NOT_BEFORE = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
-INSTALL_NOT_AFTER = datetime.datetime(9999, 12, 31, 23, 59, 59, tzinfo=datetime.timezone.utc)
-
-
-def install_screen_key(iid: str) -> Ed25519PrivateKey:
-    """Ключ экрана установщика хоста: выводится из ключа ядра для Recovery и iid, поэтому ядро ничего не
-    хранит и после перезапуска узнаёт экран той же установки. Ключ одного хоста не открывает другие."""
-    seed = hmac.new(recovery_keys.private_key().private_bytes_raw(), b"dno-install-screen\0" + iid.encode("utf-8"),
-                    hashlib.sha256).digest()
-    return Ed25519PrivateKey.from_private_bytes(seed)
-
-
-def install_screen_certificate(key: Ed25519PrivateKey) -> x509.Certificate:
-    """Самоподписанный сертификат экрана установщика. Имя субъекта своё: доверенные сертификаты экрана
-    Recovery и установщика лежат в одном хранилище, а OpenSSL ищет издателя по имени и при одинаковых
-    именах проверял подпись не тем сертификатом."""
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "dno-tool installer screen")])
-    raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    return (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-            .serial_number((int.from_bytes(hashlib.sha256(raw).digest()[:16], "big") >> 1) or 1)
-            .not_valid_before(INSTALL_NOT_BEFORE).not_valid_after(INSTALL_NOT_AFTER)
-            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .sign(key, algorithm=None))
-
-
-def install_screen_files(iid: str) -> dict[str, str]:
-    """Ключи экрана для initramfs установщика (install-boot): PEM ключа и сертификата хоста и сертификат ядра."""
-    key = install_screen_key(iid)
-    pem = serialization.Encoding.PEM
-    text = (key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-            + install_screen_certificate(key).public_bytes(pem)).decode("ascii")
-    return {"key": text, "core": recovery_keys.public_certificate()}
-
-
-def screen_tls(iid: str = "") -> ssl.SSLContext:
-    """Ключ ядра и доверенные сертификаты экрана: Recovery и, если задан iid, установщика этого хоста."""
-    context = _tls_context(direct=True)
-    if iid:
-        der = install_screen_certificate(install_screen_key(iid)).public_bytes(serialization.Encoding.DER)
-        context.load_verify_locations(cadata=der)
-    return context
-
-
-def screen_error(error: OSError) -> str:
-    """Причина для журнала запуска и окна повторного подключения."""
-    if isinstance(error, ssl.SSLError):
-        return "Ошибка TLS, проверьте версию Recovery и ключи"
-    if isinstance(error, ConnectionRefusedError):
-        return "Хост отклонил подключение к службе экрана"
-    if isinstance(error, TimeoutError):
-        return "Нет ответа от службы экрана"
-    if isinstance(error, ConnectionResetError):
-        return "Хост сбросил подключение к экрану"
-    return f"Ошибка подключения к экрану ({error.errno})"
-
-
-def screen_status(address: str, iid: str = "") -> str:
-    """Пустая строка означает готовность RFB внутри защищённого канала."""
-    try:
-        with socket.create_connection((address, SCREEN_PORT), timeout=3) as raw:
-            with screen_tls(iid).wrap_socket(raw) as sock:
-                with sock.makefile("rb") as stream:
-                    if stream.read(4) == b"RFB ":
-                        return ""
-                    return "Канал Recovery открыт, экран ещё не готов"
-    except OSError as error:
-        return screen_error(error)
 
 
 class RecoveryOffline(RemoteError):

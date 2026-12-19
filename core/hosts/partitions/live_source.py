@@ -34,7 +34,7 @@ STAGES = {
     "desktop": "Xvnc запущен. Проверка сети после перехода в LiveOS",
     "network": "Связь с ядром из LiveOS подтверждена",
     "restored": "Связь с ядром восстановлена после перезапуска сетевой карты",
-    "listening": "LiveOS запущена. Xvnc готов, служба экрана слушает TCP 8811",
+    "listening": "LiveOS запущена. Xvnc готов, служба экрана слушает порт VNC хоста",
     "emergency": "Аварийный режим dracut. На хосте проверьте /run/initramfs/rdsosreport.txt",
 }
 

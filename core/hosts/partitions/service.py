@@ -62,13 +62,13 @@ from core.commands.device import Device
 from core.context import CtxThread
 from core import session_user
 from core.setup import recovery_image, recovery_keys
-from protocol.recovery import ISO_PERCENT, SCREEN_PORT, SCREEN_SOURCE, RecoveryTarget
+from protocol.recovery import INSTALLER_DESKTOP, ISO_PERCENT, SCREEN_SOURCE, RecoveryTarget
 from core.errors import Busy, Invalid, NotFound
 from core.hosts.clone.remote import WINDOW, Aborted, CloneConnection, ConnectSettings, RemoteError
 from core.hosts.clone.service import Stale
 from core.hosts.partitions import efi, model
-from core.hosts.partitions.recovery import (RecoveryLink, RecoveryOffline, install_screen_files, local_address,
-                                           screen_status)
+from core.hosts import screen as host_screen
+from core.hosts.partitions.recovery import RecoveryLink, RecoveryOffline, local_address
 from core.storage.tooldata import HostData
 from core.hosts.install import iso as install_iso
 from core.hosts.install import plan as install_plan
@@ -87,7 +87,7 @@ READ_ACTIONS = ("inspect", "efi_inspect", "install_inspect")
 # ещё нет) и ожидание установщика (хост уже перезагружен).
 CANCEL_ACTIONS = READ_ACTIONS + ("install",)
 # Установщик с образа: ожидание его экрана VNC после перезагрузки (живая система с образа на диске
-# грузится несколько минут). Экран установщика - TLS на SCREEN_PORT (ключ хоста - install_screen_key).
+# грузится несколько минут). Экран установщика - TLS на порту VNC хоста (core.hosts.screen, ключ экрана хоста).
 INSTALL_WINDOW = 20 * 60
 INSTALL_POLL = 5.0
 INSTALL_READ = 1024 * 1024
@@ -758,15 +758,27 @@ class PartitionService:
                 address = self._device(iid).host
             except (Invalid, NotFound):
                 return None
-        # Оба способа установки дают один экран: TLS на SCREEN_PORT, открывается туннелем ядра.
-        if not address or not self._screen_ready(address, iid):
+        # Оба способа установки дают один экран: TLS на порту VNC хоста, открывается туннелем ядра.
+        if not address or self._installer_status(address, iid):
             return None
-        return {"address": address, "port": SCREEN_PORT, "source": SCREEN_SOURCE, "remembered": bool(remembered)}
+        return {"address": address, "port": self._screen_port(iid), "source": SCREEN_SOURCE,
+                "remembered": bool(remembered)}
 
-    @staticmethod
-    def _screen_ready(address: str, iid: str) -> bool:
-        """Экран установщика хоста отвечает приветствием RFB внутри TLS (сертификат Recovery или установщика)."""
-        return not screen_status(address, iid)
+    def _screen_port(self, iid: str) -> int:
+        """Порт экрана хоста (порт VNC): на нём в разное время отвечают kmsvnc, консоль Recovery и установщик."""
+        try:
+            host = self.manual_host(iid) or self._hosts(iid)
+        except (Invalid, NotFound):
+            host = {}
+        return host_screen.vnc_port(host, self._settings())
+
+    def _installer_status(self, address: str, iid: str) -> str:
+        """Пустая строка - на порту экрана хоста отвечает установщик ISO (по TLS, имя экрана установщика):
+        до перезагрузки там же отвечает kmsvnc системы."""
+        reason, desktop = host_screen.probe(address, self._screen_port(iid), iid)
+        if reason:
+            return reason
+        return "" if desktop == INSTALLER_DESKTOP else "Экран установщика ещё не готов"
 
     def client_gone(self, client_id: str) -> None:
         """Поток событий окна закрыт: анализ прекращается, операции с разметкой доходят до конца."""
@@ -1276,7 +1288,8 @@ class PartitionService:
         try:
             if connection:
                 params = dict(action="boot", peer=peer, port=link.request["port"],
-                              public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password())
+                              public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password(),
+                              screen_port=self._screen_port(run.iid))
                 reply = connection.run_script(["recovery", _encode(params)], timeout=120)
                 session.boot_before = link.boot_before = str(reply.get("boot_id") or "")
                 link.machine_before = str(reply.get("machine_id") or "")
@@ -1495,7 +1508,8 @@ class PartitionService:
         peer = self._recovery_address(self._core_address(connection))
         params: dict[str, Any] = dict(action="status", op=uuid.uuid4().hex, peer=peer, port=self._recovery_port(),
                                       public_key_cert=recovery_keys.public_certificate(),
-                                      password=self._recovery_password(), sha256=recovery_image.SHA256)
+                                      password=self._recovery_password(), sha256=recovery_image.SHA256,
+                                      screen_port=self._screen_port(run.iid))
         try:
             params["size"] = recovery_image.IMAGE.stat().st_size
         except OSError:
@@ -1509,7 +1523,7 @@ class PartitionService:
         if not target["current"]:
             # DNO Recovery на хосте нет или он устарел: ставится штатный образ сборки (или обновляются настройки),
             # прежний сохраняется для отката. Затем проверка заново: заданию нужен готовый Recovery.
-            install = {key: params[key] for key in ("peer", "port", "public_key_cert", "password")}
+            install = {key: params[key] for key in ("peer", "port", "public_key_cert", "password", "screen_port")}
             install.update(action="install", op=uuid.uuid4().hex)
             reply = self._put_recovery_image(run, connection, install, esp_partuuid=target["partuuid"],
                                              boot_only=target["boot_only"])
@@ -1843,8 +1857,9 @@ class PartitionService:
             raise RemoteError("Сеанс Recovery завершён")
         screen = run.body.get("screen", True) is not False
         status = connection.run_script(["agent-status"], timeout=10)
-        if not status.get("screen_tls"):
-            raise RemoteError("Для экрана без пароля обновите образ DNO Recovery и загрузите его заново")
+        if not status.get("screen_tls") or (screen and not status.get("screen_port")):
+            # Прежний образ открывает экран установщика на своём порту, а не на порту VNC хоста.
+            raise RemoteError("Для экрана установщика обновите образ DNO Recovery и загрузите его заново")
         if screen and not status.get("screen_shared_x"):
             # Прежний образ запускает Xvnc в отдельном сетевом пространстве: скрипты post-install
             # Anaconda (chroot) не находят X, их окна и veyon-cli падают.
@@ -1877,6 +1892,7 @@ class PartitionService:
                 self._state(run, "preparing", "Передача ядра и initrd установщика")
                 source.params["screen_tls"] = True
                 source.params["screen"] = screen
+                source.params["screen_port"] = self._screen_port(run.iid)
                 # Язык установщика: Recovery прежних версий поле не знает и запускает русский.
                 source.params["lang"] = run.body.get("lang") or "ru_RU"
                 reply = connection.run_script(["live", _encode(source.params)], timeout=600)
@@ -1892,7 +1908,7 @@ class PartitionService:
             self._state(run, "rebooting", "Установщик загружается с образа: продолжайте на экране хоста")
             self._install_event(run, "direct")
             return
-        vnc = dict(address=connection.peer, port=SCREEN_PORT, source=SCREEN_SOURCE)
+        vnc = dict(address=connection.peer, port=self._screen_port(run.iid), source=SCREEN_SOURCE)
         self._state(run, "rebooting", "VNC установщика отвечает. Открытие экрана")
         result["vnc"] = vnc
         self._install_event(run, "vnc", **vnc)
@@ -1921,13 +1937,13 @@ class PartitionService:
                 self._state(run, "rebooting", "LiveOS отправлен. " + (
                     "Ожидание проверки на хосте и ответа VNC" if stages else
                     "Хост не передаёт этапы. Если видите «touch: command not found», обновите образ Recovery"))
-            waiting = "запроса или передачи LiveOS" if probe is None else f"VNC {address}:{SCREEN_PORT}"
+            waiting = "запроса или передачи LiveOS" if probe is None else f"VNC {address}:{self._screen_port(run.iid)}"
             if reason:
                 waiting += ". " + reason
             if now >= deadline:
                 raise RemoteError(f"Истекло время ожидания {waiting}. Последний этап: {source.last}")
             if probe is not None and now >= probe:
-                reason = screen_status(address)
+                reason = self._installer_status(address, run.iid)
                 if not reason:
                     if source.failure:
                         raise RemoteError(source.failure)
@@ -1947,7 +1963,8 @@ class PartitionService:
             return
         if action in ("install", "status"):
             params.update(peer=self._recovery_address(self._core_address(connection)), port=self._recovery_port(),
-                          public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password())
+                          public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password(),
+                          screen_port=self._screen_port(run.iid))
         if action == "install":
             reply = self._put_recovery_image(run, connection, params, run.body.get("path"), run.body.get("esp_partuuid"),
                                              bool(run.body.get("boot_only")))
@@ -2454,7 +2471,8 @@ class PartitionService:
             reply = connection.run_script(["install-boot", _encode({
                 "op": op, "device": device, "uuid": info.uuid, "kernel": installer.kernel,
                 "initrd": installer.initrd, "args": args, "ram": ram,
-                "screen": install_screen_files(run.iid) if body.get("screen", True) else None})], timeout=900)
+                "screen": dict(host_screen.installer_files(run.iid), port=self._screen_port(run.iid))
+                if body.get("screen", True) else None})], timeout=900)
             self._note(run, result, "Пункт загрузки установщика: %s" % (reply.get("entry") or "готов"))
         finally:
             connection.run_quiet(["unlease", op], timeout=60)
@@ -2462,7 +2480,7 @@ class PartitionService:
             self._install_direct(run, connection, result, body.get("reboot", True) is not False)
             return
         network = support.get("network") or {}
-        vnc = {"address": str(network.get("address") or ""), "port": SCREEN_PORT, "source": SCREEN_SOURCE}
+        vnc = {"address": str(network.get("address") or ""), "port": self._screen_port(run.iid), "source": SCREEN_SOURCE}
         result["vnc"] = vnc
         with self._lock:
             self._installers[run.iid] = dict(vnc)
@@ -2515,7 +2533,7 @@ class PartitionService:
     def _install_recovery(self, run: _Run, connection: Any, result: dict[str, Any]) -> None:
         """Установка через DNO Recovery: на диск хоста ничего не пишется. Хост в системе перезагружается в
         Recovery (запись UEFI BootNext), из открытого сеанса - сразу; затем ядро раздаёт ядро, initrd и LiveOS
-        по HTTPS, установщик загружается в память (kexec), экран - TLS на SCREEN_PORT без пароля."""
+        по HTTPS, установщик загружается в память (kexec), экран - TLS на порту VNC хоста без пароля."""
         info = run.iso
         if not isinstance(connection, RecoveryLink):
             self._state(run, "preparing", "Проверка хоста")
@@ -2610,12 +2628,12 @@ class PartitionService:
         return channel.result()
 
     def _wait_vnc(self, run: _Run, address: str) -> bool:
-        """Ждать, пока экран установщика (TLS на SCREEN_PORT) ответит приветствием RFB."""
+        """Ждать, пока на порту экрана хоста ответит установщик (до перезагрузки там отвечает kmsvnc системы)."""
         deadline = time.monotonic() + self.install_window
         if run.abort.wait(self.install_poll):
             raise Aborted()
         while time.monotonic() < deadline:
-            if self._screen_ready(address, run.iid):
+            if not self._installer_status(address, run.iid):
                 return True
             self._state(run, "rebooting", "Ожидание установщика")
             if run.abort.wait(self.install_poll):

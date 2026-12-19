@@ -883,6 +883,7 @@ def register_routes(app: FastAPI, runtime: Any, current_session: Callable) -> No
         username = session.owner
         device = Device.from_host(host)
         sock = None
+        stream = reader = None
         try:
             if mode == "veyon":
                 endpoint = runtime.veyon.endpoint()
@@ -958,6 +959,27 @@ def register_routes(app: FastAPI, runtime: Any, current_session: Callable) -> No
                         if allowed:
                             await loop.sock_sendall(sock, allowed)
 
+            elif mode == "vnc":
+                from core.hosts import screen
+
+                # Экран хоста: TLS с ключом ядра (без пароля, его вход ведёт ядро), без TLS - как прежде.
+                port = vnc_port_of(host)
+                try:
+                    reader, writer, banner, _tls = await screen.open_stream(address, port, iid)
+                except (OSError, EOFError, ValueError, asyncio.IncompleteReadError):
+                    await ws.close(code=4503, reason="VNC connect failed")
+                    return
+                stream = writer
+                await ws.send_bytes(banner)
+
+                async def to_server() -> None:
+                    while True:
+                        data = await ws.receive_bytes()
+                        if not data:
+                            return
+                        writer.write(data)
+                        await writer.drain()
+
             else:
                 port = vnc_port_of(host)
                 try:
@@ -984,7 +1006,7 @@ def register_routes(app: FastAPI, runtime: Any, current_session: Callable) -> No
 
             async def to_client() -> None:
                 while True:
-                    data = await loop.sock_recv(sock, 65536)
+                    data = await (reader.read(65536) if stream is not None else loop.sock_recv(sock, 65536))
                     if not data:
                         return
                     await ws.send_bytes(data)
@@ -1002,6 +1024,8 @@ def register_routes(app: FastAPI, runtime: Any, current_session: Callable) -> No
         except Exception as error:  # noqa: BLE001
             log.warning("Веб: VNC WebSocket %s: %s", iid, error, exc_info=True)
         finally:
+            if stream is not None:
+                stream.close()
             if sock is not None:
                 try:
                     sock.close()

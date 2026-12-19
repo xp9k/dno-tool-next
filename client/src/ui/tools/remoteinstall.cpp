@@ -674,7 +674,7 @@ void RemoteInstallDialog::updateHint()
         lines << QStringLiteral("Установку на этом хосте не запустить: %1").arg(str(support, "reason"));
     } else {
         const QJsonObject network = support.value(QStringLiteral("network")).toObject();
-        lines << QStringLiteral("Установщик выйдет в сеть через %1 с адресом %2, экран установки - %2:8811 (TLS, только для ядра)")
+        lines << QStringLiteral("Установщик выйдет в сеть через %1 с адресом %2, экран установки - порт VNC хоста %2 (TLS, только для ядра)")
                      .arg(str(network, "dev"), str(network, "address"));
     }
     for (const QJsonValue &warning : support.value(QStringLiteral("warnings")).toArray())
@@ -1184,7 +1184,7 @@ void RemoteInstallDialog::openViewer()
     if (address.isEmpty() || !m_connection)
         return;
     // Экран установщика обоих способов: туннель ядра (TLS), без пароля.
-    openInstallerViewer(m_connection, m_iid, hostName(), address, recovery::screenPort, {}, true);
+    openHostScreen(m_connection, m_iid, hostName(), address);
 }
 
 void RemoteInstallDialog::log(const QString &line)
@@ -1323,7 +1323,7 @@ void RemoteInstallDialog::onFinished(const QJsonObject &data)
             updateActions();
             return;
         }
-        m_status->setText(m_reboot->isChecked() || str(m_vnc, "source") == recovery::imageMode ? QStringLiteral("Установщик запущен: ведите установку в окне экрана")
+        m_status->setText(m_reboot->isChecked() || !m_vnc.isEmpty() ? QStringLiteral("Установщик запущен: ведите установку в окне экрана")
                                                 : QStringLiteral("Пункт загрузки готов: установщик запустится после перезагрузки"));
         updateActions();
         return;

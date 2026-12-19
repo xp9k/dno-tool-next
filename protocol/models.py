@@ -363,6 +363,8 @@ class VncSettingsUpdate(StrictModel):
 
     vnc_port: int | None = None
     vnc_password: str | None = None
+    # Вход по паролю VNC у kmsvnc для сторонних клиентов (ядро входит по TLS без пароля).
+    vnc_password_login: bool | None = None
 
 
 class FeatureRun(StrictModel):

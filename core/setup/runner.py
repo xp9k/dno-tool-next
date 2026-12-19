@@ -66,6 +66,7 @@ class RemoteServiceInstaller:
         vnc_port: int = 5900,
         veyon_server_port: int = 11100,
         vnc_server: str = "kmsvnc",
+        vnc_password_login: bool = True,
         extra_packages: list[str] | None = None,
         default_credential_iid: str = "",
         ssh_private_key_path: str = "",
@@ -111,6 +112,7 @@ class RemoteServiceInstaller:
         self.veyon_server_port = veyon_server_port
         # Выбранный сервер VNC: ровно он ставится на шаге «vnc».
         self.vnc_server = vnc_server
+        self.vnc_password_login = bool(vnc_password_login)
         self.extra_packages = list(extra_packages or [])
         # Учётные данные по умолчанию мастера (могли ещё не быть сохранены); "" - нет.
         self.default_credential_iid = default_credential_iid or ""

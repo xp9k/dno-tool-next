@@ -245,8 +245,8 @@ def validate_service_parameters(service, parameters):
             raise ValueError("Пароль VNC должен быть одной строкой без нулевых байтов")
         if parameters.vnc_server == "krfb" and not parameters.vnc_password:
             raise ValueError("Для автоматического доступа KRFB требуется пароль")
-        if parameters.vnc_server == "kmsvnc" and not parameters.vnc_password:
-            raise ValueError("Для kmsvnc требуется пароль")
+        if parameters.vnc_server == "kmsvnc" and parameters.vnc_password_login and not parameters.vnc_password:
+            raise ValueError("Для kmsvnc требуется пароль (или выключите вход по паролю в настройках VNC)")
 
 
 RESULT_SUCCESS: int = 0

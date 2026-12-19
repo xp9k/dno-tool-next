@@ -38,6 +38,7 @@ from core.security import bearer_token, token_matches
 from core import session_user
 from core.session_user import SessionUser
 from protocol import API_PREFIX, API_VERSION, CAPABILITIES
+from protocol.recovery import SCREEN_SOURCE
 from protocol.models import (
     CLIENT_ID_HEADER,
     CLIENT_PID_HEADER,
@@ -549,7 +550,7 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
 
     @app.put(f"{API_PREFIX}/vnc/settings", dependencies=auth)
     def vnc_settings_update(body: VncSettingsUpdate) -> dict:
-        return settings_store.set_vnc(body.vnc_port, body.vnc_password)
+        return settings_store.set_vnc(body.vnc_port, body.vnc_password, body.vnc_password_login)
 
     vnc_host = runtime.vnc_host
     veyon = runtime.veyon
@@ -1632,7 +1633,7 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
 
     @app.get(f"{API_PREFIX}/hosts/{{iid}}/vnc", dependencies=auth)
     def host_vnc(iid: str, source: str = "vnc") -> dict:
-        # Окно VNC подключается к серверу хоста само: адрес, порт хоста или общий, пароль.
+        # Окно VNC: адрес, порт хоста или общий, пароль; подключение всегда идёт туннелем ядра.
         # Хост ноды - через туннель ядра (`tunnel`): его сеть программе недоступна.
         # Veyon Server хоста (`source=veyon`) - тоже через туннель: рукопожатие Veyon ведёт ядро.
         if source not in ("vnc", "veyon"):
@@ -1645,8 +1646,11 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
                     "port": veyon.endpoint().server_port, "password": "", "tunnel": True, "source": "veyon"}
         from core.services.vnc_host import host_vnc_endpoint
 
-        host = store.get(iid)
-        return {"iid": iid, "name": host.get("name") or "", **host_vnc_endpoint(host, settings_store.vnc())}
+        # Экран своего хоста - тоже туннелем: TLS с ключом ядра ведёт ядро, пароль нужен окну только для
+        # сервера без TLS. Хост ручного сеанса Recovery в списке не значится.
+        host = runtime.partitions.manual_host(iid) or store.get(iid)
+        return {"iid": iid, "name": host.get("name") or "", **host_vnc_endpoint(host, settings_store.vnc()),
+                "tunnel": True, "source": SCREEN_SOURCE}
 
     async def veyon_window_tunnel(ws: WebSocket, iid: str) -> None:
         """Окно VNC программы к Veyon Server хоста: рукопожатие в пуле, затем поток RFB."""
@@ -1715,9 +1719,44 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
             with contextlib.suppress(Exception):
                 await ws.close()
 
+    async def host_screen_tunnel(ws: WebSocket, iid: str) -> None:
+        """Окно VNC к экрану своего хоста: на порту VNC сейчас система, консоль DNO Recovery или установщик ISO.
+        TLS с ключом ядра (экран без пароля), без TLS - прежний вход по паролю, его ведёт окно. Сеанс Recovery
+        (адрес хоста из него) и установщик отвечают только по TLS."""
+        from core.hosts import screen
+        from core.nodes.tunnel import CLOSE_NOT_FOUND, CLOSE_UNAVAILABLE, close_reason, relay_tcp
+
+        session = runtime.partitions.agents.get(iid)
+        recovery = session is not None and session.method == "recovery"
+        try:
+            host = runtime.partitions.manual_host(iid) or store.get(iid)
+        except NotFound:
+            await ws.close(code=CLOSE_NOT_FOUND, reason="Хост не найден")
+            return
+        address = (session.address if recovery and session is not None else "") or str(host.get("host") or "")
+        port = screen.vnc_port(host, settings_store.document())
+        if not address:
+            await ws.close(code=CLOSE_UNAVAILABLE, reason="У хоста нет адреса")
+            return
+        try:
+            reader, writer, banner, _tls = await screen.open_stream(address, port, iid, plain=not recovery)
+        except (OSError, EOFError, ValueError, asyncio.IncompleteReadError) as error:
+            await ws.close(code=CLOSE_UNAVAILABLE, reason=close_reason(f"{address}:{port}: {screen.error_text(error)}"))
+            return
+        try:
+            await ws.send_bytes(banner)
+            await relay_tcp(ws, reader, writer)
+        except Exception as error:  # noqa: BLE001 - обрыв любой стороны завершает туннель
+            log.debug("Экран %s: %s", iid, error)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await ws.close()
+
     @app.websocket(f"{API_PREFIX}/hosts/{{ref}}/vnc/tunnel")
     async def host_vnc_tunnel(ws: WebSocket, ref: str) -> None:
-        """Поток RFB окна VNC к хосту ноды через её сервер (двоичные сообщения как есть).
+        """Поток RFB окна VNC (двоичные сообщения как есть): к экрану своего хоста (core.hosts.screen), к хосту
+        ноды через её сервер.
 
         `source=veyon` - к Veyon Server своего хоста: рукопожатие Veyon выполняет ядро."""
         from core.nodes.tunnel import CLOSE_NOT_FOUND, CLOSE_UNAVAILABLE, TunnelRefused, close_code, close_reason, relay_ws
@@ -1726,44 +1765,9 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
         if not token_matches(runtime.token, bearer_token(ws.headers.get("authorization"))):
             await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="unauthorized")
             return
-        from protocol.recovery import CONSOLE_PORT, CONSOLE_SOURCE, SCREEN_PORT, SCREEN_SOURCE
-        if ws.query_params.get("source") in (SCREEN_SOURCE, CONSOLE_SOURCE):
-            from core.hosts.partitions.recovery import screen_error, screen_tls
-            from core.nodes.tunnel import relay_tcp
-
-            # Экран консоли Recovery, а без неё экран установщика ISO, который Recovery запустил вместо себя.
-            ports = (CONSOLE_PORT, SCREEN_PORT) if ws.query_params.get("source") == CONSOLE_SOURCE else (SCREEN_PORT,)
-            address = ""
-            try:
-                session = runtime.partitions.agents.get(ref)
-                address = session.address if session is not None and session.method == "recovery" else ""
-                address = address or str(store.get(ref).get("host") or "")
-                context = await asyncio.to_thread(screen_tls, ref)
-            except NotFound:
-                await ws.close(code=CLOSE_NOT_FOUND, reason="Хост не найден")
-                return
-            except ValueError:
-                await ws.close(code=CLOSE_UNAVAILABLE, reason="Проверьте адрес хоста и сертификат экрана")
-                return
-            reader = writer = None
-            reason = ""
-            for port in ports:
-                try:
-                    reader, writer = await asyncio.wait_for(asyncio.open_connection(address, port, ssl=context), 6)
-                    break
-                except OSError as error:
-                    reason = reason or f"{address}:{port}: {screen_error(error)}"
-                except ValueError:
-                    reason = reason or "Проверьте адрес хоста и сертификат экрана"
-            if writer is None:
-                await ws.close(code=CLOSE_UNAVAILABLE, reason=close_reason(reason))
-                return
-            try:
-                await relay_tcp(ws, reader, writer)
-            finally:
-                writer.close()
-                with contextlib.suppress(Exception):
-                    await ws.close()
+        source = ws.query_params.get("source") or ""
+        if source in ("", SCREEN_SOURCE) and not is_node_ref(ref):
+            await host_screen_tunnel(ws, ref)
             return
         if ws.query_params.get("source") == "veyon" and not is_node_ref(ref):
             await veyon_window_tunnel(ws, ref)

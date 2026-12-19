@@ -80,6 +80,8 @@ struct WizardContext {
     QString veyonKeyName;
     QString vncPassword;
     int vncPort = 5900;
+    // Вход по паролю у kmsvnc для сторонних клиентов (ядро входит по TLS без пароля).
+    bool vncPasswordLogin = true;
     // Удалённые шаги.
     QJsonObject prepare;                        // план подготовки (формат POST /setup/install)
     QStringList packages;                       // пакеты шага «Пакеты»

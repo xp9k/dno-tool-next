@@ -262,6 +262,10 @@ class SetupInstallService:
             ))
         return hosts
 
+    def _vnc_password_login(self) -> bool:
+        section = self._runtime.settings_store.raw_document().get("vnc")
+        return not (isinstance(section, dict) and section.get("password_login") is False)
+
     def _ssh_settings(self) -> dict[str, Any]:
         section = self._runtime.settings_store.raw_document().get("ssh")
         section = section if isinstance(section, dict) else {}
@@ -342,6 +346,8 @@ class SetupInstallService:
             vnc_server=_text(body.get("vnc_server"), "vnc_server", 32) or "kmsvnc",
             vnc_port=_port(body.get("vnc_port"), "vnc_port", 5900),
             vnc_password=_text(body.get("vnc_password"), "vnc_password", 1024),
+            # Вход по паролю у kmsvnc: из настроек VNC (окно «Настройки VNC»), не из плана окна.
+            vnc_password_login=self._vnc_password_login(),
             extra_packages=[str(item) for item in packages],
             default_credential_iid=default_iid,
             credential_items=items,

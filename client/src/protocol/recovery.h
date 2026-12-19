@@ -8,13 +8,10 @@ enum Command { Status, Install, Rollback, Remove, Boot, Iso, Connect };
 inline const QString imageMode = QStringLiteral("recovery");
 inline const QString isoPercent = QStringLiteral("percent");
 inline const QString route = QStringLiteral("/recovery");
-inline const QString screenQuery = QStringLiteral("source=recovery");
-inline constexpr quint16 screenPort = 8811;
-// Экран консоли DNO Recovery; без консоли (хост перешёл в установщик ISO) ядро ведёт туннель к экрану установщика.
-inline const QString consoleQuery = QStringLiteral("source=recovery-console");
-inline constexpr quint16 consolePort = 8812;
-// Имя экрана консоли в ServerInit: по нему окно отличает консоль от установщика.
+// Экран хоста на порту VNC: в разное время там отвечают kmsvnc системы, консоль DNO Recovery и
+// установщик ISO; окно отличает их по имени экрана в ServerInit.
 inline const QString consoleDesktop = QStringLiteral("DNO Recovery");
+inline const QString installerDesktop = QStringLiteral("DNO Install");
 inline const QString espPartuuid = QStringLiteral("esp_partuuid");
 inline const QString bootOnly = QStringLiteral("boot_only");
 inline const QString waiting = QStringLiteral("waiting");

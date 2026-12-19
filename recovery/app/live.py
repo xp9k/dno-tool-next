@@ -203,6 +203,7 @@ def prepare(params: dict[str, Any], public_cert: str) -> None:
             "dno-agent.pem": Path("/agent.pem").read_bytes(),
             "dno-core.der": base64.b64decode(public_cert, validate=True),
             "dno-screen.py": host.INSTALL_SCREEN_SOURCE.encode(),
+            "dno-screen-port": str(int(params.get("screen_port") or host.INSTALL_SCREEN_PORT)).encode("ascii"),
             "dno-screen-setup": host.INSTALL_SCREEN_SETUP.encode("ascii"),
         })
     for root in ("lib", "var/lib"):

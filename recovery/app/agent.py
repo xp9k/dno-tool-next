@@ -181,7 +181,9 @@ def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
             console_screen = bool(screen.listening)
         except Exception:  # noqa: BLE001 - без экрана консоли состояние отдаётся как прежде
             console_screen = False
-        return dict(host.agent_status(), screen_tls=True, screen_shared_x=True, image_stream=True, store=True,
+        # screen_port: экраны консоли и установщика на порту VNC хоста (профиль, параметр live).
+        return dict(host.agent_status(), screen_tls=True, screen_shared_x=True, screen_port=True, image_stream=True,
+                    store=True,
                     console_screen=console_screen,
                     request=request, console=console, install=True, manual=not automatic_boot, mode=mode,
                     activity=activity, leaving=leaving, job=job, identity=identity, jobs=1,

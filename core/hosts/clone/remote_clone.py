@@ -6908,16 +6908,19 @@ install_network_fix() {
 }
 """
 # Экран установщика без пароля VNC (оба способа установки: раздел хоста и DNO Recovery). Xvnc слушает
-# только локальный сокет, dno-screen.py принимает ядро dno-tool на INSTALL_SCREEN_PORT по TLS 1.3 с
-# проверкой обоих сертификатов. Файлы - в корне initramfs: dno-agent.pem (ключ и сертификат экрана),
-# dno-core.der (сертификат ядра); INSTALL_SCREEN_SETUP в хуке pre-pivot ставит службы в /run/systemd/system.
-INSTALL_SCREEN_PORT = 8811
+# только локальный сокет, dno-screen.py принимает ядро dno-tool на порту VNC хоста (тот же порт, что у kmsvnc
+# системы и консоли Recovery: окно программы просто переподключается) по TLS 1.3 с проверкой обоих
+# сертификатов; имя экрана INSTALL_SCREEN_DESKTOP отличает установщик от kmsvnc. Файлы - в корне initramfs:
+# dno-agent.pem (ключ и сертификат экрана), dno-core.der (сертификат ядра), dno-screen-port (порт);
+# INSTALL_SCREEN_SETUP в хуке pre-pivot ставит службы в /run/systemd/system.
+INSTALL_SCREEN_PORT = 5900
+INSTALL_SCREEN_DESKTOP = "DNO Install"
 INSTALL_SCREEN_HOOKS = ("lib/dracut/hooks/pre-pivot/80-dno-screen.sh", "var/lib/dracut/hooks/pre-pivot/80-dno-screen.sh")
 INSTALL_SCREEN_HOOK_SCRIPT = """# dno-tool: installer screen over TLS
 if [ -x /dno-screen-setup ] && ! [ -e /run/dno-screen/setup.done ]; then
     if /dno-screen-setup; then
         : > /run/dno-screen/setup.done
-        echo "dno-tool: installer screen on TCP 8811 (TLS)" > /dev/kmsg
+        echo "dno-tool: installer screen on TCP $(cat /run/dno-screen/dno-screen-port 2>/dev/null || echo 5900) (TLS)" > /dev/kmsg
     else
         echo "dno-tool: installer screen setup failed" > /dev/kmsg
     fi
@@ -6925,13 +6928,13 @@ fi
 """
 INSTALL_SCREEN_SETUP = """#!/bin/sh
 # dno-tool: installer screen over TLS. Xvnc listens on a local socket only, dno-screen.py accepts the
-# dno-tool core on TCP 8811 (TLS 1.3, both certificates checked), no VNC password.
+# dno-tool core on the host VNC port (TLS 1.3, both certificates checked), no VNC password.
 set -eu
 dir=/run/dno-screen
 units=/run/systemd/system
 umask 077
 mkdir -p "$dir"
-for f in dno-agent.pem dno-core.der dno-screen.py dno-url dno.crt dno-fix.sh; do
+for f in dno-agent.pem dno-core.der dno-screen.py dno-screen-port dno-url dno.crt dno-fix.sh; do
     if [ -e "/$f" ]; then cp "/$f" "$dir/"; fi
 done
 umask 022
@@ -6943,7 +6946,7 @@ cat >"$units/dno-xvnc.service" <<'EOF'
 [Unit]
 Description=dno-tool installer Xvnc
 [Service]
-ExecStart=/usr/bin/Xvnc :1 -nolisten tcp -localhost yes -rfbport -1 -rfbunixpath /run/dno-screen/rfb -rfbunixmode 0600 -SecurityTypes None -geometry 1280x800 -AcceptSetDesktopSize=1 -depth 24 -AlwaysShared -noreset
+ExecStart=/usr/bin/Xvnc :1 -nolisten tcp -localhost yes -rfbport -1 -rfbunixpath /run/dno-screen/rfb -rfbunixmode 0600 -SecurityTypes None -desktop "DNO Install" -geometry 1280x800 -AcceptSetDesktopSize=1 -depth 24 -AlwaysShared -noreset
 ExecStartPost=/bin/sh -c 'until test -S /tmp/.X11-unix/X1 && test -S /run/dno-screen/rfb; do sleep 0.2; done'
 TimeoutStartSec=30
 EOF
@@ -6981,7 +6984,8 @@ After=dno-xvnc.service dno-openbox.service
 Environment=DISPLAY=:1
 EOF
 """
-INSTALL_SCREEN_SOURCE = r'''"""Экран установщика: TLS на 8811 к локальному сокету Xvnc. Выполняется в установщике (Python 3.8 и новее)."""
+INSTALL_SCREEN_SOURCE = r'''"""Экран установщика: TLS на порту VNC хоста к локальному сокету Xvnc. Выполняется в установщике
+(Python 3.8 и новее)."""
 
 import asyncio
 import ssl
@@ -7072,9 +7076,18 @@ def prepare_network() -> None:
             break
 
 
+def screen_port() -> int:
+    """Порт VNC хоста (файл dno-screen-port от ядра), без файла - 5900."""
+    try:
+        port = int((ROOT / "dno-screen-port").read_text("ascii").strip())
+    except (OSError, ValueError):
+        return 5900
+    return port if 0 < port < 65536 else 5900
+
+
 async def main() -> None:
     """Принять соединения ядра."""
-    server = await asyncio.start_server(relay, "0.0.0.0", 8811, ssl=screen_context(), ssl_handshake_timeout=6)
+    server = await asyncio.start_server(relay, "0.0.0.0", screen_port(), ssl=screen_context(), ssl_handshake_timeout=6)
     async with server:
         await asyncio.get_running_loop().run_in_executor(None, report, "listening")
         await server.serve_forever()
@@ -7090,7 +7103,7 @@ INSTALL_SCREEN_PEM_RE = re.compile(r"^-----BEGIN PRIVATE KEY-----\n[A-Za-z0-9+/=
 
 def install_screen_files(screen):
     """Файлы экрана установщика для initramfs: {путь: (содержимое, права)}; screen - {key: PEM ключа и
-    сертификата экрана, core: сертификат ядра base64 DER} от ядра."""
+    сертификата экрана, core: сертификат ядра base64 DER, port: порт VNC хоста} от ядра."""
     if not isinstance(screen, dict):
         raise OpError("Нет ключей экрана установщика: обновите ядро dno-tool")
     pem = str(screen.get("key") or "")
@@ -7102,8 +7115,12 @@ def install_screen_files(screen):
         raise OpError("Неверный сертификат ядра для экрана установщика")
     if not 0 < len(core) <= 4096:
         raise OpError("Неверный сертификат ядра для экрана установщика")
+    port = screen.get("port", INSTALL_SCREEN_PORT)
+    if type(port) is not int or not 0 < port < 65536:
+        raise OpError("Неверный порт экрана установщика")
     files = {"dno-screen-setup": (INSTALL_SCREEN_SETUP.encode("ascii"), 0o755),
              "dno-screen.py": (INSTALL_SCREEN_SOURCE.encode("utf-8"), 0o644),
+             "dno-screen-port": (str(port).encode("ascii"), 0o644),
              "dno-agent.pem": (pem.encode("ascii"), 0o600),
              "dno-core.der": (core, 0o600)}
     for hook in INSTALL_SCREEN_HOOKS:
@@ -7792,6 +7809,10 @@ def read_recovery_conf(path):
         port = core.getint("port")
         if not port or not 1 <= port <= 65535:
             raise ValueError("Неверный порт ядра")
+        # Порт экрана консоли (порт VNC хоста: на нём же kmsvnc системы и установщик ISO).
+        screen_port = core.getint("screen_port", fallback=5900)
+        if not 1 <= screen_port <= 65535:
+            raise ValueError("Неверный порт экрана")
         cert = core["public_key_cert"]
         ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=base64.b64decode(cert, validate=True))
         net = dict(doc["network"]) if doc.has_section("network") else {}
@@ -7807,7 +7828,7 @@ def read_recovery_conf(path):
         job = doc.get("session", "job", fallback="").strip()
         if mode not in ("", "operator", "job") or (job and not re.match(r"^[0-9A-Za-z_-]{1,64}$", job)):
             raise ValueError("Неверный раздел [session]")
-        result = dict(peer=peer, port=port, public_key_cert=cert, network=net, password=password,
+        result = dict(peer=peer, port=port, screen_port=screen_port, public_key_cert=cert, network=net, password=password,
                       root=dict(doc["root"]) if doc.has_section("root") else {},
                       expires=doc.getint("session", "expires", fallback=0),
                       rtc=doc.getint("session", "rtc", fallback=0))
@@ -7827,6 +7848,9 @@ def write_recovery_conf(path, cfg):
 
     doc = configparser.ConfigParser(interpolation=None)
     doc["core"] = dict(address=cfg["peer"], port=str(cfg["port"]), public_key_cert=cfg["public_key_cert"])
+    # Порт экрана пишется, только если он не 5900: профиль с портом по умолчанию не меняется.
+    if cfg.get("screen_port", 5900) != 5900:
+        doc["core"]["screen_port"] = str(cfg["screen_port"])
     net = cfg.get("network")
     if net:
         doc["network"] = {key: str(net[key]) for key in ("dev", "mac", "cloned_mac", "dhcp", "address",
@@ -7893,7 +7917,7 @@ def recovery_config(params, automatic=False, window=600):
     """Профиль хоста и открытая часть ключа оператора. Временный вход разрешает только BootNext;
     window - срок однократного входа (с), у задания он дольше: выключение системы бывает долгим."""
     cfg = dict(peer=params["peer"], port=params["port"], public_key_cert=params["public_key_cert"],
-               password=params.get("password", ""), root=agent_root_info())
+               password=params.get("password", ""), root=agent_root_info(), screen_port=params.get("screen_port", 5900))
     try:
         cfg["network"] = recovery_network(params["peer"])
     except OpError as error:
@@ -7969,7 +7993,8 @@ def recovery(params):
                 saved = read_recovery_conf(config)
                 configured = (meta.get("config_version") == 1 and saved["public_key_cert"] == params.get("public_key_cert")
                               and saved["peer"] == params.get("peer") and saved["port"] == params.get("port")
-                              and saved.get("password", "") == params.get("password", ""))
+                              and saved.get("password", "") == params.get("password", "")
+                              and saved.get("screen_port", 5900) == params.get("screen_port", 5900))
             except OpError:
                 pass
         current = configured and len(entries) == 1 and entries[0]["active"] and entries[0]["in_order"]

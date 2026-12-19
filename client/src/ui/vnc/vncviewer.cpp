@@ -78,9 +78,10 @@ QString viewerKey(const QString &iid, const QString &host, bool veyon)
     return (iid.isEmpty() ? host : iid) + (veyon ? QStringLiteral("|veyon") : QString());
 }
 
-QString installerKey(const QString &iid, const QString &host)
+// Окно прямого подключения без ядра (адрес, порт и пароль известны сразу).
+QString directKey(const QString &iid, const QString &host)
 {
-    return (iid.isEmpty() ? host : iid) + QStringLiteral("|install");
+    return (iid.isEmpty() ? host : iid) + QStringLiteral("|direct");
 }
 
 // Область окна: изображение на всю площадь, панель поверх него.
@@ -500,12 +501,10 @@ VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid,
     m_registryKey = viewerKey(iid, host, veyon);
     if (direct) {
         m_direct = true;
-        m_tunnel = direct->recovery || direct->console;
-        m_console = direct->console;
         m_port = direct->port;
         m_password = direct->password;
         m_paramsLoaded = true;
-        m_registryKey = installerKey(iid, host);
+        m_registryKey = directKey(iid, host);
     }
     // Выбранный монитор - номер в раскладке, а не прямоугольник: после смены разрешения
     // или переподключения координаты другие, выбор остаётся. Запоминается для хоста.
@@ -521,13 +520,15 @@ VncViewerWindow::VncViewerWindow(CoreConnection *connection, const QString &iid,
     m_view->cycleScreensWithTab = veyon;
     connect(m_view, &VncView::screenCycleRequested, this, &VncViewerWindow::cycleScreen);
     m_view->fit = stored(QStringLiteral("fit"), true).toBool();
-    if (isRecoveryScreen()) {
-        m_recoveryResize = new QTimer(this);
-        m_recoveryResize->setSingleShot(true);
-        m_recoveryResize->setInterval(250);
-        connect(m_view, &VncView::viewResized, this, [this] { m_recoveryResize->start(); });
-        connect(m_recoveryResize, &QTimer::timeout, this, &VncViewerWindow::fitRecoveryDesktop);
-    }
+    // Размер экрана консоли Recovery и установщика следует за окном (на порту хоста они сменяют kmsvnc).
+    m_recoveryResize = new QTimer(this);
+    m_recoveryResize->setSingleShot(true);
+    m_recoveryResize->setInterval(250);
+    connect(m_view, &VncView::viewResized, this, [this] {
+        if (isRecoveryScreen())
+            m_recoveryResize->start();
+    });
+    connect(m_recoveryResize, &QTimer::timeout, this, &VncViewerWindow::fitRecoveryDesktop);
     m_view->keyboardMode = vnc::keyboardModeFromKey(stored(QStringLiteral("keyboard"), QStringLiteral("physical")).toString());
     m_lowColor = stored(QStringLiteral("low_color"), false).toBool();
     // Качество JPEG: целое 0-9, -1 в настройках - без потерь.
@@ -846,11 +847,12 @@ void VncViewerWindow::updateTitle()
         setWindowTitle(QStringLiteral("%1%2 - Veyon%3").arg(prefix, m_titleName, mode));
         return;
     }
-    if (m_console && (m_desktopName.isEmpty() || m_desktopName == recovery::consoleDesktop)) {
+    // На порту VNC хоста в разное время отвечают система, консоль DNO Recovery и установщик ISO.
+    if (isRecoveryConsole()) {
         setWindowTitle(QStringLiteral("DNO Recovery - %1%2").arg(m_titleName, mode));
         return;
     }
-    if (m_direct) {
+    if (isRecoveryScreen()) {
         setWindowTitle(QStringLiteral("Установка - %1%2").arg(m_titleName, mode));
         return;
     }
@@ -916,8 +918,9 @@ void VncViewerWindow::connectWorker()
     options.host = m_host;
     options.port = m_port;
     options.password = m_password;
-    // Экран консоли отдаёт только 32 бита на пиксель.
-    options.lowColor = m_lowColor && !m_console;
+    // Экраны консоли и установщика отдают только 32 бита на пиксель (последний известный экран хоста).
+    options.lowColor = m_lowColor && !isRecoveryScreen();
+    m_workerLowColor = options.lowColor;
     options.cursorShape = m_control;
     options.quality = m_quality;
     options.codec = vnc::codecFromKey(m_codec).value_or(vnc::Codec::Tight);
@@ -927,10 +930,9 @@ void VncViewerWindow::connectWorker()
         // Адрес и токен берутся при каждом подключении: ядро могло перезапуститься.
         if (m_connection)
             options.tunnel = m_connection->webSocketRequest(QStringLiteral("/hosts/%1/vnc/tunnel").arg(m_iid));
-        if ((m_veyon || m_direct) && !options.tunnel.url().isEmpty()) {
+        if (m_veyon && !options.tunnel.url().isEmpty()) {
             QUrl url = options.tunnel.url();
-            url.setQuery(m_console ? recovery::consoleQuery
-                                   : m_direct ? recovery::screenQuery : QStringLiteral("source=veyon"));
+            url.setQuery(QStringLiteral("source=veyon"));
             options.tunnel.setUrl(url);
         }
         if (options.tunnel.url().isEmpty()) {
@@ -1044,10 +1046,13 @@ void VncViewerWindow::onConnected(const QString &name, int width, int height)
     m_everConnected = true;
     m_reconnectAttempt = 0;
     m_desktopName = name;
+    if (m_workerLowColor && isRecoveryScreen()) {
+        // Хост сменил экран на консоль или установщик: подключиться заново без 8 бит на пиксель.
+        QTimer::singleShot(0, this, &VncViewerWindow::connectWorker);
+        return;
+    }
     setMessage(QString());
-    // Окно консоли Recovery: после запуска установки ISO с консоли тот же туннель ведёт к экрану установщика.
-    const quint16 port = m_console && name != recovery::consoleDesktop ? recovery::screenPort : m_port;
-    m_panel->setStatus(QStringLiteral("Подключено, %1:%2").arg(m_host).arg(port), VncControlPanel::State::Connected);
+    m_panel->setStatus(QStringLiteral("Подключено, %1:%2").arg(m_host).arg(m_port), VncControlPanel::State::Connected);
     updateTitle();
     requestUserInfo();
     // Подтверждение kmsvnc приходит сразу после SetEncodings; без него через секунду
@@ -1057,7 +1062,7 @@ void VncViewerWindow::onConnected(const QString &name, int width, int height)
     } else {
         QPointer<vnc::VncViewerWorker> current = m_worker;
         QTimer::singleShot(1000, this, [this, current, width, height] {
-            if (current && current == m_worker)
+            if (current && current == m_worker && !isRecoveryScreen())
                 showFixedResolution(width, height);
         });
     }
@@ -1094,7 +1099,7 @@ void VncViewerWindow::onFailed(const QString &message, bool needPassword)
     const bool wasConnected = m_connected;
     stopWorker();
     m_panel->setStatus(message, VncControlPanel::State::Error);
-    if (needPassword && !isRecoveryScreen()) {
+    if (needPassword) {
         setMessage(message);
         QTimer::singleShot(0, this, [this, message] { askPassword(message); });
         return;
@@ -1720,40 +1725,23 @@ VncViewerWindow *openVncViewer(CoreConnection *connection, const QString &iid, c
     return window;
 }
 
-VncViewerWindow *openInstallerViewer(CoreConnection *connection, const QString &iid, const QString &name,
-                                     const QString &host, quint16 port, const QString &password, bool recoveryScreen)
+VncViewerWindow *openHostScreen(CoreConnection *connection, const QString &iid, const QString &name,
+                               const QString &host)
 {
-    const QString key = installerKey(iid, host);
-    if (VncViewerWindow *window = windows().value(key).data()) {
-        // Окно консоли Recovery само переходит к экрану установщика этого хоста.
-        if ((window->host() == host && window->port() == port && window->isRecoveryScreen() == recoveryScreen)
-            || (recoveryScreen && window->isRecoveryConsole())) {
-            if (recoveryScreen && !window->isConnected())
-                window->manualReconnect();
-            if (window->isMinimized())
-                window->showNormal();
-            window->raise();
-            window->activateWindow();
-            return window;
-        }
-        // Новый запуск установщика (другой адрес или порт): прежнее окно закрывается.
-        window->close();
-    }
-    auto *window = new VncViewerWindow(connection, iid, name, host, true, false,
-                                       VncViewerWindow::Direct{port, password, recoveryScreen});
-    windows().insert(key, window);
-    window->show();
+    // Экран хоста (консоль Recovery, установщик ISO, система) - обычное окно VNC хоста: ядро ведёт туннель к
+    // порту VNC хоста, окно переподключается, когда один экран сменяет другой.
+    VncViewerWindow *window = openVncViewer(connection, iid, name, host, true);
+    if (window && !window->isConnected())
+        window->manualReconnect();
     return window;
 }
 
-VncViewerWindow *openRecoveryConsole(CoreConnection *connection, const QString &iid, const QString &name,
-                                     const QString &host)
+VncViewerWindow *openVncViewerDirect(CoreConnection *connection, const QString &iid, const QString &name,
+                                     const QString &host, quint16 port, const QString &password)
 {
-    const QString key = installerKey(iid, host);
+    const QString key = directKey(iid, host);
     if (VncViewerWindow *window = windows().value(key).data()) {
-        if (window->isRecoveryScreen()) {
-            if (!window->isConnected())
-                window->manualReconnect();
+        if (window->host() == host && window->port() == port) {
             if (window->isMinimized())
                 window->showNormal();
             window->raise();
@@ -1762,10 +1750,8 @@ VncViewerWindow *openRecoveryConsole(CoreConnection *connection, const QString &
         }
         window->close();
     }
-    VncViewerWindow::Direct direct;
-    direct.port = recovery::consolePort;
-    direct.console = true;
-    auto *window = new VncViewerWindow(connection, iid, name, host, true, false, direct);
+    auto *window = new VncViewerWindow(connection, iid, name, host, true, false,
+                                       VncViewerWindow::Direct{port, password});
     windows().insert(key, window);
     window->show();
     return window;

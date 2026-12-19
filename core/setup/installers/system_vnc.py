@@ -112,6 +112,18 @@ class SystemVncBackend(VncOperations):
         """Причина, по которой сервер нельзя ставить на хост, или None."""
         return None
 
+    def password_required(self) -> bool:
+        """Без пароля VNC сервер не ставится."""
+        return self.PASSWORD_REQUIRED
+
+    def uses_password(self) -> bool:
+        """Пароль VNC записывается на хост (иначе прежний файл пароля удаляется)."""
+        return True
+
+    def extra_files(self, device) -> list:
+        """Файлы сервера помимо пароля: [(путь, содержимое, права, первая строка)]."""
+        return []
+
     def unit_text(self, port: int) -> str:
         """Текст юнита службы для порта."""
         return self.UNIT_TEMPLATE.format(port=port)
@@ -139,7 +151,7 @@ class SystemVncBackend(VncOperations):
         self.context.log(
             device.host, svc, f"Начало установки общего экрана ({self.label})"
         )
-        if self.PASSWORD_REQUIRED and not password:
+        if self.password_required() and not password:
             fail(f"Для {self.TITLE} нужен пароль VNC", "не задан пароль")
             return
         if aborted():
@@ -167,7 +179,7 @@ class SystemVncBackend(VncOperations):
         # 2. Пароль. Порт и прежние службы - забота установщика.
         if aborted():
             return
-        if not self._write_password(run_cmd, write_file, password, log):
+        if not self._write_password(run_cmd, write_file, password if self.uses_password() else "", log):
             fail("Не удалось записать пароль VNC", "ошибка записи пароля")
             return
 
@@ -180,6 +192,12 @@ class SystemVncBackend(VncOperations):
                 run_cmd, write_file, path, content, 0o755, content.split("\n", 1)[0], log
             ):
                 fail("Не удалось записать скрипт запуска", "ошибка скрипта запуска")
+                return
+        for path, content, mode, first_line in self.extra_files(device):
+            directory = shlex.quote(path.rsplit("/", 1)[0])
+            run_cmd(f"install -d -m 700 {directory}", timeout=15)
+            if not self._write_checked(run_cmd, write_file, path, content, mode, first_line, log):
+                fail(f"Не удалось записать {path}", "ошибка записи ключа экрана")
                 return
         unit_text = self.unit_text(port)
         if not self._write_checked(
@@ -214,7 +232,7 @@ class SystemVncBackend(VncOperations):
         path = shlex.quote(self.password_path)
         if not password:
             run_cmd(f"rm -f -- {path}", timeout=15)
-            log("VNC-пароль не задан - без аутентификации")
+            log("VNC-пароль не задан")
             return True
         code, _, err = run_cmd(f"install -d -m 700 {directory}", timeout=15)
         if code != 0:

@@ -2222,7 +2222,7 @@ void PartitionEditorDialog::onFinished(const QJsonObject &data)
             requestPreview();
         m_status->setText(ok ? QStringLiteral("DNO Recovery: готово") : error);
         const auto vnc = data.value(QStringLiteral("vnc")).toObject();
-        if (ok && str(vnc, "source") == QLatin1String("recovery"))
+        if (ok && !vnc.isEmpty())
             openRecoveryScreen();
         if (!ok) {
             appendLog(error);
@@ -2632,13 +2632,13 @@ QDialog *PartitionEditorDialog::openRecoveryLogs()
 void PartitionEditorDialog::openRecoveryScreen()
 {
     const auto name = m_names.value(m_iid, m_iid);
-    openInstallerViewer(m_connection, m_iid, name, name, recovery::screenPort, {}, true);
+    openHostScreen(m_connection, m_iid, name, name);
 }
 
 void PartitionEditorDialog::openRecoveryConsole()
 {
     const auto name = m_names.value(m_iid, m_iid);
-    dno::openRecoveryConsole(m_connection, m_iid, name, name);
+    openHostScreen(m_connection, m_iid, name, name);
 }
 
 void PartitionEditorDialog::runRecovery(QAction *item)

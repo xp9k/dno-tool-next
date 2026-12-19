@@ -6,12 +6,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 IMAGE_MODE = "recovery"
 ISO_PERCENT = "percent"
-SCREEN_PORT = 8811
-SCREEN_SOURCE = "recovery"
-# Экран консоли DNO Recovery (recovery/app/screen.py). Туннель с CONSOLE_SOURCE ведёт к консоли, а когда её
-# нет (Recovery передал хост установщику ISO), к экрану установщика: одно окно от меню до установки.
-CONSOLE_PORT = 8812
-CONSOLE_SOURCE = "recovery-console"
+# Экран хоста (core/hosts/screen.py): на порту VNC хоста в разное время отвечают kmsvnc системы, консоль
+# DNO Recovery и экран установщика ISO, все по TLS с ключом ядра. Окно VNC подключается туннелем ядра
+# (source=SCREEN_SOURCE) и видит то, что сейчас на хосте; что именно, говорит имя экрана в ServerInit.
+SCREEN_SOURCE = "screen"
+CONSOLE_DESKTOP = "DNO Recovery"
+INSTALLER_DESKTOP = "DNO Install"
 # Вид загрузки DNO Recovery (поле boot сеанса): вручную, оператором, для задания.
 BOOT_KINDS = ("manual", "operator", "job")
 # Состояния записи задания (GET /partitions/jobs, событие partitions.job): идущие и итоговые.

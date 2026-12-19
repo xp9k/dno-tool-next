@@ -250,6 +250,8 @@ class SetupService:
             password = vnc.get("password", "")
             if not isinstance(password, str) or any(char in password for char in ("\0", "\n", "\r")):
                 raise Invalid("Некорректный пароль VNC")
+            if vnc.get("password_login") is not None and type(vnc.get("password_login")) is not bool:
+                raise Invalid("Вход по паролю VNC - да или нет")
 
         # 3. Запись с возвратом уже записанного при сбое.
         previous_document = copy.deepcopy(settings.raw_document())
@@ -263,7 +265,8 @@ class SetupService:
             if veyon:
                 settings.set_veyon(dict(veyon))
             if vnc is not None:
-                settings.set_vnc(port=vnc.get("port"), password=vnc.get("password", ""))
+                settings.set_vnc(port=vnc.get("port"), password=vnc.get("password", ""),
+                                 password_login=vnc.get("password_login"))
             # Удалённые учётные данные могли очистить ссылки хостов (ревизия дерева +1):
             # дерево проверено на шаге 1, записывается черновик целиком.
             hosts_revision = store.replace_tree(hosts, None)

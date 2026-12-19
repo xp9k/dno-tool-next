@@ -880,14 +880,18 @@ void WizardVncPage::collect(WizardContext &ctx)
         return;
     ctx.vncPort = m_widget->port();
     ctx.vncPassword = m_widget->password();
+    ctx.vncPasswordLogin = m_widget->passwordLogin();
 }
 
 QPair<bool, QString> WizardVncPage::validate(WizardContext &ctx)
 {
     if (ctx.vncPassword.contains(QChar(0)) || ctx.vncPassword.contains(QLatin1Char('\n')) || ctx.vncPassword.contains(QLatin1Char('\r')))
         return {false, QStringLiteral("Пароль VNC должен быть одной строкой без нулевых байтов.")};
-    if ((ctx.vncServer == QLatin1String("kmsvnc") || ctx.vncServer == QLatin1String("krfb")) && ctx.vncPassword.isEmpty())
-        return {false, QStringLiteral("Для %1 задайте пароль. Пустой пароль разрешён только для x11vnc.").arg(ctx.vncServer)};
+    const bool needPassword = ctx.vncServer == QLatin1String("krfb")
+                              || (ctx.vncServer == QLatin1String("kmsvnc") && ctx.vncPasswordLogin);
+    if (needPassword && ctx.vncPassword.isEmpty())
+        return {false, QStringLiteral("Для %1 задайте пароль. Пустой пароль разрешён только для x11vnc и для kmsvnc без входа по паролю.")
+                           .arg(ctx.vncServer)};
     return {true, QString()};
 }
 
@@ -1129,6 +1133,7 @@ void SetupWizardDialog::applySnapshot(const QJsonObject &snapshot)
     const QJsonObject vnc = snapshot.value(QStringLiteral("vnc")).toObject();
     m_ctx.vncPort = vnc.value(QStringLiteral("vnc_port")).toInt(5900);
     m_ctx.vncPassword = vnc.value(QStringLiteral("vnc_password")).toString();
+    m_ctx.vncPasswordLogin = vnc.value(QStringLiteral("vnc_password_login")).toBool(true);
     m_ctx.veyonSettings = snapshot.value(QStringLiteral("veyon")).toObject();
     // Ключ Veyon до открытия шага «Veyon» - сохранённый в настройках.
     m_ctx.veyonKeyName = m_ctx.veyonSettings.value(QStringLiteral("key_name")).toString();
@@ -1712,7 +1717,8 @@ void SetupWizardDialog::finish()
         body.insert(QStringLiteral("veyon"), m_ctx.veyonSettings);
     if (m_ctx.services.value(QStringLiteral("vnc")))
         body.insert(QStringLiteral("vnc"), QJsonObject{{QStringLiteral("port"), m_ctx.vncPort},
-                                                       {QStringLiteral("password"), m_ctx.vncPassword}});
+                                                       {QStringLiteral("password"), m_ctx.vncPassword},
+                                                       {QStringLiteral("password_login"), m_ctx.vncPasswordLogin}});
     m_saving = true;
     updateButtons();
     m_connection->request("POST", QStringLiteral("/setup/commit"), body, {}, this, [this](const ApiResult &result) {

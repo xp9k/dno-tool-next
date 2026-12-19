@@ -105,8 +105,10 @@ echo CONFIG_OK
 # Служба kmsvnc, пишется мастером, как у x11vnc (в пакете только программа).
 # -w будит экран при запуске: при погашенном экране kmsvnc не стартует.
 # -d - видеокарта с монитором (/dev/dri/by-path/...), её выбирает мастер.
-# Без файла пароля служба не запускается. Повторы запуска не ограничены:
-# экран может быть недоступен дольше, чем лимит systemd по умолчанию.
+# {auth} - вход: ключ экрана хоста и сертификат ядра (TLS, ядро без пароля) и пароль
+# для сторонних клиентов или --tls-only. Без нужного файла служба не запускается.
+# Повторы запуска не ограничены: экран может быть недоступен дольше, чем лимит
+# systemd по умолчанию.
 _KMSVNC_SERVICE_TEMPLATE = """[Unit]
 Description=kmsvnc remote desktop (DRM/KMS)
 After=systemd-user-sessions.service network.target
@@ -116,8 +118,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 Environment=XKB_DEFAULT_LAYOUT=us,ru
-ExecStartPre=/usr/bin/test -s /etc/kmsvnc/passwd
-ExecStart=/usr/bin/kmsvnc -w -p {port} -d {card} --password-file /etc/kmsvnc/passwd
+ExecStartPre=/usr/bin/test -s {required}
+ExecStart=/usr/bin/kmsvnc -w -p {port} -d {card} {auth}
 Restart=always
 RestartSec=5
 

@@ -127,7 +127,8 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
             agent.record(f"Экран консоли: {error}")
             return
         try:
-            screen.start(agent.tls_context(cfg["public_key_cert"], listen=True), agent.record)
+            screen.start(agent.tls_context(cfg["public_key_cert"], listen=True), agent.record,
+                         int(cfg.get("screen_port") or screen.CONSOLE_PORT))
         except Exception as error:  # noqa: BLE001 - без экрана консоли Recovery работает как прежде
             agent.record(f"Экран консоли: {error}")
 

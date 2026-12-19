@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import socket
 import struct
 import threading
 import time
@@ -461,6 +462,21 @@ class VncBackend:
             updated = True
         return updated
 
+    def _screen_opener(self, device: object, request: ThumbnailRequest):
+        """Экран хоста по VNC: сначала TLS с ключом ядра (без пароля), сервер без TLS - паролем."""
+        if self._connector is not None or self._name != "vnc":
+            return None
+        iid = str(getattr(device, "iid", "") or "")
+
+        def opener(deadline: float) -> tuple[socket.socket, bytes]:
+            from core.hosts import screen
+
+            sock, banner, _tls = screen.connect(request.host, request.port, iid,
+                                                max(0.5, min(6.0, deadline - time.monotonic())))
+            return sock, banner
+
+        return opener
+
     def capture(self, device: object, request: ThumbnailRequest) -> ThumbnailResult:
         """Capture one endpoint, waiting fairly for bounded session capacity.
 
@@ -561,6 +577,7 @@ class VncBackend:
                     reserve=reserve_frame,
                     limits=self._rfb_limits,
                     server_scaling=self._connector is None,
+                    opener=self._screen_opener(device, request),
                 )
                 entry.image_version = -1  # Frame versions restart on a new socket.
                 entry.client = client

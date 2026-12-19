@@ -129,6 +129,7 @@ class VncInstaller(PhasedInstaller):
                 request.device.host,
                 request.device.vnc_port or self.parameters.vnc_port,
                 self._local_abort,
+                getattr(request.device, "iid", ""),
             ):
                 return PhaseResult(
                     RESULT_ERROR, "VNC/RFB недоступен с машины оператора"
@@ -230,7 +231,7 @@ class VncInstaller(PhasedInstaller):
                 from core.setup.transport import probe_rfb_banner
 
                 port = device.vnc_port or self.parameters.vnc_port
-                if not probe_rfb_banner(device.host, port, self._local_abort):
+                if not probe_rfb_banner(device.host, port, self._local_abort, getattr(device, "iid", "")):
                     result = (RESULT_ERROR, "VNC/RFB недоступен с машины оператора")
         except Exception:
             result = (RESULT_ERROR, "Ошибка настройки VNC")

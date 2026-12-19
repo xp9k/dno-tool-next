@@ -60,7 +60,7 @@ class AgentSession:
     job: dict[str, Any] = field(default_factory=dict)
     # Ручной Recovery узнан как хост списка (по признакам машины).
     matched: bool = False
-    # Recovery принимает ядро на экран консоли (CONSOLE_PORT): окно «Экран консоли» программы.
+    # Recovery принимает ядро на экран консоли (порт VNC хоста): окно VNC хоста в программе.
     console_screen: bool = False
     started: float = field(default_factory=time.time)
 

@@ -152,8 +152,11 @@ class RfbSession:
         read_timeout: float = 5.0,
         limits: RfbLimits | None = None,
         server_scaling: bool = False,
+        opener: Callable[[float], tuple[socket.socket, bytes]] | None = None,
     ) -> None:
         self.host = host
+        # Своё подключение (экран хоста по TLS, core.hosts.screen): сокет и уже прочитанное приветствие RFB.
+        self._opener = opener
         self.port = port
         self._password = password
         self._reserve = reserve
@@ -262,92 +265,110 @@ class RfbSession:
     def connect(self, deadline: float) -> None:
         """Authenticate, initialize, and select the fixed BGRX wire format."""
         try:
-            connect_deadline = min(deadline, time.monotonic() + 3.0)
-            addresses = _RESOLVER.resolve(self.host, self.port, connect_deadline)
-            last_error: OSError | None = None
-            for family, kind, protocol, _, endpoint in addresses[:4]:
-                if family not in (socket.AF_INET, socket.AF_INET6):
-                    continue
-                self.sock = socket.socket(family, kind, protocol)
-                try:
-                    self.sock.settimeout(self._remaining(connect_deadline, 3.0))
-                    self.sock.connect(endpoint)
-                    break
-                except OSError as error:
-                    self.sock.close()
-                    self.sock = None
-                    last_error = error
-            if self.sock is None:
-                if time.monotonic() >= connect_deadline:
-                    raise RfbError("connect_timeout", "timeout")
-                if last_error is not None:
-                    raise last_error
-                raise RfbError("endpoint_address", "unavailable")
+            if self._opener is not None:
+                self._connect_with_opener(deadline)
+            else:
+                self._connect_socket(deadline)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._configure_keepalive()
-            banner = self._read(12, deadline)
-            if (
-                banner[:8] != b"RFB 003."
-                or banner[-1:] != b"\n"
-                or not banner[8:11].isdigit()
-            ):
-                raise RfbError("protocol_version", "unsupported")
-            minor = int(banner[8:11])
-            if minor < 3:
-                raise RfbError("protocol_version", "unsupported")
-            self.protocol_version = 8 if minor >= 8 else 7 if minor >= 7 else 3
-            self._send(f"RFB 003.00{self.protocol_version}\n".encode(), deadline)
-            if self.protocol_version == 3:
-                self.security_type = struct.unpack(">I", self._read(4, deadline))[0]
-                if self.security_type == 0:
-                    self._text(deadline)
-                    raise RfbError("security_rejected", "unavailable")
-            else:
-                count = self._read(1, deadline)[0]
-                if not count:
-                    self._text(deadline)
-                    raise RfbError("security_rejected", "unavailable")
-                offered = self._read(count, deadline)
-                self.security_type = (
-                    2 if 2 in offered and self._password else 1 if 1 in offered else 2
-                )
-                if self.security_type not in offered:
-                    raise RfbError("security_type", "unsupported")
-                self._send(bytes([self.security_type]), deadline)
-            if self.security_type not in (1, 2):
-                raise RfbError("security_type", "unsupported")
-            if self.security_type == 2:
-                if (
-                    len(self._password.encode("utf-8")) > 8
-                    or not self._password.isascii()
-                ):
-                    logger.warning(
-                        "Classic VNC authentication uses only the first eight UTF-8 "
-                        "password bytes; non-ASCII interoperability is server-specific"
-                    )
-                challenge = self._read(16, deadline)
-                self._send(vnc_response(challenge, self._password), deadline)
-            if self.security_type == 2 or self.protocol_version == 8:
-                result = struct.unpack(">I", self._read(4, deadline))[0]
-                if result:
-                    # The reason is untrusted and not necessary for diagnosis.
-                    raise RfbError("authentication_rejected", "auth_failed")
-            exchange_started = time.monotonic()
-            self._send(b"\x01", deadline)  # shared, never displace interactive clients
-            init = self._read(24, deadline)
-            self._handshake_rtt = time.monotonic() - exchange_started
-            width, height = struct.unpack(">HH", init[:4])
-            name_size = struct.unpack(">I", init[20:])[0]
-            if name_size > MAX_TEXT_BYTES:
-                raise RfbError("name_length")
-            self._resize(width, height)
-            self._discard(name_size, deadline)
-            self._select_pixel_format(deadline, server_scaling=self._server_scaling)
-            if self._server_scaling:
-                self._await_scaling_ack(deadline)
+            self._handshake(deadline)
         except (RfbError, OSError):
             self.close()
             raise
+
+    def _connect_with_opener(self, deadline: float) -> None:
+        if self._opener is None:
+            raise RfbError("endpoint_address", "unavailable")
+        try:
+            self.sock, banner = self._opener(deadline)
+        except (EOFError, ValueError) as error:
+            raise RfbError("connection_closed", "unavailable") from error
+        self._buffer.extend(banner)
+
+    def _connect_socket(self, deadline: float) -> None:
+        connect_deadline = min(deadline, time.monotonic() + 3.0)
+        addresses = _RESOLVER.resolve(self.host, self.port, connect_deadline)
+        last_error: OSError | None = None
+        for family, kind, protocol, _, endpoint in addresses[:4]:
+            if family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            self.sock = socket.socket(family, kind, protocol)
+            try:
+                self.sock.settimeout(self._remaining(connect_deadline, 3.0))
+                self.sock.connect(endpoint)
+                break
+            except OSError as error:
+                self.sock.close()
+                self.sock = None
+                last_error = error
+        if self.sock is None:
+            if time.monotonic() >= connect_deadline:
+                raise RfbError("connect_timeout", "timeout")
+            if last_error is not None:
+                raise last_error
+            raise RfbError("endpoint_address", "unavailable")
+
+    def _handshake(self, deadline: float) -> None:
+        banner = self._read(12, deadline)
+        if (
+            banner[:8] != b"RFB 003."
+            or banner[-1:] != b"\n"
+            or not banner[8:11].isdigit()
+        ):
+            raise RfbError("protocol_version", "unsupported")
+        minor = int(banner[8:11])
+        if minor < 3:
+            raise RfbError("protocol_version", "unsupported")
+        self.protocol_version = 8 if minor >= 8 else 7 if minor >= 7 else 3
+        self._send(f"RFB 003.00{self.protocol_version}\n".encode(), deadline)
+        if self.protocol_version == 3:
+            self.security_type = struct.unpack(">I", self._read(4, deadline))[0]
+            if self.security_type == 0:
+                self._text(deadline)
+                raise RfbError("security_rejected", "unavailable")
+        else:
+            count = self._read(1, deadline)[0]
+            if not count:
+                self._text(deadline)
+                raise RfbError("security_rejected", "unavailable")
+            offered = self._read(count, deadline)
+            self.security_type = (
+                2 if 2 in offered and self._password else 1 if 1 in offered else 2
+            )
+            if self.security_type not in offered:
+                raise RfbError("security_type", "unsupported")
+            self._send(bytes([self.security_type]), deadline)
+        if self.security_type not in (1, 2):
+            raise RfbError("security_type", "unsupported")
+        if self.security_type == 2:
+            if (
+                len(self._password.encode("utf-8")) > 8
+                or not self._password.isascii()
+            ):
+                logger.warning(
+                    "Classic VNC authentication uses only the first eight UTF-8 "
+                    "password bytes; non-ASCII interoperability is server-specific"
+                )
+            challenge = self._read(16, deadline)
+            self._send(vnc_response(challenge, self._password), deadline)
+        if self.security_type == 2 or self.protocol_version == 8:
+            result = struct.unpack(">I", self._read(4, deadline))[0]
+            if result:
+                # The reason is untrusted and not necessary for diagnosis.
+                raise RfbError("authentication_rejected", "auth_failed")
+        exchange_started = time.monotonic()
+        self._send(b"\x01", deadline)  # shared, never displace interactive clients
+        init = self._read(24, deadline)
+        self._handshake_rtt = time.monotonic() - exchange_started
+        width, height = struct.unpack(">HH", init[:4])
+        name_size = struct.unpack(">I", init[20:])[0]
+        if name_size > MAX_TEXT_BYTES:
+            raise RfbError("name_length")
+        self._resize(width, height)
+        self._discard(name_size, deadline)
+        self._select_pixel_format(deadline, server_scaling=self._server_scaling)
+        if self._server_scaling:
+            self._await_scaling_ack(deadline)
 
     def adopt_authenticated_socket(
         self, sock: socket.socket, server_init: bytes, deadline: float

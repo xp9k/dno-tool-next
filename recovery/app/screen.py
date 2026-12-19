@@ -2,7 +2,8 @@
 
 Кадр - /dev/fb0 (консоль fbcon, на которой рисует меню), ввод - клавиши, переведённые в
 последовательности терминала linux и вставленные в очередь ввода консоли (TIOCSTI): меню читает их
-так же, как клавиатуру компьютера. Подключение - TLS 1.3 на CONSOLE_PORT с взаимной проверкой
+так же, как клавиатуру компьютера. Подключение - TLS 1.3 на порту VNC хоста (тот же порт, что у kmsvnc
+системы и экрана установщика ISO: окно программы просто переподключается) с взаимной проверкой
 сертификатов (Recovery и ядро из профиля), поэтому пароля VNC нет; мышь не используется.
 """
 
@@ -19,7 +20,8 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable
 
-CONSOLE_PORT = 8812
+# Порт по умолчанию; профиль Recovery задаёт порт VNC хоста (screen_port).
+CONSOLE_PORT = 5900
 NAME = b"DNO Recovery"
 # Сколько раз в секунду сервер смотрит на кадр, пока клиент ждёт изменений.
 POLL = 0.1
@@ -392,7 +394,7 @@ def run(context: ssl.SSLContext, fb: Framebuffer, keys: Callable[[bytes], None],
             threading.Thread(target=handle, name="screen-client", daemon=True).start()
 
 
-def start(context: ssl.SSLContext, record: Callable[[str], None] = lambda text: None) -> None:
+def start(context: ssl.SSLContext, record: Callable[[str], None] = lambda text: None, port: int = CONSOLE_PORT) -> None:
     """Сервер экрана консоли в фоне. Без кадрового буфера (текстовый режим VGA) экрана нет."""
     global error
 
@@ -405,7 +407,8 @@ def start(context: ssl.SSLContext, record: Callable[[str], None] = lambda text: 
             record(error)
             return
         try:
-            run(context, fb, console_input(), ready=lambda port: record(f"Экран консоли для сервера: TCP {port} (TLS)"))
+            run(context, fb, console_input(), port,
+                ready=lambda listened: record(f"Экран консоли для сервера: TCP {listened} (TLS)"))
         except OSError as problem:
             error = f"Экран консоли: {problem}"
             record(error)

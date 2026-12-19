@@ -21,6 +21,8 @@ class InstallerParameters:
     vnc_password: str = field(default="", repr=False)
     vnc_port: int = 5900
     vnc_server: str = "kmsvnc"  # сервер по умолчанию (core.storage.settings)
+    # Вход по паролю у kmsvnc для сторонних клиентов (False - только TLS с ключом ядра).
+    vnc_password_login: bool = True
     extra_packages: tuple[str, ...] = ()
     # PreparePlan шага «Подготовка» (None - сервис не выбран).
     prepare: object = field(default=None, repr=False)

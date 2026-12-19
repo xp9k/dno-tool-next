@@ -1,8 +1,10 @@
 #include "ui/settings/vncsettings.h"
 
 #include "core/coreconnection.h"
+#include "ui/common/hintlabel.h"
 #include "ui/settings/thumbnailsettings.h"
 
+#include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -91,6 +93,15 @@ VncConfigWidget::VncConfigWidget(const QJsonObject &settings, QWidget *parent) :
     generateRow->addWidget(m_show);
     generateRow->addStretch();
     form->addRow(QString(), generateRow);
+    m_passwordLogin = new QCheckBox(QStringLiteral("Вход по паролю для других программ VNC"));
+    m_passwordLogin->setChecked(true);
+    form->addRow(QString(), m_passwordLogin);
+    auto *loginHint = new HintLabel(QStringLiteral(
+        "Программа входит в kmsvnc без пароля, по TLS с ключом своего ядра: так же она открывает консоль DNO Recovery "
+        "и экран установщика ISO на этом порту. Без флажка kmsvnc принимает только программу; флажок применяется "
+        "при установке kmsvnc Мастером настройки."));
+    loginHint->setWordWrap(true);
+    form->addRow(QString(), loginHint);
     tabLayout->addWidget(connectionGroup);
     m_hint = new QLabel;
     m_hint->setWordWrap(true);
@@ -107,6 +118,12 @@ VncConfigWidget::VncConfigWidget(const QJsonObject &settings, QWidget *parent) :
 
     m_port->setValue(settings.value(QStringLiteral("vnc_port")).toInt(5900));
     m_password->setText(settings.value(QStringLiteral("vnc_password")).toString());
+    m_passwordLogin->setChecked(settings.value(QStringLiteral("vnc_password_login")).toBool(true));
+}
+
+bool VncConfigWidget::passwordLogin() const
+{
+    return m_passwordLogin->isChecked();
 }
 
 void VncConfigWidget::showServer(const QString &banner, const QString &server)
@@ -183,7 +200,8 @@ void VncSettingsDialog::accept()
         return;
     m_saving = true;
     const QJsonObject body{{QStringLiteral("vnc_port"), m_widget->port()},
-                           {QStringLiteral("vnc_password"), m_widget->password()}};
+                           {QStringLiteral("vnc_password"), m_widget->password()},
+                           {QStringLiteral("vnc_password_login"), m_widget->passwordLogin()}};
     m_connection->request(QByteArrayLiteral("PUT"), QStringLiteral("/vnc/settings"), body, {}, this, [this](const ApiResult &result) {
         if (result.ok) {
             saveThumbnails();
