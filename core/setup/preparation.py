@@ -31,9 +31,18 @@ def prepare_veyon_keys(admin: Any, name: str) -> tuple[str, str]:
     try:
         private = read_auth_key(name, "private")
     except (OSError, ValueError) as error:
+        path = os.path.join(keys_root(), "private", name, "key")
+        if isinstance(error, FileNotFoundError):
+            reason = "файл не найден"
+        elif isinstance(error, PermissionError):
+            reason = "нет прав на чтение"
+        elif isinstance(error, ValueError):
+            reason = "файл пуст или имеет неверную кодировку"
+        else:
+            reason = "ошибка чтения"
         raise RuntimeError(
-            f"Закрытый ключ Veyon «{name}» отсутствует или недоступен для чтения. "
-            "Установка Veyon невозможна; проверьте существующий ключ и права доступа."
+            f"Закрытый ключ Veyon «{name}» на машине ядра: {reason} ({path}). "
+            "Проверьте выбранный ключ на шаге «Veyon»."
         ) from error
     try:
         public = read_auth_key(name, "public")

@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.errors import Busy, Invalid, NotFound
+from protocol.setup import VNC_PASSWORD_LOGIN
 from core.secrets import SECRET_MASK
 from core.setup.types import INSTALLERS, RESULT_ABORT, RESULT_ERROR, PrepareAccount, PreparePlan, validate_prepare
 
@@ -262,7 +263,12 @@ class SetupInstallService:
             ))
         return hosts
 
-    def _vnc_password_login(self) -> bool:
+    def _vnc_password_login(self, body: dict[str, Any]) -> bool:
+        if VNC_PASSWORD_LOGIN in body:
+            login = body[VNC_PASSWORD_LOGIN]
+            if not isinstance(login, bool):
+                raise Invalid("vnc_password_login должен быть логическим значением")
+            return login
         section = self._runtime.settings_store.raw_document().get("vnc")
         return not (isinstance(section, dict) and section.get("password_login") is False)
 
@@ -346,8 +352,7 @@ class SetupInstallService:
             vnc_server=_text(body.get("vnc_server"), "vnc_server", 32) or "kmsvnc",
             vnc_port=_port(body.get("vnc_port"), "vnc_port", 5900),
             vnc_password=_text(body.get("vnc_password"), "vnc_password", 1024),
-            # Вход по паролю у kmsvnc: из настроек VNC (окно «Настройки VNC»), не из плана окна.
-            vnc_password_login=self._vnc_password_login(),
+            vnc_password_login=self._vnc_password_login(body),
             extra_packages=[str(item) for item in packages],
             default_credential_iid=default_iid,
             credential_items=items,

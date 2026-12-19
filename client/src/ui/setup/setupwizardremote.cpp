@@ -1,6 +1,7 @@
 #include "ui/setup/setupwizardremote.h"
 
 #include "core/coreconnection.h"
+#include "protocol/setup.h"
 #include "ui/common/centeredcheck.h"
 #include "ui/common/credentialselector.h"
 #include "ui/common/coredata.h"
@@ -1227,8 +1228,8 @@ QString WizardInstallPage::signature() const
         services.insert(it.key(), it.value());
     const QJsonObject data{{QStringLiteral("hosts"), m_ctx->hosts},
                            {QStringLiteral("services"), services},
-                           {QStringLiteral("backend"), m_ctx->vncServer},
-                           {QStringLiteral("vnc"), QJsonArray{m_ctx->vncPort, m_ctx->vncPassword}},
+                           {QStringLiteral("vnc"), protocol::setupVnc(m_ctx->vncServer, m_ctx->vncPort,
+                                                                      m_ctx->vncPassword, m_ctx->vncPasswordLogin)},
                            {QStringLiteral("ssh"), QJsonArray{m_ctx->sshPrivateKeyPath, m_ctx->sshPublicKey}},
                            {QStringLiteral("veyon"), QJsonArray{m_ctx->veyonKeyName, m_ctx->veyonSettings}},
                            {QStringLiteral("packages"), QJsonArray::fromStringList(m_ctx->packages)},
@@ -1473,11 +1474,11 @@ void WizardInstallPage::startInstall()
                      {QStringLiteral("ssh_private_key_path"), ctx.sshPrivateKeyPath},
                      {QStringLiteral("veyon_key_name"), ctx.veyonKeyName},
                      {QStringLiteral("veyon_server_port"), ctx.veyonSettings.value(QStringLiteral("server_port")).toInt(11100)},
-                     {QStringLiteral("vnc_server"), ctx.vncServer},
-                     {QStringLiteral("vnc_port"), ctx.vncPort},
-                     {QStringLiteral("vnc_password"), ctx.vncPassword},
                      {QStringLiteral("extra_packages"), QJsonArray::fromStringList(ctx.packages)},
                      {QStringLiteral("local_packages"), QJsonArray::fromStringList(local)}};
+    const auto vnc = protocol::setupVnc(ctx.vncServer, ctx.vncPort, ctx.vncPassword, ctx.vncPasswordLogin);
+    for (auto it = vnc.begin(); it != vnc.end(); ++it)
+        body.insert(it.key(), it.value());
     if (ctx.services.value(QStringLiteral("prepare")))
         body.insert(QStringLiteral("prepare"), ctx.prepare);
     m_afterCredential = ctx.prepare.value(QStringLiteral("after_credential_iid")).toString();

@@ -300,15 +300,19 @@ class RemoteServiceInstaller:
         from core.setup.types import validate_port
 
         operation_context = OperationContext.from_worker(self)
+        section = "SSH"
         try:
             validate_port(device.port or self._ssh_settings.port)
             if self.services.get("vnc"):
+                section = "VNC"
                 validate_port(device.vnc_port or self.vnc_port)
             for descriptor in self.installers:
                 if self.services.get(descriptor.key):
+                    section = descriptor.label
                     descriptor.validate(operation_context.parameters)
-        except (ValueError, TypeError):
-            self._report_selected(device, RESULT_ERROR, "Недопустимые параметры плана установки")
+        except (ValueError, TypeError) as error:
+            reason = str(error) if isinstance(error, ValueError) else "Неверный тип параметра"
+            self._report_selected(device, RESULT_ERROR, f"Установка не начата. {section}: {reason}")
             return
         if self._local_abort.is_set():
             self._report_selected(device, RESULT_ABORT, "Прервано")
