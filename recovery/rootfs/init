@@ -15,7 +15,7 @@ if ! { exec 3>/dev/ttyS0 && echo 'DNO Recovery init' >&3; } 2>/dev/null; then
     exec 3>/dev/null
 fi
 # Первая строка активирует отложенную консоль fbcon до смены шрифта.
-echo "DNO Recovery    |    UEFI    |    Ethernet / USB / NVMe ..."
+printf '\033[2J\033[H\033[1;36m  DNO Recovery    |    UEFI\033[0m\n\n  Ethernet / USB / NVMe ...\n'
 /usr/lib/systemd/systemd-udevd --daemon
 udevadm trigger --action=add
 udevadm settle --timeout=15
@@ -40,7 +40,7 @@ if [[ -f /vm_check.py ]]; then
     poweroff -f
 fi
 while true; do
-    python3 -B /menu.py 2>>/run/recovery.log 3>&-
+    python3 -B /menu.py 2>>/run/recovery.log 3>&- || : > /run/dno-text
     tail -15 /run/recovery.log >&3
     sleep 3
 done

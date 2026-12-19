@@ -3,6 +3,7 @@
 set -euo pipefail
 b=${1:?}
 chroot "$b/root/ram" /usr/bin/python3 -B - < recovery/checks/check_console.py
+chroot "$b/root/ram" /usr/bin/python3 -B - < recovery/checks/check_graphics.py
 testdir=$(mktemp -d "$b/check.XXXXXXXX")
 mkdir "$testdir/root"
 cp -a "$b/root/config" "$b/root/packages.lock" "$testdir/root/"

@@ -4,7 +4,7 @@
 последовательности терминала linux и вставленные в очередь ввода консоли (TIOCSTI): меню читает их
 так же, как клавиатуру компьютера. Подключение - TLS 1.3 на порту VNC хоста (тот же порт, что у kmsvnc
 системы и экрана установщика ISO: окно программы просто переподключается) с взаимной проверкой
-сертификатов (Recovery и ядро из профиля), поэтому пароля VNC нет; мышь не используется.
+сертификатов (Recovery и ядро из профиля). События мыши получает графическое меню.
 """
 
 from __future__ import annotations
@@ -38,15 +38,16 @@ TIOCSTI = 0x5412
 # Номер порта, на котором сервер принимает ядро (0 - не запущен): его видит ядро в agent-status.
 listening = 0
 error = ""
+pointer: Callable[[int, int, int], None] | None = None
 
 
 class Framebuffer:
     """Кадровый буфер: размер, шаг строки и положение каналов RGB в байтах пикселя."""
 
-    def __init__(self, path: str = "/dev/fb0") -> None:
+    def __init__(self, path: str = "/dev/fb0", *, writable: bool = False) -> None:
         import fcntl
 
-        self.fd = os.open(path, os.O_RDONLY)
+        self.fd = os.open(path, os.O_RDWR if writable else os.O_RDONLY)
         try:
             var = bytearray(160)
             fcntl.ioctl(self.fd, FBIOGET_VSCREENINFO, var)
@@ -59,7 +60,7 @@ class Framebuffer:
         except OSError:
             os.close(self.fd)
             raise
-        self.setup(bpp, (red, green, blue), self.stride * yoffset + xoffset * (bpp // 8), size)
+        self.setup(bpp, (red, green, blue), self.stride * yoffset + xoffset * (bpp // 8), size, writable=writable)
 
     @classmethod
     def from_file(cls, path: str, width: int, height: int, stride: int, bpp: int = 32,
@@ -71,7 +72,8 @@ class Framebuffer:
         self.setup(bpp, offsets, 0, stride * height, mapped=False)
         return self
 
-    def setup(self, bpp: int, offsets: tuple[int, int, int], start: int, size: int, mapped: bool = True) -> None:
+    def setup(self, bpp: int, offsets: tuple[int, int, int], start: int, size: int, mapped: bool = True,
+              writable: bool = False) -> None:
         if bpp not in (24, 32) or any(o % 8 for o in offsets):
             os.close(self.fd)
             raise ValueError(f"Формат кадра {bpp} бит не поддерживается")
@@ -81,7 +83,8 @@ class Framebuffer:
         self.map: Any = None
         if mapped:
             try:
-                self.map = mmap.mmap(self.fd, size, mmap.MAP_SHARED, mmap.PROT_READ)
+                self.map = mmap.mmap(self.fd, size, mmap.MAP_SHARED,
+                                     mmap.PROT_READ | (mmap.PROT_WRITE if writable else 0))
             except (OSError, ValueError):
                 self.map = None
 
@@ -218,6 +221,7 @@ class Session:
         self.sock = sock
         self.fb = fb
         self.keyboard = Keyboard(keys)
+        self.buttons = 0
         self.format = PixelFormat(server_format(fb))
         self.zlib = False
         self.stream = zlib.compressobj(6)
@@ -277,7 +281,11 @@ class Session:
                     down, keysym = struct.unpack(">B2xI", read_exact(self.sock, 7))
                     self.keyboard.event(bool(down), keysym)
                 elif kind == 5:
-                    read_exact(self.sock, 5)
+                    buttons, x, y = struct.unpack(">BHH", read_exact(self.sock, 5))
+                    handler = pointer
+                    if handler and x < self.fb.width and y < self.fb.height:
+                        handler(x, y, buttons & ~self.buttons)
+                    self.buttons = buttons
                 elif kind == 6:
                     length = struct.unpack(">3xi", read_exact(self.sock, 7))[0]
                     read_exact(self.sock, min(abs(length), 1 << 24))

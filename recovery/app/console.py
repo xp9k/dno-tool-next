@@ -15,11 +15,11 @@ from core.hosts.partitions.model import size_text
 TOOLS = (
     ("Установка МОС", "Запуск установщика из памяти: образ ISO с сервера по сети, DVD, USB "
                       "с записанным ISO или файл ISO на разделе."),
-    ("Образы и копирование", "Сохранение дисков в образ на сервер, восстановление из образа и поблочная копия."),
+    ("Образы и копирование", "Сохранить образ, восстановить разделы или скопировать их на другой диск."),
     ("Диски и разделы", "Просмотр разметки, проверка и изменение файловых систем."),
     ("Загрузка UEFI", "Порядок загрузки, создание, правка и удаление записей UEFI с обзором файлов ESP, "
                       "следующая загрузка, восстановление записей по файлам EFI."),
-    ("Диагностика SMART", "Состояние накопителя, показатели здоровья и журнал ошибок."),
+    ("Диагностика SMART", "Состояние накопителей, оборудование компьютера и проверка сети."),
     ("Журнал операций", "События текущего сеанса, этапы операций и ошибки. Новые записи сверху."),
     ("Настройки сети", "Выберите Ethernet и получите адрес по DHCP или задайте IPv4 вручную."),
     ("Перезагрузка", "Завершить Recovery и перезагрузить компьютер по настройкам UEFI."),
@@ -32,6 +32,8 @@ TICKER_GAP = "   *   "
 # Номера пунктов TOOLS. Разделители рисуются перед пунктами из SEPARATED.
 TOOL_INSTALL, TOOL_IMAGES, TOOL_DISKS, TOOL_EFI, TOOL_SMART, TOOL_JOURNAL, TOOL_NETWORK, TOOL_REBOOT, TOOL_POWEROFF = range(9)
 SEPARATED = (3, 5, 7)
+CLICK = 0x110000
+BACK_KEYS = (27, 8, 127, curses.KEY_BACKSPACE)
 
 
 class Back(Exception):
@@ -98,6 +100,9 @@ class Console:
         for n, key in enumerate(("title", "bar", "accent", "good", "warn", "bright"), 1):
             color = curses.color_pair(n) if self.colors else (curses.A_REVERSE if n <= 2 else 0)
             setattr(self, key, color | (0 if n == 1 else curses.A_BOLD))
+            if hasattr(screen, "canvas"):
+                setattr(self, key, n)
+                screen.canvas.styles[n] = key
         try:
             curses.curs_set(0)
         except curses.error:
@@ -107,10 +112,15 @@ class Console:
 
     def frame(self) -> None:
         height, width = self.screen.getmaxyx()
-        self.w = min(110, width - 2)
+        self.w = width if hasattr(self.screen, "canvas") else min(110, width - 2)
         self.h = min(34, height)
         self.left = (width - self.w) // 2
         self.top = (height - self.h) // 2
+
+    def hit(self, row: int, x: int, width: int, index: int) -> None:
+        """Прямое нажатие по пункту меню не ставит лишних клавиш в очередь следующего окна."""
+        if hasattr(self.screen, "hit"):
+            self.screen.hit(row, x, width, CLICK + index)
 
     def put(self, y: int, x: int, text: str, style: int = 0, limit: int | None = None) -> None:
         room = min(self.w - x, limit if limit is not None else self.w)
@@ -124,19 +134,21 @@ class Console:
         except curses.error:
             pass  # Размер окна мог измениться между getmaxyx и выводом.
 
-    def ticker(self, y: int, x: int, text: str, style: int = 0, limit: int | None = None) -> None:
+    def ticker(self, y: int, x: int, text: str, style: int = 0, limit: int | None = None) -> str:
         """Строка, которая не помещается, бежит по кругу: сначала стоит TICKER_HOLD с, затем сдвигается на знак
         за TICKER_STEP с. Пока она бежит, экран перерисовывается чаще (ожидание клавиши - TICKER_STEP)."""
         room = min(self.w - x, limit if limit is not None else self.w)
         text = clean(text)
         if room < 1 or len(text) <= room:
             self.put(y, x, text, style, limit)
-            return
+            return text
         loop = text + TICKER_GAP
         cycle = TICKER_HOLD + len(loop) * TICKER_STEP
         shift = max(0, int((time.monotonic() % cycle - TICKER_HOLD) / TICKER_STEP)) % len(loop)
-        self.put(y, x, (loop + loop)[shift:shift + room], style, room)
+        visible = (loop + loop)[shift:shift + room]
+        self.put(y, x, visible, style, room)
         self.screen.timeout(int(TICKER_STEP * 1000))
+        return visible
 
     def line(self, row: int, text: str) -> None:
         self.put(row, 2, text, self.warn)
@@ -158,7 +170,7 @@ class Console:
                 self.net = ("", "", "", f"Сеть: {error}")
             self.next_refresh = time.monotonic() + 3
 
-    def dashboard(self, index: int) -> None:
+    def dashboard(self, index: int, preview_theme: bool = False) -> None:
         self.refresh_info()
         ip, interface, gateway, error = self.net
         wide = self.w >= 70 and self.h >= 22
@@ -168,8 +180,20 @@ class Console:
         status = agent.status
         if agent.transfer["active"]:
             status += "   " + transfer_text()
-        self.ticker(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
-                    split - 3 if wide else self.w - 4)
+        job = getattr(self, "job", None)
+        task = ""
+        if job and job["done"]:
+            _, _, done = self.job_state()
+            total = sum(item["total"] for item in job["items"]) or job["total"]
+            task = f"{size_text(done)} из {size_text(total)}" if total else "Идёт операция"
+            if job["done"] in agent.replies:
+                task = "Операция завершена"
+            status = task + "   F5  Подробнее"
+        visible = self.ticker(2, 2, status, self.warn if agent.status.startswith("Нет") else self.bright,
+                              split - 3 if wide else self.w - 4)
+        if hasattr(self.screen, "canvas"):
+            self.screen.dashboard = (index, TOOLS, visible, agent.connected.is_set(),
+                                     self.net, self.ram, self.drives, task)
         if wide:
             self.put(2, split + 3, "IPv4  " + (ip or "нет адреса"), self.good if ip and not error else self.warn)
             self.put(y, 2, "ИНСТРУМЕНТЫ", self.accent)
@@ -188,10 +212,44 @@ class Console:
             width = (split if wide else self.w) - 4
             label = f" {(i + 1) % 10}   {name}"
             self.put(row, 2, label.ljust(width), self.title if i == index else 0, width)
+            self.hit(row, 2, width, i)
         self.put(self.h - 4, 1, "─" * (self.w - 2), self.accent)
         for i, line in enumerate(textwrap.wrap(TOOLS[index][1], max(1, self.w - 4))[:2]):
             self.put(self.h - 3 + i, 2, line, self.warn if index >= TOOL_REBOOT else self.bright)
-        self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    F2  Сеть    F4  Журнал".ljust(self.w), self.bar)
+        footer = "  ↑ ↓  Выбор    Enter  Открыть    F2  Сеть    F4  Журнал"
+        if task:
+            footer += "    F5  Ход"
+        if preview_theme:
+            footer = "  ←  Пред.    →  След.    1-9, 0    Enter  Применить    Esc  Отмена"
+        elif hasattr(self.screen, "canvas"):
+            if task:
+                footer = "  ↑ ↓  Выбор    Enter    F2  Сеть    F4  Журнал    F5  Ход"
+            footer += "    F6  Тема"
+        self.put(self.h - 1, 0, footer.ljust(self.w), self.bar)
+
+    def choose_theme(self, index: int) -> None:
+        """Примерка на текущем меню. Тема действует до выхода из Recovery."""
+        from themes import THEMES
+
+        canvas = self.screen.canvas
+        original = canvas.theme
+        n = THEMES.index(original)
+        while True:
+            canvas.theme = THEMES[n]
+            self.header(f"Тема {n + 1} из {len(THEMES)}   {canvas.theme.name}")
+            self.dashboard(index, preview_theme=True)
+            key = self.screen.getch()
+            if key in BACK_KEYS:
+                canvas.theme = original
+                return
+            if key in (10, 13, curses.KEY_ENTER):
+                return
+            if key in (curses.KEY_LEFT, curses.KEY_UP, curses.KEY_PPAGE):
+                n = (n - 1) % len(THEMES)
+            elif key in (curses.KEY_RIGHT, curses.KEY_DOWN, curses.KEY_NPAGE):
+                n = (n + 1) % len(THEMES)
+            elif ord("0") <= key <= ord("9"):
+                n = (key - ord("1")) % 10
 
     def side_panel(self, y: int, x: int, tip: str) -> None:
         """Общие сведения справа: сеть, свободная память и накопители."""
@@ -340,6 +398,7 @@ class Console:
                 for i, item in enumerate(options[offset:offset + capacity], offset):
                     label = f" {i + 1:2}  {item}"
                     self.put(start + i - offset, 2, label.ljust(self.w - 4), self.title if i == index else 0, self.w - 4)
+                    self.hit(start + i - offset, 2, self.w - 4, i)
                 if options:
                     details = clean(options[index])
                     if len(options[index]) <= self.w - 9:
@@ -349,10 +408,17 @@ class Console:
                         preview(index, self.h - 2 - rows, self.w - 4)
                 else:
                     self.put(start, 2, "Нет доступных записей. Нажмите Esc.", self.warn)
-                self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    Esc  Назад    PgUp / PgDn  Страница".ljust(self.w), self.bar)
+                self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    Esc/Backspace  Назад    PgUp / PgDn".ljust(self.w), self.bar)
             key = self.screen.getch()
-            if key == 27 and not main:
+            if key in BACK_KEYS and not main:
                 return -1
+            if main and key == curses.KEY_F6 and hasattr(self.screen, "canvas"):
+                self.choose_theme(index)
+                continue
+            if CLICK <= key < CLICK + len(options):
+                index, key = key - CLICK, 10
+            if main and key == curses.KEY_F5 and getattr(self, "job", None) and self.job["done"]:
+                index, key = TOOL_IMAGES, 10
             if main and key in (curses.KEY_F2, curses.KEY_F4):
                 index = {curses.KEY_F2: TOOL_NETWORK, curses.KEY_F4: TOOL_JOURNAL}[key]
                 key = 10
@@ -387,11 +453,14 @@ class Console:
             for i, item in enumerate(options[offset:offset + capacity], offset):
                 label = f" [{'x' if marks[i] else ' '}]  {item}"
                 self.put(start + i - offset, 2, label.ljust(self.w - 4), self.title if i == index else 0, self.w - 4)
+                self.hit(start + i - offset, 2, self.w - 4, i)
             count = sum(marks)
             self.put(self.h - 2, 2, error or f"Отмечено {count} из {len(options)}", self.warn if error else self.bright)
-            self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Пробел  Отметить    Enter  Далее    Esc  Назад".ljust(self.w), self.bar)
+            self.put(self.h - 1, 0, "  Пробел  Отметить    Enter  Далее    Esc/Backspace  Назад".ljust(self.w), self.bar)
             key = self.screen.getch()
-            if key == 27:
+            if CLICK <= key < CLICK + len(options):
+                index, key = key - CLICK, 32
+            if key in BACK_KEYS:
                 return None
             if key in (10, 13, curses.KEY_ENTER):
                 if any(marks):
@@ -441,6 +510,7 @@ class Console:
                     label, style = f"  {branch} [{mark}]  {item['text']}", 0
                 width = self.w - 4
                 self.put(top + position - offset, 2, label.ljust(width), self.title if position == index else style, width)
+                self.hit(top + position - offset, 2, width, position)
             g, i = rows[index]
             note = error
             if not note and i >= 0 and not groups[g][1][i]["enabled"]:
@@ -448,9 +518,12 @@ class Console:
             if not note:
                 note = total(marked) if total else f"Отмечено: {len(marked)}"
             self.put(self.h - 2, 2, note, self.warn if error or note.startswith("Недоступно") else self.bright)
-            self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Пробел  Отметить    Enter  Далее    Esc  Назад".ljust(self.w), self.bar)
+            self.put(self.h - 1, 0, "  Пробел  Отметить    Enter  Далее    Esc/Backspace  Назад".ljust(self.w), self.bar)
             key = self.screen.getch()
-            if key == 27:
+            if CLICK <= key < CLICK + len(rows):
+                index, key = key - CLICK, 32
+                g, i = rows[index]
+            if key in BACK_KEYS:
                 return None
             if key in (10, 13, curses.KEY_ENTER):
                 if marked:
@@ -473,7 +546,7 @@ class Console:
                 index = min(len(rows) - 1, max(0, index + (capacity if key == curses.KEY_NPAGE else -capacity)))
 
     def dialog(self, title: str, lines: list[str] | tuple[str, ...], buttons: tuple[str, ...] = ("OK",),
-               default: int = 0, section: str = "") -> int:
+               default: int = 0, section: str = "", pinned: str = "", preview: Any = None) -> int:
         """Сообщение с кнопками внизу: текст не выбирается, ← → (↑ ↓, Tab) выбирают кнопку, Enter нажимает её.
 
         Esc - ответ -1. Длинный текст листается PgUp / PgDn, строки «Внимание...» выделены."""
@@ -490,6 +563,17 @@ class Console:
                 style = self.warn if str(line).startswith("Внимание") else 0
                 body += [(part, style) for part in textwrap.wrap(str(line), max(1, self.w - 6))] or [("", 0)]
             top = 3 + len(head)
+            if pinned:
+                summary = textwrap.wrap(clean(pinned), max(1, self.w - 5))
+                if len(summary) > 3:
+                    summary = [summary[0], summary[1], "Полный список изменений ниже"]
+                for part in summary:
+                    self.put(top, 2, part, self.warn)
+                    top += 1
+                top += 1
+            if preview and self.h - top >= 14:
+                preview(top, self.w - 4)
+                top += 3
             capacity = max(1, self.h - top - 5)
             offset = min(offset, max(0, len(body) - capacity))
             for i, (line, style) in enumerate(body[offset:offset + capacity]):
@@ -501,10 +585,13 @@ class Console:
             for i, text in enumerate(buttons):
                 label = f"[ {text} ]"
                 self.put(self.h - 3, x, label, self.title if i == index else self.bright)
+                self.hit(self.h - 3, x, len(label), i)
                 x += len(label) + 3
-            self.put(self.h - 1, 0, "  ← →  Кнопка    Enter  Выбрать    Esc  Назад".ljust(self.w), self.bar)
+            self.put(self.h - 1, 0, "  ← →  Кнопка    Enter  Выбрать    Esc/Backspace  Назад".ljust(self.w), self.bar)
             key = self.screen.getch()
-            if key == 27:
+            if CLICK <= key < CLICK + len(buttons):
+                return key - CLICK
+            if key in BACK_KEYS:
                 return -1
             if key in (10, 13, curses.KEY_ENTER):
                 return index

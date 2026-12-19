@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import os
 import secrets
+import time
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 from console import Back, Console
 import remote_clone as host
@@ -17,6 +19,33 @@ FILESYSTEMS = ("ext4", "xfs", "btrfs", "vfat", "swap")
 # Разделы, на которых консоль ищет файл ISO: их должен читать и initramfs установщика МОС.
 ISO_FILE_FS = ("vfat", "ext2", "ext3", "ext4", "xfs", "btrfs")
 BROWSE_ROOT = Path("/run/dno-browse")
+EXPORT_ROOT = Path("/run/dno-export")
+
+
+def usb_target(node: dict[str, Any]) -> bool:
+    """Запись только на отдельный раздел USB, вне системного ESP."""
+    if node.get("type") != "part" or node.get("ro") or node.get("fstype") not in ("vfat", "exfat", "ext4"):
+        return False
+    if node.get("parttype", "").lower() in ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef"):
+        return False
+    path = (Path("/sys/class/block") / Path(node["path"]).name).resolve()
+    return any(s.startswith("usb") and s[3:].isdigit() for s in path.parts)
+
+
+def copy_new(source: BinaryIO, target: Path, size: int) -> None:
+    """Не перезаписываем существующие файлы даже при совпадении имён без учёта регистра."""
+    with target.open("xb") as output:
+        try:
+            written = 0
+            while chunk := source.read(1024 * 1024):
+                written += output.write(chunk)
+            if written != size:
+                raise OSError("Не удалось прочитать файл полностью")
+            output.flush()
+            os.fsync(output.fileno())
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
 
 
 def part_text(part: dict[str, Any]) -> str:
@@ -51,7 +80,13 @@ class DiskMenu(Console):
         disk = disks[i]
         parts = disk["partitions"]
         options = [part_text(p) for p in parts]
-        j = self.choose(disk["path"], options + ["Создать раздел", "Новая таблица GPT (удалит разделы)"])
+
+        def preview(index: int, row: int, width: int) -> None:
+            marks = {parts[index]["start"]: ">>"} if index < len(parts) else {}
+            self.disk_map(row, width, disk, marks)
+
+        j = self.choose(disk["path"], options + ["Создать раздел", "Новая таблица GPT (удалит разделы)"],
+                        preview=preview, preview_rows=2)
         if j < 0:
             return
         op: dict[str, Any]
@@ -137,10 +172,30 @@ class DiskMenu(Console):
         self.screen.erase()
         self.line(1, "Копирование. Не выключайте питание.")
         self.screen.refresh()
+        started = time.monotonic()
+        last = 0.0
+
+        def progress(done: int, total: int) -> None:
+            nonlocal last
+            now = time.monotonic()
+            if now - last < 0.5 and done < total:
+                return
+            last = now
+            percent = min(100, done * 100 // max(total, 1))
+            width = self.w - 12
+            count = width * percent // 100
+            speed = int(done / max(0.1, now - started))
+            self.header("Копирование раздела")
+            self.put(2, 2, f"{src['path']}  ->  {dst['path']}", self.bright)
+            self.put(4, 2, "[" + "#" * count + "." * (width-count) + f"] {percent:3}%", self.good)
+            self.put(6, 2, f"{model.size_text(done)} из {model.size_text(total)}   {model.size_text(speed)}/с")
+            self.line(8, "Не выключайте питание." if done < total else "Завершение записи. Не выключайте питание.")
+            self.screen.refresh()
+
         with open(src["path"], "rb", buffering=0) as source:
             reply = host.receive_image(dict(op=secrets.token_hex(8), device=dst["path"], size=src["size"],
                                             keep_uuid=dst["uuid"] if src["fstype"] == dst["fstype"] else ""),
-                                       source.fileno())
+                                       source.fileno(), progress=progress)
         notes = list(reply.get("warnings", []))
         if src["uuid"] and host.blkid(dst["path"]).get("uuid") == src["uuid"]:
             notes.append("UUID совпадают. Отключите копию перед загрузкой ОС.")
@@ -154,10 +209,58 @@ class DiskMenu(Console):
 
     # ------------------------------------------------------------------ выбор из списков
 
-    def browse(self, device: str, suffix: str) -> str:
+    def export_usb(self, source: BinaryIO, filename: str, size: int, parent: str = "") -> None:
+        """Получатель выбирается явно и проверяется повторно перед подключением."""
+        boot = (self.profile.get("esp") or {}).get("device")
+        targets = [n for n in host.lsblk_nodes() if usb_target(n) and n["parent"] != parent
+                   and n["path"] != boot and not host.device_busy(n["path"])]
+        if not targets:
+            raise ValueError("Подключите USB-накопитель со свободным для подключения разделом FAT, exFAT или ext4")
+        k = self.choose("На какой раздел USB скопировать файл?", [part_text(n) for n in targets])
+        if k < 0:
+            return
+        node = targets[k]
+        device = node["path"]
+        if self.dialog("Скопировать файл на USB?", [f"Файл: {filename}", f"Размер: {model.size_text(size)}",
+                       f"Куда: {device}, в корневую папку", "Существующие файлы не заменяются."],
+                       ("Отмена", "Скопировать")) != 1:
+            return
+        if (not filename or Path(filename).name != filename or filename in (".", "..")
+                or node not in host.lsblk_nodes() or not usb_target(node) or host.device_busy(device)):
+            raise ValueError("USB-накопитель изменился или занят")
+        self.header("Копирование на USB")
+        self.line(3, "Идёт запись. Не извлекайте накопитель.")
+        self.screen.refresh()
+        EXPORT_ROOT.mkdir(exist_ok=True)
+        host.run(["mount", "-t", node["fstype"], "-o", "rw,nosuid,nodev,noexec", device, str(EXPORT_ROOT)])
+        try:
+            try:
+                copy_new(source, EXPORT_ROOT / filename, size)
+            except FileExistsError:
+                raise ValueError("Файл с таким именем уже есть на USB. Он остался без изменений.") from None
+        finally:
+            host.run(["umount", str(EXPORT_ROOT)])
+        self.dialog("Файл записан", [f"{device}:/{filename}", model.size_text(size)])
+
+    def export_report(self, lines: list[str]) -> None:
+        """Передаём только показанную сводку без профиля и ключей."""
+        data = ("\n".join(lines) + "\n").encode("utf-8")
+        self.export_usb(io.BytesIO(data), time.strftime("recovery-%Y%m%d-%H%M%S.txt"), len(data))
+
+    def rescue_file(self) -> None:
+        nodes = [n for n in host.lsblk_nodes() if n["type"] == "part" and
+                 n["fstype"] in (*ISO_FILE_FS, "exfat", "ntfs", "xfs") and not host.device_busy(n["path"])]
+        k = self.choose("Выберите раздел для чтения", [part_text(n) for n in nodes])
+        if k >= 0:
+            self.browse(nodes[k]["path"], "", nodes[k])
+
+    def browse(self, device: str, suffix: str, export: dict[str, Any] | None = None) -> str:
         """Папки раздела (только чтение) и файлы с расширением suffix. Esc - на уровень выше."""
         BROWSE_ROOT.mkdir(exist_ok=True)
-        host.run(["mount", "-o", "ro,nosuid,nodev,noexec", device, str(BROWSE_ROOT)])
+        fs = (export or {}).get("fstype", "")
+        options_ro = {"btrfs": "ro,nologreplay", "ntfs": "ro,norecover"}.get(fs, host.ro_mount_options(fs))
+        driver = ["-t", "ntfs3"] if fs == "ntfs" else []
+        host.run(["mount", *driver, "-o", options_ro + ",nosuid,nodev,noexec", device, str(BROWSE_ROOT)])
         try:
             rel = PurePosixPath()
             while True:
@@ -165,7 +268,7 @@ class DiskMenu(Console):
                     entries = sorted(os.scandir(BROWSE_ROOT / rel), key=lambda e: e.name.lower())
                 except OSError as error:
                     raise ValueError(f"Папка не читается: {error}") from error
-                dirs = [e.name for e in entries if not e.name.startswith(".") and e.is_dir(follow_symlinks=False)]
+                dirs = [e.name for e in entries if (export or not e.name.startswith(".")) and e.is_dir(follow_symlinks=False)]
                 files = [e for e in entries if e.name.lower().endswith(suffix) and e.is_file(follow_symlinks=False)]
                 up = [".. (на уровень выше)"] if rel.parts else []
                 options = up + [name + "/" for name in dirs] + [
@@ -181,7 +284,12 @@ class DiskMenu(Console):
                 if i < len(dirs):
                     rel = rel / dirs[i]
                     continue
-                return (rel / files[i - len(dirs)].name).as_posix()
+                entry = files[i - len(dirs)]
+                if export:
+                    with open(entry.path, "rb") as source:
+                        self.export_usb(source, entry.name, os.fstat(source.fileno()).st_size, export["parent"])
+                    continue
+                return (rel / entry.name).as_posix()
         finally:
             host.run(["umount", str(BROWSE_ROOT)], check=False)
 
@@ -203,5 +311,3 @@ class DiskMenu(Console):
             return media[i]["path"], ""
         device = parts[i - len(media)]["path"]
         return device, self.browse(device, ".iso")
-
-    

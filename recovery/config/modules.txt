@@ -12,6 +12,7 @@ usb_storage
 uas
 usbhid
 hid_generic
+psmouse
 vfat
 nls_cp437
 nls_iso8859_1

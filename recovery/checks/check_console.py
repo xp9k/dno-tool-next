@@ -1,6 +1,8 @@
 """Проверка меню в собранном initramfs без записи на блочные устройства."""
 
 import curses
+import io
+import json
 from unittest.mock import patch
 
 import menu
@@ -8,6 +10,8 @@ import boot_menu
 import disk_menu
 import image_menu
 from console import Back, TOOLS
+import screen as rfb
+from diagnostics import smart_summary
 
 
 class Screen:
@@ -62,6 +66,26 @@ for w, h in ((60, 20), (72, 22), (80, 25), (106, 33), (160, 50)):
 
 for key, index in ((curses.KEY_F2, 6), (curses.KEY_F4, 5)):
     assert console(80, 25, [key]).choose("Меню", list(TOOLS), True) == index
+
+for back in (8, 127, curses.KEY_BACKSPACE, rfb.SPECIAL[0xff08][0]):
+    assert console(80, 25, [back]).choose("Меню", ["Пункт"]) == -1
+    assert console(80, 25, [back]).dialog("Проверка", ["Текст"], ("Нет", "Да")) == -1
+    assert console(80, 25, [back]).checklist("Меню", ["Пункт"], [True]) is None
+    assert console(80, 25, [back]).tree_checklist("Меню", [("Диск", [])]) is None
+    assert console(80, 25, ["a", "b", chr(back) if back < 256 else back, "\n"]).ask("Имя") == "a"
+    esp = dict(device="/dev/sda1", files=[dict(path=r"\EFI\test\a.efi"), dict(path=r"\EFI\b.efi")])
+    assert console(80, 25, [10, curses.KEY_DOWN, 10, back, curses.KEY_UP, 10]).browse_esp(esp) == r"\EFI\b.efi"
+    try:
+        console(80, 25, [back]).browse_esp(esp)
+        raise AssertionError("Backspace в корне EFI")
+    except Back:
+        pass
+
+for w, h in ((60, 20), (80, 25)):
+    ui = console(w, h, [curses.KEY_NPAGE, 10])
+    summary = image_menu.restore_summary(["replace:/dev/sda1", "merge:/dev/sda2", "free:/dev/sdb:1"])
+    assert ui.dialog("Восстановить?", ["Данные"] * 50, ("Отмена", "Да"), pinned=summary) == 0
+    assert "Будут стёрты: /dev/sda1" in "\n".join(ui.screen.rows)
 
 ui = console(80, 25, ["\x1b"])
 try:
@@ -129,10 +153,26 @@ from pathlib import Path
 
 with tempfile.TemporaryDirectory() as top, patch.object(menu.host, "run"):
     root = Path(top)
+    target = root / "report.txt"
+    disk_menu.copy_new(io.BytesIO(b"abc"), target, 3)
+    try:
+        disk_menu.copy_new(io.BytesIO(b"new"), target, 3)
+        raise AssertionError("Существующий файл заменён")
+    except FileExistsError:
+        assert target.read_bytes() == b"abc"
+    partial = root / "partial"
+    try:
+        disk_menu.copy_new(io.BytesIO(b"x"), partial, 3)
+        raise AssertionError("Не обнаружена неполная запись")
+    except OSError:
+        assert not partial.exists()
     (root / "iso" / "sub").mkdir(parents=True)
     (root / "iso" / "mos.iso").write_bytes(b"0" * 4096)
     (root / "readme.txt").write_text("x")
     with patch.object(disk_menu, "BROWSE_ROOT", root):
+        for back in (8, 127, curses.KEY_BACKSPACE):
+            ui = console(80, 25, [10, curses.KEY_DOWN, 10, back, curses.KEY_UP, 10])
+            assert ui.browse("/dev/sdb1", ".iso") == "iso/mos.iso"
         ui = console(80, 25, [10, 10, 10, curses.KEY_DOWN, curses.KEY_DOWN, 10])
         assert ui.browse("/dev/sdb1", ".iso") == "iso/mos.iso"
         try:
@@ -144,6 +184,20 @@ with tempfile.TemporaryDirectory() as top, patch.object(menu.host, "run"):
 nodes = [dict(path="/dev/sr0", type="rom", fstype="iso9660", label="MOS", size=4 << 30),
          dict(path="/dev/sdb1", type="part", fstype="vfat", label="USB", size=32 << 30),
          dict(path="/dev/sdb2", type="part", fstype="ntfs", label="WIN", size=32 << 30)]
+assert "неизвестно" in smart_summary("", 2)[0]
+assert "проблеме" in smart_summary('{"smart_status":{"passed":false}}', 8)[0]
+summary = smart_summary(json.dumps(dict(smart_status=dict(passed=True), temperature=dict(current=42),
+                                        nvme_smart_health_information_log=dict(percentage_used=0))), 0)
+assert "Температура: 42 °C" in summary and "Израсходовано ресурса NVMe: 0%" in summary
+with tempfile.TemporaryDirectory() as top, patch.object(disk_menu, "EXPORT_ROOT", Path(top)), \
+        patch.object(menu.host, "lsblk_nodes", return_value=[dict(nodes[1], parent="/dev/sdb")]), \
+        patch.object(menu.host, "device_busy", return_value=""), patch.object(disk_menu, "usb_target", return_value=True), \
+        patch.object(menu.host, "run") as run:
+    console(80, 25, [10, 10]).export_usb(io.BytesIO(b"data"), "test.txt", 4)
+    assert not run.called
+    console(80, 25, [10, curses.KEY_RIGHT, 10, 10]).export_usb(io.BytesIO(b"data"), "test.txt", 4)
+    assert (Path(top) / "test.txt").read_bytes() == b"data"
+    assert [call.args[0][0] for call in run.call_args_list] == ["mount", "umount"]
 with patch.object(menu.host, "lsblk_nodes", return_value=nodes), \
         patch.object(menu.host, "device_busy", return_value=""):
     assert console(80, 25, [10]).iso_source() == ("/dev/sr0", "")

@@ -7,6 +7,7 @@
 
 Виды запросов:
 - catalog - образы хранилища (core/hosts/clone/store.py), образы этого хоста первыми;
+- verify {image} - сверка контрольных сумм потоков на сервере до восстановления;
 - plan {image, keys, choices?} - варианты переноса отмеченных разделов образа на этот хост (план
   клонирования с одной целью по свежему анализу разметки): строка `rows` на раздел, у каждой свои
   варианты; `choices` {раздел: выбор} закрепляет выбор оператора, остальные разделы план раскладывает сам;
@@ -43,13 +44,13 @@ from typing import Any
 
 from core.context import CtxThread
 from core.errors import Busy, CoreError, Invalid
-from core.hosts.clone import plan as planner
+from core.hosts.clone import images, plan as planner
 from core.hosts.clone.remote import RemoteError
 from protocol.recovery import IMAGE_MODE
 
 log = logging.getLogger(__name__)
 
-KINDS = ("catalog", "plan", "restore", "save", "iso_catalog", "install", "job_restore")
+KINDS = ("catalog", "plan", "restore", "save", "iso_catalog", "install", "job_restore", "verify")
 # Запросы без хранилища образов .dnoimg и клонирования.
 ISO_KINDS = ("iso_catalog", "install")
 CATALOG_MAX = 300
@@ -74,6 +75,7 @@ class ConsoleRequests:
         self._lock = threading.Lock()
         self._seen: dict[str, str] = {}
         self._restoring: set[str] = set()
+        self._checks = threading.BoundedSemaphore(2)
 
     def busy(self, iid: str) -> bool:
         with self._lock:
@@ -82,12 +84,17 @@ class ConsoleRequests:
     def handle(self, session: Any, status: dict[str, Any]) -> None:
         """Вызывается наблюдением сеанса после каждого agent-status."""
         request = status.get("request")
+        if not request:
+            with self._lock:
+                if self._seen.get(session.iid, "").startswith("verify:"):
+                    self._seen.pop(session.iid, None)
         if not isinstance(request, dict) or not isinstance(request.get("id"), str) or not request["id"]:
             return
         with self._lock:
-            if self._seen.get(session.iid) == request["id"]:
+            token = ("verify:" if request.get("kind") == "verify" else "") + request["id"]
+            if self._seen.get(session.iid) == token:
                 return
-            self._seen[session.iid] = request["id"]
+            self._seen[session.iid] = token
         reply: dict[str, Any] = {"id": request["id"]}
         try:
             kind = request.get("kind")
@@ -99,12 +106,59 @@ class ConsoleRequests:
                 # Запуск занимает канал Recovery надолго: ответ уходит до запуска.
                 self._install(session, request)
                 return
+            if kind == "verify":
+                if not self._checks.acquire(blocking=False):
+                    raise Busy("Сервер уже проверяет образы. Повторите позже.")
+                try:
+                    CtxThread(target=self._verify, args=(session, request, token),
+                              name="recovery-verify", daemon=True).start()
+                except Exception:
+                    self._checks.release()
+                    raise
+                return
             reply.update({"catalog": self._catalog, "plan": self._plan, "restore": self._restore, "save": self._save,
                           "iso_catalog": self._iso_catalog, "job_restore": self._job_restore}[kind](session, request))
         except Exception as error:  # noqa: BLE001 - ошибка уходит в консоль хоста
             if not isinstance(error, (CoreError, RemoteError, ValueError)):
                 log.exception("Запрос консоли Recovery")
             reply["error"] = _message(error)
+        self.reply(session, reply)
+
+    def _verify(self, session: Any, request: dict[str, Any], token: str) -> None:
+        """Читаем по частям, не задерживая опрос Recovery. Отмена снимает запрос из agent-status."""
+        reply = {"id": request["id"]}
+        try:
+            file = self._service.image_store.resolve(request.get("image"))
+            path, data, members = images.read_manifest(str(file), None)
+            count = total = 0
+            for disk in data["disks"]:
+                for part in disk["partitions"]:
+                    stream = part.get("stream")
+                    if not stream:
+                        continue
+                    if not stream.get("sha256"):
+                        raise Invalid("В описании раздела нет контрольной суммы")
+                    name = stream["file"]
+                    source = images.FileSource(path, None, name, *members[name], stream["sha256"])
+                    try:
+                        source.start()
+                        while source.read(images.READ):
+                            with self._lock:
+                                if session.link.closed or self._seen.get(session.iid) != token:
+                                    return
+                        if source.failure:
+                            raise Invalid(source.failure)
+                        total += source.done
+                        count += 1
+                    finally:
+                        source.close()
+            if not count:
+                raise Invalid("Нет потоков разделов для проверки")
+            reply.update(count=count, total=total)
+        except Exception as error:
+            reply["error"] = _message(error)
+        finally:
+            self._checks.release()
         self.reply(session, reply)
 
     def reply(self, session: Any, reply: dict[str, Any]) -> None:

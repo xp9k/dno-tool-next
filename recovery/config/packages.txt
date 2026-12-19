@@ -8,6 +8,8 @@ systemd-boot-efi
 systemd
 udev
 python3
+python3-pil
+fonts-dejavu-core
 openssh-server
 busybox-static
 iproute2

@@ -8,7 +8,7 @@ from typing import Any
 
 import agent
 import remote_clone as host
-from console import Back, Console
+from console import BACK_KEYS, Back, Console
 from core.hosts.partitions import model
 
 
@@ -100,6 +100,22 @@ def restore_effect(choice: str) -> str:
     return "Внимание: всё содержимое раздела назначения будет удалено и заменено содержимым образа."
 
 
+def restore_summary(choices: list[str]) -> str:
+    """Неизменяемая часть экрана, всегда видимая над прокручиваемым планом."""
+    replace, merge, create = [], [], []
+    for choice in choices:
+        kind, _, target = choice.partition(":")
+        if kind == "free":
+            create.append(target.rpartition(":")[0])
+        elif kind == "merge":
+            merge.append(target)
+        else:
+            replace.append(target or choice)
+    return "  ".join(label + ", ".join(items) for label, items in (
+        ("Будут стёрты: ", replace), ("Запись поверх файлов: ", merge),
+        ("Новые разделы на ", create)) if items)
+
+
 def short_device(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 
@@ -170,13 +186,15 @@ class ImageMenu(Console):
         """Схема диска в три строки: название, разделы в масштабе и подписи отмеченных мест.
 
         marks: начало раздела или свободной области -> знак, которым отмечено это место."""
-        parts = [dict(start=p["start"], size=p["size"], name=short_device(p.get("path") or ""))
+        parts = [dict(start=p["start"], size=p["size"], name=short_device(p.get("path") or ""), fs=p.get("fstype"))
                  for p in disk.get("partitions") or [] if not p.get("extended")]
         parts += [dict(start=r["start"], size=r["size"], name="свободно", free=True) for r in disk.get("free") or []]
         parts.sort(key=lambda p: p["start"])
         if not parts:
             return
-        self.put(row, 2, f"Диск {disk.get('path')}  {model.size_text(disk.get('size') or 0)}  "
+        serial = str(disk.get("serial") or "")
+        identity = f"  S/N ...{serial[-6:]}" if serial else ""
+        self.put(row, 2, f"Диск {disk.get('path')}  {model.size_text(disk.get('size') or 0)}{identity}  "
                          f"{disk.get('model') or ''}", self.accent)
         room = width - len(parts) - 1
         total = sum(p["size"] for p in parts) or 1
@@ -194,10 +212,32 @@ class ImageMenu(Console):
         x += 1
         for part, cells, text in zip(parts, widths, texts):
             fill = "·" if part.get("free") else " "
-            self.put(row + 1, x, text[:cells].center(cells, fill), self.title if part["start"] in marks else 0, cells)
+            marked = part["start"] in marks
+            style = self.title if marked else 0
+            if hasattr(self.screen, "canvas"):
+                fs = "selected" if marked else "free" if part.get("free") else part.get("fs") or ""
+                style = 10 + x
+                self.screen.canvas.styles[style] = "part:" + fs
+                if fs and fs not in ("selected", "free") and len(text)+len(fs)+2 <= cells:
+                    text += "  " + fs
+            self.put(row + 1, x, text[:cells].center(cells, fill), style, cells)
             x += cells
             self.put(row + 1, x, "│", self.accent)
             x += 1
+
+    def confirm_map(self, choices: list[str], disks: list[dict[str, Any]]) -> Any:
+        """Для плана на одном диске показываем все отмеченные места прямо над подробностями."""
+        disk = None
+        marks = {}
+        for n, value in enumerate(choices, 1):
+            target, place = target_part(value, disks)
+            if not target or not place or "start" not in place or (disk and target is not disk):
+                return None
+            disk = target
+            marks[place["start"]] = str(n)
+        if not disk:
+            return None
+        return lambda row, width: self.disk_map(row, width, disk, marks)
 
     def map_preview(self, choice: str, disks: list[dict[str, Any]], others: dict[str, str] | None = None) -> Any:
         """preview для choose: схема диска с местом choice; others - остальные места плана и их номера."""
@@ -230,11 +270,13 @@ class ImageMenu(Console):
         pressed = []
 
         def cancel() -> bool:
-            if self.screen.getch() == 27:
+            if self.screen.getch() in BACK_KEYS:
                 pressed.append(True)
             return bool(pressed)
 
         try:
+            if kind == "verify":
+                return agent.ask_core(kind, data, timeout=7200, cancel=cancel)
             return agent.ask_core(kind, data, cancel=cancel)
         except ValueError:
             if pressed:
@@ -338,7 +380,7 @@ class ImageMenu(Console):
                 row += 1
             self.put(self.h - 1, 0, "  Esc  В меню (установка продолжится)".ljust(self.w), self.bar)
             self.screen.refresh()
-            if self.screen.getch() == 27:
+            if self.screen.getch() in BACK_KEYS:
                 return
             if identifier:
                 try:
@@ -351,20 +393,42 @@ class ImageMenu(Console):
     def images(self) -> None:
         n = self.choose("Образы и копирование", ["Восстановить из образа на сервере",
                                                  "Сохранить диски или разделы в образ на сервер",
-                                                 "Поблочная копия раздела на другой диск"])
-        if n in (0, 1):
+                                                 "Поблочная копия раздела на другой диск",
+                                                 "Проверить целостность образа на сервере",
+                                                 "Скопировать файл с раздела на USB"])
+        if n in (0, 1, 3):
             agent.console = True
             try:
-                self.restore() if n == 0 else self.save()
+                if n == 3:
+                    self.verify_image()
+                elif n == 0:
+                    self.restore()
+                else:
+                    self.save()
             finally:
                 agent.console = False
-        elif n == 2:
+        elif n in (2, 4):
             if not agent.lock.acquire(blocking=False):
                 raise ValueError("Диск занят")
             try:
-                self.clone()
+                if n == 4:
+                    self.rescue_file()
+                else:
+                    self.clone()
             finally:
                 agent.lock.release()
+
+    def verify_image(self) -> None:
+        """Отдельная проверка перед выбором назначения. Хост не получает содержимое архива."""
+        section = "Проверка образа"
+        items = self.core(section, "Запрос списка образов...", "catalog").get("items") or []
+        index = self.choose("Выберите образ для проверки SHA-256", [image_text(it) for it in items], section=section)
+        if index < 0:
+            return
+        item = items[index]
+        result = self.core(section, "Сервер проверяет контрольные суммы всех разделов...", "verify", image=item["image"])
+        self.dialog("Контрольные суммы совпадают", [item["name"], f"Проверено потоков: {result['count']}",
+                                                    f"Объём: {model.size_text(result['total'])}"], section=section)
 
     # ------------------------------------------------------------------ сохранение
 
@@ -616,7 +680,8 @@ class ImageMenu(Console):
         lines += [f"Внимание: {w}" for w in info.get("warnings") or []]
         lines += ["", "Не выключайте компьютер и не отключайте сеть до конца восстановления."]
         return self.dialog("Шаг 4 из 4. Проверьте и подтвердите восстановление диска", lines, ("Отмена", "Восстановить"),
-                           section="Восстановление из образа") == 1
+                           section="Восстановление из образа",
+                           pinned=f"Будут удалены все разделы диска {target['path']}") == 1
 
     def pick_choice(self, what: str, choices: list[dict[str, Any]], recommended: str, section: str,
                     disks: list[dict[str, Any]], others: dict[str, str] | None = None) -> dict[str, Any] | None:
@@ -680,7 +745,8 @@ class ImageMenu(Console):
         lines += [f"Внимание: {w}" for w in plan.get("warnings") or []]
         lines += ["", "Не выключайте компьютер и не отключайте сеть до конца восстановления."]
         if self.dialog("Шаг 4 из 4. Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
-                       section=section) != 1:
+                       section=section, pinned=restore_summary([choice["value"]]),
+                       preview=self.confirm_map([choice["value"]], disks)) != 1:
             return False
         target = target_text(dict(choice=choice["value"], choices=choices), disks)
         self.start_job("restore", section, [dict(key=part["key"], title=f"{what_short(part)}  ->  {target}",
@@ -791,8 +857,9 @@ class ImageMenu(Console):
                   "UUID разделов могут смениться: /etc/fstab и настройки загрузчика установленной системы будут "
                   "исправлены под новые UUID.",
                   "", "Не выключайте компьютер и не отключайте сеть до конца восстановления."]
+        choices = [r["choice"] for r in rows]
         return self.dialog("Шаг 4 из 4. Проверьте и подтвердите восстановление", lines, ("Отмена", "Восстановить"),
-                           section=section) == 1
+                           section=section, pinned=restore_summary(choices), preview=self.confirm_map(choices, disks)) == 1
 
     # ------------------------------------------------------------------ ход
 
@@ -886,7 +953,7 @@ class ImageMenu(Console):
             self.put(self.h - 1, 0, "  Esc  В меню (операция продолжится, вернуться - «Образы и копирование»)"
                      .ljust(self.w), self.bar)
             self.screen.refresh()
-            if self.screen.getch() == 27:
+            if self.screen.getch() in BACK_KEYS:
                 return
         self.job = None
         notes = [f"Внимание: {w}" for w in result.get("warnings") or []]

@@ -7,14 +7,17 @@ import os
 import secrets
 import subprocess
 import threading
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import agent
+import diagnostics
 import job_runner
 from boot_menu import BootMenu
 from image_menu import ImageMenu
 from disk_menu import DiskMenu
-from console import (Back, TOOLS, TOOL_DISKS, TOOL_EFI, TOOL_IMAGES, TOOL_INSTALL, TOOL_JOURNAL, TOOL_NETWORK,
+from console import (Back, TOOLS, TOOL_DISKS, TOOL_EFI, TOOL_IMAGES, TOOL_INSTALL, TOOL_JOURNAL, TOOL_NETWORK, network_info,
                      TOOL_POWEROFF, TOOL_SMART)
 from profile_efi import start_session_log
 import remote_clone as host
@@ -79,14 +82,40 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
 
     def diagnostics(self) -> None:
         disks = [n["path"] for n in host.lsblk_nodes() if n["type"] == "disk"]
-        i = self.choose("Диагностика SMART", disks)
-        if i >= 0:
-            result = host.run(["smartctl", "-a", disks[i]], check=False)
-            self.choose(disks[i], (result.stdout + result.stderr).splitlines())
+        i = self.choose("Диагностика", [f"SMART   {disk}" for disk in disks] + ["Оборудование", "Сеть и сервер"])
+        if i < 0:
+            return
+        if i == len(disks):
+            self.refresh_info()
+            lines = [*diagnostics.equipment(), "ОЗУ свободно: " + self.ram, *self.drives]
+            if self.dialog("Оборудование", lines, ("Назад", "Сохранить на USB")) == 1:
+                self.export_report(lines)
+        elif i > len(disks):
+            self.network_report()
+        else:
+            result = host.run(["smartctl", "-a", "-j", disks[i]], timeout=30, check=False)
+            lines = diagnostics.smart_summary(result.stdout, result.returncode)
+            action = self.dialog("SMART   " + disks[i], lines, ("Назад", "Полный отчёт", "Сводка на USB"))
+            if action == 2:
+                self.export_report([disks[i], *lines])
+            elif action == 1:
+                result = host.run(["smartctl", "-a", disks[i]], timeout=30, check=False)
+                self.dialog(disks[i], (result.stdout + result.stderr).splitlines())
+
+    def network_report(self) -> None:
+        self.header("Диагностика сети")
+        self.put(2, 2, "Проверка адреса, шлюза и маршрута...", self.accent)
+        self.screen.refresh()
+        lines = diagnostics.connection(network_info(), self.profile.get("peer", ""), agent.status)
+        if self.dialog("Сеть и сервер", lines, ("Назад", "Сохранить на USB")) == 1:
+            self.export_report(lines)
 
     def configure(self) -> None:
         cards = list(agent.interfaces().items())
-        index = self.choose("Ethernet", [f"{dev}  {mac}" for mac, dev in cards])
+        index = self.choose("Ethernet", [f"{dev}  {mac}" for mac, dev in cards] + ["Диагностика сети и сервера"])
+        if index == len(cards):
+            self.network_report()
+            return
         if index < 0:
             return
         cfg = {}
@@ -205,7 +234,18 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         except Exception as error:  # noqa: BLE001 - без признаков ядро сопоставит хост по адресу
             agent.record(f"Признаки машины: {error}")
 
+    def startup(self, step: int, detail: str = "") -> None:
+        """Показывает фактический этап до блокирующего вызова."""
+        self.header("Подготовка системы")
+        for i, label in enumerate(("Обнаружение устройств", "Чтение профиля Recovery",
+                                   "Настройка сети", "Запуск служб")):
+            mark = "[+]" if i < step else "[>]" if i == step else "[ ]"
+            self.put(4 + 2*i, 4, f"{mark}  {label}", self.good if i < step else self.accent if i == step else 0)
+        self.put(13, 4, detail, self.bright)
+        self.screen.refresh()
+
     def run(self) -> None:
+        self.startup(1)
         if agent.clock_warning():
             agent.record(agent.clock_warning())
         try:
@@ -216,9 +256,11 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                 if net:
                     try:
                         dev = agent.interfaces()[net["mac"]]
+                        self.startup(2, dev + ("   Получение адреса по DHCP..." if net.get("dhcp") else "   IPv4"))
                         agent.network(dev, net)
                     except Exception as error:
                         agent.record("Сеть: " + str(error))
+                self.startup(3)
                 host.write_json(host.AGENT_CONFIG, {"method": "recovery", "root": cfg.get("root", {})})
                 agent.profile = cfg
                 agent.mode = cfg.get("boot") or "manual"
@@ -293,8 +335,24 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                 self.dialog("Ошибка", str(error).splitlines() or ["Ошибка"])
 
 
+def main(tty: Any) -> None:
+    """Выбор экрана до запуска агента. При отказе графики не повторяем задание или вход."""
+    with ExitStack() as stack:
+        display = tty
+        if "dno.text" not in host.read_text("/proc/cmdline").split() and not Path("/run/dno-text").exists():
+            try:
+                from display import Display
+                display = Display(tty, stack)
+                serial(f"DNO graphics {display.fb.width}x{display.fb.height}")
+            except Exception as error:
+                stack.close()
+                serial(f"DNO text: {error}")
+                agent.record(f"Текстовый режим: {error}")
+        Menu(display).run()
+
+
 if __name__ == "__main__":
     host.write_json(host.AGENT_MARK, dict(method="recovery", op=secrets.token_hex(8)))
     host.write_json(host.AGENT_CONFIG, dict(method="recovery"))
     host.step_mark = agent.step_record
-    curses.wrapper(lambda screen: Menu(screen).run())
+    curses.wrapper(main)

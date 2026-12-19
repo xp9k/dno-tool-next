@@ -150,7 +150,7 @@ class OpError(Exception):
 # --- Общие помощники ------------------------------------------------------------------------
 
 
-def read_text(path, default=""):
+def read_text(path, default="") -> str:
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             return handle.read()
@@ -175,7 +175,7 @@ def write_json(path, data, mode=0o600):
     os.replace(tmp, path)
 
 
-def run(command, timeout=600, check=True, stdin=None, env=None):
+def run(command, timeout=600, check=True, stdin=None, env=None) -> subprocess.CompletedProcess:
     """Команда без оболочки; ошибка - OpError с концом вывода. Без env - локаль C (разбор вывода)."""
     env = env or dict(os.environ, LC_ALL="C", LANG="C")
     try:
@@ -3072,7 +3072,7 @@ def fix_system_boot(root, subvols, mapping):
     return notes
 
 
-def receive_image(params, stdin_fd=0):
+def receive_image(params, stdin_fd=0, progress=None):
     """Принять образ раздела источника прямо в раздел params["device"]."""
     op = check_op(params.get("op"))
     directory = op_dir(op)
@@ -3096,6 +3096,7 @@ def receive_image(params, stdin_fd=0):
     meter = ScreenMeter("Записано " + device, size)
 
     def put(data):
+        nonlocal progress
         if capacity and written[0] + len(data) > capacity:
             raise OpError("Образ больше раздела %s" % device)
         view = memoryview(data)
@@ -3104,6 +3105,12 @@ def receive_image(params, stdin_fd=0):
             view = view[count:]
         written[0] += len(data)
         meter.tick(written[0])
+        if progress is not None:
+            try:
+                progress(written[0], size)
+            except Exception:
+                # Отказ вывода на консоль не должен сорвать начатую запись раздела.
+                progress = None
 
     try:
         command = decompressor(params.get("compression") or "none")
@@ -6230,7 +6237,7 @@ def system_fstab_text():
         return ""
 
 
-def ip_json(args):
+def ip_json(args) -> list:
     result = run(["ip", "-j"] + list(args), timeout=30, check=False)
     try:
         data = json.loads(result.stdout or "[]")

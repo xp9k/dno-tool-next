@@ -22,6 +22,19 @@ $di -D $d -al bash sh awk grep sed find sort head tail cat sleep sync chmod mkdi
   mkswap swaplabel swapon swapoff mkfs.xfs xfs_admin xfs_growfs xfs_repair mkfs.btrfs btrfs \
   tar gzip zstd efibootmgr smartctl nvme kexec setfont setsid
 cp -a /usr/lib/python$PYTHON $d/usr/lib/
+pil=/usr/lib/python3/dist-packages/PIL
+extensions=("$pil"/_imaging.*.so "$pil"/_imagingft.*.so)
+# Расширения Python в deb без бита исполнения, dracut-install пропускает их зависимости.
+ldd "${extensions[@]}" | awk '$2=="=>" && $3 ~ /^\// {print $3}' | sort -u > /pil-libs
+mapfile -t libs < /pil-libs
+mkdir -p "$d$pil" "$d/usr/lib/x86_64-linux-gnu"
+cp "${extensions[@]}" "$d$pil/"
+cp -L "${libs[@]}" "$d/usr/lib/x86_64-linux-gnu/"
+cp "$pil"/*.py "$d$pil/"
+mkdir -p "$d/usr/share/fonts" "$d/usr/share/doc/fonts-dejavu-core"
+cp /usr/share/fonts/truetype/dejavu/DejaVuSans{,Mono,-Bold}.ttf "$d/usr/share/fonts/"
+cp /usr/share/doc/fonts-dejavu-core/copyright "$d/usr/share/doc/fonts-dejavu-core/"
+chroot "$d" /usr/bin/python3 -B -c 'from PIL import Image, ImageDraw, ImageFont; ImageFont.truetype("/usr/share/fonts/DejaVuSans.ttf", 20)'
 cp -a /usr/lib/udev/rules.d $d/usr/lib/udev/
 mkdir -p $d/usr/share
 cp -a /usr/share/terminfo $d/usr/share/

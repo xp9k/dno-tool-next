@@ -24,7 +24,8 @@ chroot . /bin/bash -eo pipefail -c '
 source /config/system.env
 
 cd /ram
-find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc | zstd -3 -T2 >/ram.zst
+# Окно распаковки ограничено 8 МиБ. Высокий уровень сжатия нужен только на стенде.
+find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc | zstd -19 --single-thread --zstd=wlog=23 >/ram.zst
 cd /
 ukify build --linux=/kernel --initrd=/ram.zst --os-release=@/release --cmdline="quiet loglevel=3" --uname="$KERNEL" --output=/recovery.efi
 '
