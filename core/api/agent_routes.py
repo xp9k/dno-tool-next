@@ -119,7 +119,7 @@ def register_agent_routes(app: FastAPI, runtime, auth: list) -> None:
         if not isinstance(task_iid, str) or not isinstance(agent_ids, list) \
                 or not all(isinstance(item, str) for item in agent_ids):
             raise Invalid("Нужны task_iid и список agent_ids")
-        task = runtime.commands.find(task_iid)
+        task = agents().agent_task(task_iid)
         if task is None:
             raise NotFound("Задача не найдена")
         return agents().jobs.start_run(task, body.get("params"), agent_ids, wait_min=body.get("wait_min"))

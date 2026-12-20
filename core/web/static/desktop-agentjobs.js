@@ -10,7 +10,7 @@
     const JOB_STATES = {
         queued: ['В очереди', 'wait'], sent: ['Передано агенту', 'run'], running: ['Выполняется', 'run'],
         done: ['Успешно', 'ok'], failed: ['Ошибка', 'bad'], error: ['Сбой агента', 'bad'],
-        cancelled: ['Отменено', 'off'], expired: ['Не взято агентом', 'warn'],
+        cancelled: ['Отменено', 'off'], expired: ['Срок истёк', 'warn'], clock_skew: ['Проверьте часы', 'bad'],
     };
     const RUN_STATES = {
         queued: ['В очереди', 'wait'], running: ['Выполняется', 'run'], failed: ['Есть ошибки', 'bad'],
@@ -246,7 +246,7 @@
         const state = item.last_error ? ['Ошибка', 'bad'] : item.enabled ? ['Ждёт', 'wait'] : ['Выключено', 'off'];
         top.append(el('span', 'agent-run-name', item.task_name || 'Задача не найдена'), el('span', 'agent-chip ' + state[1], state[0]));
         const rule = el('div', 'agent-schedule-rule', ruleText(item));
-        rule.title = 'Ждать агента: ' + item.wait_min + ' мин';
+        rule.title = item.wait_min ? 'Время на получение: ' + item.wait_min + ' мин' : 'Без ограничения времени получения';
         const next = el('div', 'agent-schedule-next');
         if (item.enabled && item.next_run) {
             next.append(el('span', '', 'Следующий: ' + when(item.next_run)), el('strong', 'agent-schedule-until', untilText(item.next_run)));
@@ -433,6 +433,19 @@
         if (shown.length && !shown.some(job => job.job_id === selectedJob)) selectJob(shown[0].job_id, true);
         renderRun();
     }
+    function jobNotice(job) {
+        if (job.deadline_issue === 'clock_skew') {
+            const detail = job.expires
+                ? 'Агент отклонил задание ' + fullDate(job.finished) + ', хотя срок получения истекал только ' + fullDate(job.expires) + '.'
+                : 'Агент отклонил задание при получении.';
+            return detail + ' Сверьте часы хоста и ядра, затем повторите запуск.';
+        }
+        if (job.deadline_issue === 'expired')
+            return 'Агент не успел принять задание до ' + fullDate(job.expires) + '. Проверьте связь с хостом и повторите запуск.';
+        if (job.status === 'queued' || job.status === 'sent')
+            return job.expires ? 'Принять до ' + fullDate(job.expires) : 'Без ограничения времени получения';
+        return job.error || '';
+    }
     function renderJobs() {
         const shown = visibleJobs();
         jobs.body.replaceChildren();
@@ -446,13 +459,13 @@
             host.append(hostTrail(job.host_trail, job.host_name || job.host_iid));
             host.title = job.host_path || job.host_name || '';
             const state = el('td');
-            state.append(chip(JOB_STATES, job.status));
+            state.append(chip(JOB_STATES, job.deadline_issue || job.status));
             const code = el('td', 'agent-code', job.exit_code == null ? '-' : String(job.exit_code));
             if (job.exit_code != null) code.classList.add(job.exit_code === 0 ? 'ok' : 'bad');
             const time = el('td', 'agent-time', duration(job));
             time.title = job.started ? 'Начато: ' + fullDate(job.started) + (job.finished ? '\nЗавершено: ' + fullDate(job.finished) : '') : '';
-            const message = el('td', 'agent-message', job.error || (job.truncated ? 'Вывод обрезан' : ''));
-            message.title = job.error || '';
+            const message = el('td', 'agent-message', jobNotice(job) || (job.truncated ? 'Вывод обрезан' : ''));
+            message.title = message.textContent;
             row.append(host, state, code, time, message);
             row.addEventListener('click', () => selectJob(job.job_id, true));
             row.addEventListener('keydown', event => {
@@ -495,7 +508,7 @@
         outputTitle.title = 'Вывод: ' + (job.host_path || job.host_name || '');
         copy.disabled = save.disabled = !output.text;
         const notes = [];
-        if (!output.text) {
+        if (!output.text && !job.deadline_issue) {
             if (output.job !== job.job_id || (!output.final && !output.status)) notes.push('Загрузка вывода…');
             else if (job.status === 'queued' || job.status === 'sent') notes.push('Агент ещё не начал выполнение: задание ждёт, пока агент выйдет на связь.');
             else if (ACTIVE.has(job.status)) notes.push('Команды пока ничего не вывели.');
@@ -503,7 +516,8 @@
             else notes.push('Команды ничего не вывели.');
         }
         if (output.truncated) notes.push('Вывод обрезан: ядро хранит не больше 1 МиБ на задание.');
-        if (job.error) notes.push(job.error);
+        const notice = jobNotice(job);
+        if (notice) notes.push(notice);
         outputNote.textContent = notes.join(' ');
         outputNote.hidden = !notes.length;
         outputText.hidden = !output.text;
@@ -653,9 +667,10 @@
             for (const [index, job] of snapshot.jobs.entries()) {
                 tool.message('Сбор отчёта: ' + (index + 1) + ' из ' + snapshot.jobs.length);
                 const data = await json(BASE + '/jobs/' + encodeURIComponent(job.job_id) + '/output?since=0');
-                const state = JOB_STATES[job.status]?.[0] || job.status;
+                const state = JOB_STATES[job.deadline_issue || job.status]?.[0] || job.status;
+                const notice = jobNotice(job);
                 lines.push('===== ' + (job.host_path || job.host_name || job.host_iid) + ': ' + state + (job.exit_code == null ? '' : ', код ' + job.exit_code)
-                    + ', ' + duration(job) + (job.error ? ', ' + job.error : '') + ' =====');
+                    + ', ' + duration(job) + (notice ? ', ' + notice : '') + ' =====');
                 lines.push(clean(data.text || '').replace(/\n$/, '') || '(нет вывода)');
                 if (data.truncated) lines.push('(вывод обрезан)');
                 lines.push('');

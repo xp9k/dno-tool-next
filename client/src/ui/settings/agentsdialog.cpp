@@ -189,14 +189,14 @@ QStringList cellToolTips(const QJsonObject &item, const QString &hostPath)
                                                                     ? QStringLiteral("-")
                                                                     : item.value(QStringLiteral("version")).toString())};
     version << (item.value(QStringLiteral("outdated")).toBool()
-                    ? QStringLiteral("Скрипт агента отличается от скрипта этого ядра: переустановите агента")
+                    ? QStringLiteral("Скрипт агента отличается от скрипта этого ядра. Для обновления выберите «Задачи → Добавить → Обновление агента»")
                     : QStringLiteral("Скрипт агента совпадает со скриптом этого ядра"));
 
     // Примечание целиком: столбец обрезает длинный текст.
     QStringList note;
     const QString noteText = item.value(QStringLiteral("note")).toString();
     if (item.value(QStringLiteral("outdated")).toBool())
-        note << QStringLiteral("Скрипт агента устарел: переустановите агента");
+        note << QStringLiteral("Скрипт агента устарел");
     const QJsonArray suggestions = item.value(QStringLiteral("suggestions")).toArray();
     if (!suggestions.isEmpty())
         note << QStringLiteral("Похож на хосты (для привязки):");
@@ -549,7 +549,7 @@ void AgentsDialog::fillTable()
             trail << host;
         QString note = item.value(QStringLiteral("note")).toString();
         if (item.value(QStringLiteral("outdated")).toBool())
-            note = QStringLiteral("Скрипт агента устарел: переустановите агента") + (note.isEmpty() ? QString() : QStringLiteral("; ") + note);
+            note = QStringLiteral("Скрипт агента устарел") + (note.isEmpty() ? QString() : QStringLiteral(". ") + note);
         QStringList suggestions;
         for (const QJsonValue &entry : item.value(QStringLiteral("suggestions")).toArray()) {
             const QJsonObject suggestion = entry.toObject();

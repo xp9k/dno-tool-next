@@ -252,6 +252,14 @@ class AgentService:
         self.jobs = AgentJobs(self)
         self.schedules = AgentSchedules(self)
 
+    def agent_task(self, iid: str) -> dict[str, Any] | None:
+        """Задачи редактора и встроенная задача, доступная только агентам."""
+        from protocol.agents import AGENT_UPDATE_TASK
+
+        if iid == AGENT_UPDATE_TASK:
+            return {"iid": iid, "name": "Обновить агент"}
+        return self.find_task(iid)
+
     # --- Параметры --------------------------------------------------------------------
 
     @property
@@ -519,7 +527,7 @@ class AgentService:
         answer = {**response, "state": "approved" if bound else "pending", **self.agent_config()}
         if bound and row["allow_jobs"]:
             answer["interval_sec"] = min(answer["interval_sec"], JOBS_POLL_SEC)
-            jobs = self.jobs.dispatch(row)
+            jobs = self.jobs.dispatch(row, report_ms=seq)
             if jobs:
                 answer["jobs"] = jobs
         return answer

@@ -51,6 +51,7 @@ public:
     QComboBox *unitCombo() const { return m_unit; }
     QTimeEdit *timeEdit() const { return m_time; }
     QCheckBox *dayCheck(int day) const { return m_days.value(day - 1); }
+    QCheckBox *limitCheck() const { return m_limit; }
     QSpinBox *waitSpin() const { return m_wait; }
     QCheckBox *enabledCheck() const { return m_enabled; }
 
@@ -60,6 +61,7 @@ signals:
 private:
     void apply();
     void applyUnit();
+    void updateDeadline();
     // Последний отмеченный день не снимается: правило без дней не сохранить.
     void keepOneDay(QCheckBox *changed);
 
@@ -72,7 +74,9 @@ private:
     QComboBox *m_unit = nullptr;
     QTimeEdit *m_time = nullptr;
     QList<QCheckBox *> m_days;
+    QCheckBox *m_limit = nullptr;
     QSpinBox *m_wait = nullptr;
+    QLabel *m_deadline = nullptr;
     QCheckBox *m_enabled = nullptr;
 };
 

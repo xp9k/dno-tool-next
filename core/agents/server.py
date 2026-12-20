@@ -7,6 +7,7 @@
 - `POST /enroll` {ticket | enroll_secret, identity} - регистрация, ответ {agent_id, token, config};
 - `POST /report` {seq, identity} с `Authorization: Agent <id>:<токен>` -
   ответ {state, interval_sec, reassign?, jobs?};
+- `GET /jobs/{id}/package` - RPM для активного обновления (base64);
 - `POST /jobs/{id}` {seq, output, done, code, error} - порция вывода и итог задания, ответ {cancel}.
 Ошибка - {"error": {code, message, ...}} со статусом (401 - агент не зарегистрирован, 403 - отклонён,
 429 - слишком часто, заголовок Retry-After).
@@ -105,6 +106,11 @@ def create_agent_app(runtime: Any, service: Any) -> FastAPI:
     @app.post(f"{PREFIX}/report")
     def report(request: Request, body: dict) -> dict:
         return service.report(request.headers.get("authorization", ""), body, peer(request))
+
+    @app.get(f"{PREFIX}/jobs/{{job_id}}/package")
+    def update_package(request: Request, job_id: str) -> dict:
+        row = service.authenticate(request.headers.get("authorization", ""))
+        return service.jobs.update_package(row, job_id)
 
     @app.post(f"{PREFIX}/jobs/{{job_id}}")
     def job_result(request: Request, job_id: str, body: dict) -> dict:

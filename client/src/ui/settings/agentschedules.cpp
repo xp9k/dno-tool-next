@@ -13,6 +13,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace dno {
@@ -157,20 +158,33 @@ AgentWhenPanel::AgentWhenPanel(QWidget *parent) : QWidget(parent)
     auto *waitRow = new QWidget;
     auto *waitLayout = new QHBoxLayout(waitRow);
     waitLayout->setContentsMargins(0, 0, 0, 0);
+    m_limit = new QCheckBox(QStringLiteral("Ограничить время получения"));
+    waitLayout->addWidget(m_limit);
     m_wait = new QSpinBox;
     m_wait->setRange(1, 1440);
     m_wait->setValue(15);
     m_wait->setSuffix(QStringLiteral(" мин"));
     m_wait->setToolTip(QStringLiteral(
-        "Хост, агент которого не на связи, получит задание, если появится за это время. На столько же может опоздать "
-        "запуск по расписанию, если ядро в срок не работало; пропущенный дольше срок не выполняется."));
+        "От 1 минуты до суток. Если ядро или хост были выключены, после этого срока задание уже не запустится."));
     waitLayout->addWidget(m_wait);
     m_enabled = new QCheckBox(QStringLiteral("Расписание включено"));
     m_enabled->setChecked(true);
     waitLayout->addSpacing(16);
     waitLayout->addWidget(m_enabled);
     waitLayout->addStretch(1);
-    form->addRow(QStringLiteral("Ждать агента:"), waitRow);
+    form->addRow(waitRow);
+    m_deadline = new HintLabel(QString());
+    m_deadline->setObjectName(QStringLiteral("agentDeadline"));
+    form->addRow(m_deadline);
+    connect(m_limit, &QCheckBox::toggled, this, &AgentWhenPanel::updateDeadline);
+    connect(m_wait, &QSpinBox::valueChanged, this, &AgentWhenPanel::updateDeadline);
+    connect(m_once, &QDateTimeEdit::dateTimeChanged, this, &AgentWhenPanel::updateDeadline);
+    auto *clock = new QTimer(this);
+    connect(clock, &QTimer::timeout, this, [this] {
+        if (mode() == Now && m_limit->isChecked() && isVisible())
+            updateDeadline();
+    });
+    clock->start(1000);
 
     connect(m_mode, &QComboBox::currentIndexChanged, this, [this] {
         apply();
@@ -199,6 +213,30 @@ void AgentWhenPanel::apply()
     m_pages->setCurrentIndex(int(current));
     m_periodic->setCurrentIndex(m_kind->currentData().toString() == QLatin1String("interval") ? 1 : 0);
     m_enabled->setVisible(current == Periodic);
+    updateDeadline();
+}
+
+void AgentWhenPanel::updateDeadline()
+{
+    m_wait->setVisible(m_limit->isChecked());
+    if (!m_limit->isChecked()) {
+        m_deadline->setText(QStringLiteral("Задание останется в очереди до подключения агента или отмены."));
+        return;
+    }
+    QString text;
+    if (mode() == Periodic) {
+        text = QStringLiteral("Агент должен принять задание в течение %1 мин после каждого запуска по расписанию.")
+                   .arg(m_wait->value());
+    } else {
+        const bool now = mode() == Now;
+        const QDateTime start = now ? QDateTime::currentDateTime() : m_once->dateTime();
+        const QString end = start.addSecs(m_wait->value() * 60).toString(QStringLiteral("dd.MM.yyyy HH:mm"));
+        text = now ? QStringLiteral("Если отправить сейчас, агент должен принять задание до %1.").arg(end)
+                   : QStringLiteral("Агент должен принять задание до %1.").arg(end);
+    }
+    text += QStringLiteral(" Агент проверяет срок по своим часам. Начатая задача продолжит выполняться.");
+    if (m_deadline->text() != text)
+        m_deadline->setText(text);
 }
 
 void AgentWhenPanel::applyUnit()
@@ -247,8 +285,9 @@ void AgentWhenPanel::setSchedule(const QJsonObject &schedule)
             m_days.at(day)->setChecked(days.contains(day + 1));
         }
     }
-    if (schedule.contains(QStringLiteral("wait_min")))
-        m_wait->setValue(schedule.value(QStringLiteral("wait_min")).toInt());
+    const int wait = schedule.value(QStringLiteral("wait_min")).toInt();
+    m_limit->setChecked(wait > 0);
+    m_wait->setValue(wait > 0 ? wait : 15);
     if (schedule.contains(QStringLiteral("enabled")))
         m_enabled->setChecked(schedule.value(QStringLiteral("enabled")).toBool());
     apply();
@@ -256,7 +295,7 @@ void AgentWhenPanel::setSchedule(const QJsonObject &schedule)
 
 QJsonObject AgentWhenPanel::values() const
 {
-    QJsonObject out{{QStringLiteral("wait_min"), m_wait->value()}};
+    QJsonObject out{{QStringLiteral("wait_min"), m_limit->isChecked() ? m_wait->value() : 0}};
     const Mode current = mode();
     if (current == Now)
         return out;

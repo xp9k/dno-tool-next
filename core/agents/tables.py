@@ -17,6 +17,8 @@ from __future__ import annotations
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
+from protocol.agents import AGENT_UPDATE_TASK
+
 if TYPE_CHECKING:
     from core.storage.db import Database
 
@@ -32,6 +34,8 @@ JOB_TABLES_SQL = (
         run_id TEXT PRIMARY KEY,
         task_iid TEXT NOT NULL DEFAULT '',
         task_name TEXT NOT NULL,
+        update_version TEXT,
+        update_hash TEXT,
         timeout REAL NOT NULL,
         author TEXT NOT NULL DEFAULT '',
         created REAL NOT NULL,
@@ -56,6 +60,7 @@ JOB_TABLES_SQL = (
         status TEXT NOT NULL CHECK (status IN ('queued', 'sent', 'running', 'done', 'failed', 'error',
                                                'cancelled', 'expired')),
         exit_code INTEGER,
+        update_from TEXT,
         error TEXT NOT NULL DEFAULT '',
         expires REAL NOT NULL,
         created REAL NOT NULL,
@@ -90,14 +95,15 @@ SCHEDULE_TABLES_SQL = (
     """
     CREATE TABLE IF NOT EXISTS agent_schedules (
         schedule_id TEXT PRIMARY KEY,
-        task_iid TEXT NOT NULL REFERENCES tasks(iid) ON DELETE CASCADE,
+        -- NULL означает встроенную задачу обновления, у неё нет строки в tasks.
+        task_iid TEXT REFERENCES tasks(iid) ON DELETE CASCADE,
         enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
         kind TEXT NOT NULL CHECK (kind IN ('once', 'interval', 'weekly')),
         run_at REAL NOT NULL DEFAULT 0,
         every_min INTEGER NOT NULL DEFAULT 0,
         at_min INTEGER NOT NULL DEFAULT 0 CHECK (at_min BETWEEN 0 AND 1439),
         weekdays INTEGER NOT NULL DEFAULT 127 CHECK (weekdays BETWEEN 0 AND 127),
-        wait_min INTEGER NOT NULL DEFAULT 15,
+        wait_min INTEGER NOT NULL DEFAULT 0,
         last_due REAL NOT NULL DEFAULT 0,
         last_run_id TEXT REFERENCES agent_runs(run_id) ON DELETE SET NULL,
         last_error TEXT NOT NULL DEFAULT '',
@@ -171,7 +177,9 @@ DESCRIPTION = ("machine_id", "product_uuid", "hostname", "version", "script_hash
 ADDED_COLUMNS = {
     "agents": {"update_host": "INTEGER NOT NULL DEFAULT 0 CHECK (update_host IN (0, 1))",
                "allow_jobs": "INTEGER NOT NULL DEFAULT 0 CHECK (allow_jobs IN (0, 1))"},
-    "agent_runs": {"schedule_id": "TEXT REFERENCES agent_schedules(schedule_id) ON DELETE SET NULL"},
+    "agent_jobs": {"update_from": "TEXT"},
+    "agent_runs": {"schedule_id": "TEXT REFERENCES agent_schedules(schedule_id) ON DELETE SET NULL",
+                   "update_version": "TEXT", "update_hash": "TEXT"},
 }
 
 
@@ -194,7 +202,12 @@ def _rebuild_old_schedules(conn: sqlite3.Connection) -> None:
     """Таблица расписаний прежней раскладки (без `run_at`, вид только interval|weekly) создаётся заново со своими
     строками: проверку CHECK и столбец без пересоздания таблицы не поменять."""
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_schedules'").fetchone()
-    if row is None or "'once'" in row[0]:
+    if row is None:
+        return
+    # Встроенное обновление не ссылается на tasks. Сохраняем обычные расписания и связи запусков.
+    if "'once'" in row[0] and not any(
+        c[1] == "task_iid" and c[3] for c in conn.execute("PRAGMA table_info(agent_schedules)")
+    ):
         return
     old = [name for (_cid, name, *_rest) in conn.execute("PRAGMA table_info(agent_schedules)")]
     schedules = conn.execute(f"SELECT {', '.join(old)} FROM agent_schedules").fetchall()
@@ -298,6 +311,9 @@ def read_schedules(db: "Database") -> list[dict[str, Any]] | None:
     """Расписания заданий с хостами и параметрами (без итогов: история запусков не переносится)."""
     rows = [dict(zip(_SCHEDULE_FIELDS, values)) for values in db.query(
         f"SELECT {', '.join(_SCHEDULE_FIELDS)} FROM agent_schedules ORDER BY created, rowid")]
+    for row in rows:
+        if row["task_iid"] is None:
+            row["task_iid"] = AGENT_UPDATE_TASK
     found = {row["schedule_id"]: row for row in rows}
     for row in rows:
         row["host_iids"], row["params"] = [], {}
@@ -321,7 +337,9 @@ def write_schedules(conn: sqlite3.Connection, rows: list[Any] | None, report: li
     for raw in rows if isinstance(rows, list) else []:
         try:
             row = {name: raw[name] for name in _SCHEDULE_FIELDS}
-            if row["task_iid"] not in tasks:
+            if row["task_iid"] == AGENT_UPDATE_TASK:
+                row["task_iid"] = None
+            elif row["task_iid"] not in tasks:
                 raise ValueError(row["task_iid"])
             conn.execute(f"INSERT INTO agent_schedules({', '.join(_SCHEDULE_FIELDS)}) "
                          f"VALUES({', '.join('?' * len(_SCHEDULE_FIELDS))})",

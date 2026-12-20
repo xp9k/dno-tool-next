@@ -38,6 +38,7 @@ QJsonArray eligibleAgents(const QJsonArray &items);
 // Состояние запуска и задания строкой для таблиц.
 QString runStateText(const QString &state);
 QString jobStateText(const QJsonObject &job);
+QString jobNotice(const QJsonObject &job);
 // Продолжительность «1 мин 05 с».
 QString durationText(double seconds);
 } // namespace agenttasks
@@ -125,8 +126,7 @@ public:
     // Без окон вопросов и сообщений (тесты).
     void setQuiet(bool quiet) { m_quiet = quiet; }
 
-    // Запуск без окон выбора (тесты и кнопка после выбора): итог - сигнал started; waitMin 0 - ожидание агента
-    // по умолчанию ядра.
+    // Запуск без окон выбора (тесты и кнопка после выбора): итог - сигнал started; waitMin 0 - без срока получения.
     void startTask(const QString &taskIid, const QStringList &agentIds, const QJsonObject &params, int waitMin = 0);
     // «Добавить…»: окно выбора хостов, задачи и времени, затем ввод параметров.
     void addRun();
@@ -189,6 +189,8 @@ private:
     static QString skippedText(const QJsonArray &skipped);
     QJsonObject scheduleObject(const QString &scheduleId) const;
     // Окно выбора с панелью «Когда»: итог - тело запроса, пусто - отмена.
+    void addUpdate();
+    void createRun(AgentRunDialog &dialog);
     QJsonObject askRun(AgentRunDialog &dialog, AgentWhenPanel *panel, const QJsonObject &oldParams = QJsonObject(),
                        const QString &oldTask = QString(), const QStringList &oldHosts = QStringList());
     void fillJobs(const QJsonObject &run);
@@ -225,6 +227,7 @@ private:
     QPushButton *m_editHosts = nullptr;
     QPushButton *m_removeHost = nullptr;
     QPlainTextEdit *m_output = nullptr;
+    QLabel *m_jobNotice = nullptr;
     QLabel *m_outputNote = nullptr;
     QPushButton *m_cancel = nullptr;
     QPushButton *m_retry = nullptr;

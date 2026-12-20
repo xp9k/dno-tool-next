@@ -9,6 +9,8 @@
 связи) и насколько может опоздать сам запуск: срок, пропущенный, пока ядро не работало, выполняется сразу после
 запуска ядра, если он наступил не раньше `wait_min` назад, иначе пропускается (итог - `last_error`).
 
+При `wait_min=0` ожидание не ограничено, после простоя выполняется только последний запуск.
+
 Запуск по расписанию - обычный запуск (`agent_runs.schedule_id`, автор «по расписанию»): его видно в списке
 запусков, его можно отменить и повторить. Хост, на котором задание прежнего запуска этого расписания ещё не
 завершено, новый запуск пропускает. Следующий срок не хранится: он вычисляется из `last_due` (срок последнего
@@ -28,6 +30,7 @@ from datetime import time as day_time
 from typing import Any
 
 from core.agents.jobs import WAIT_MAX_MIN, compile_task
+from protocol.agents import AGENT_UPDATE_TASK
 from core.errors import CoreError, Invalid, NotFound
 
 log = logging.getLogger(__name__)
@@ -35,8 +38,8 @@ log = logging.getLogger(__name__)
 SCHEDULES_EVENT = "agents.schedules"
 KINDS = ("once", "interval", "weekly")
 EVERY_RANGE = (5, 30 * 24 * 60)
-WAIT_RANGE = (1, WAIT_MAX_MIN)
-DEFAULT_WAIT = 15
+WAIT_RANGE = (0, WAIT_MAX_MIN)
+DEFAULT_WAIT = 0
 ALL_DAYS = 0b1111111
 AUTHOR = "по расписанию"
 AUTHOR_MANUAL = "по расписанию (вручную)"
@@ -165,6 +168,8 @@ class AgentSchedules:
         rows = [dict(zip(_COLUMNS, values)) for values in self._db.query(sql + " ORDER BY created, rowid",
                                                                         tuple(params))]
         for row in rows:
+            if row["task_iid"] is None:
+                row["task_iid"] = AGENT_UPDATE_TASK
             row["enabled"] = bool(row["enabled"])
             row["last_run_id"] = row["last_run_id"] or ""
         return rows
@@ -193,7 +198,7 @@ class AgentSchedules:
         return rows[0]
 
     def _public(self, row: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
-        task = self._service.find_task(row["task_iid"]) or {}
+        task = self._service.agent_task(row["task_iid"]) or {}
         last_run, created, state = row["last_run_id"], 0.0, ""
         if last_run:
             found = self._db.query("SELECT created FROM agent_runs WHERE run_id=?", (last_run,))
@@ -299,13 +304,15 @@ class AgentSchedules:
             raise Invalid("Нужно время запуска at_time")
         if not values["weekdays"]:
             raise Invalid("Не выбраны дни недели")
-        task = self._service.find_task(values["task_iid"])
+        task = self._service.agent_task(values["task_iid"])
         if task is None:
             raise Invalid("Задача не найдена")
         compile_task(task, values["params"])
         count = len(task.get("params") or [])
         values["params"] = {f"param{number}": values["params"].get(f"param{number}", "")
                             for number in range(1, count + 1)}
+        if values["task_iid"] == AGENT_UPDATE_TASK:
+            values["task_iid"] = None
         return values
 
     @staticmethod
@@ -381,7 +388,7 @@ class AgentSchedules:
     def _fire(self, row: dict[str, Any], now: float, due: float | None) -> dict[str, Any]:
         """Запуск расписания: агенты хостов в момент запуска; хосты без агента и с незавершённым заданием прежнего
         запуска пропускаются. `due` - срок (None - запуск вручную)."""
-        task = self._service.find_task(row["task_iid"])
+        task = self._service.agent_task(row["task_iid"])
         if task is None:
             raise Invalid("Задача не найдена")
         steps, timeout = compile_task(task, row["params"])
@@ -401,7 +408,7 @@ class AgentSchedules:
                 skipped.append({"agent_id": "", "host_name": name, "reason": "У хоста нет агента"})
             else:
                 agent_ids.append(agents[host])
-        expires = (now if due is None else due) + row["wait_min"] * 60
+        expires = (now if due is None else due) + row["wait_min"] * 60 if row["wait_min"] else 0
         return self._jobs._create(row["task_iid"], str(task.get("name") or ""), steps, timeout, agent_ids,
                                   AUTHOR if due is not None else AUTHOR_MANUAL, expires=expires,
                                   schedule_id=row["schedule_id"], skipped=skipped)
@@ -426,7 +433,7 @@ class AgentSchedules:
                 changed.append(schedule_id)
                 # Запланированное один раз после срока выключается (выполненное - удаляется).
                 done = {"enabled": 0} if row["kind"] == "once" else {}
-                if now - due > row["wait_min"] * 60:
+                if row["wait_min"] and now - due > row["wait_min"] * 60:
                     stamp = datetime.fromtimestamp(due).strftime("%d.%m %H:%M")
                     log.info("Расписание агентов %s: срок %s пропущен", schedule_id, stamp)
                     self._set(schedule_id, last_due=due, last_skipped="",

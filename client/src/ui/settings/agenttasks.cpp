@@ -1,4 +1,5 @@
 #include "ui/settings/agenttasks.h"
+#include "protocol/agents.h"
 #include "core/coreconnection.h"
 #include "ui/commands/paramsdialog.h"
 #include "ui/common/hintlabel.h"
@@ -26,6 +27,7 @@
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -70,6 +72,11 @@ QString runStateText(const QString &state)
 
 QString jobStateText(const QJsonObject &job)
 {
+    const QString issue = job.value(protocol::AgentDeadlineIssue).toString();
+    if (issue == protocol::AgentClockSkew)
+        return QStringLiteral("Проверьте часы");
+    if (issue == protocol::AgentDeadlineExpired)
+        return QStringLiteral("Срок истёк");
     const QString status = job.value(QStringLiteral("status")).toString();
     if (status == QLatin1String("queued"))
         return QStringLiteral("В очереди");
@@ -86,6 +93,31 @@ QString jobStateText(const QJsonObject &job)
     if (status == QLatin1String("expired"))
         return QStringLiteral("Не взято агентом");
     return QStringLiteral("Готово");
+}
+
+QString jobNotice(const QJsonObject &job)
+{
+    const auto stamp = [&job](const QString &field) {
+        return QDateTime::fromSecsSinceEpoch(qint64(job.value(field).toDouble())).toString(QStringLiteral("dd.MM HH:mm:ss"));
+    };
+    const QString status = job.value(QStringLiteral("status")).toString();
+    const QString issue = job.value(protocol::AgentDeadlineIssue).toString();
+    const QString deadline = stamp(QStringLiteral("expires"));
+    if (issue == protocol::AgentClockSkew && job.value(QStringLiteral("expires")).toDouble() <= 0)
+        return QStringLiteral("Агент отклонил задание при получении. Сверьте часы хоста и ядра, затем повторите запуск.");
+    if (issue == protocol::AgentClockSkew)
+        return QStringLiteral("Агент отклонил задание в %1, хотя срок получения истекал только %2. "
+                              "Сверьте часы хоста и ядра, затем повторите запуск.")
+            .arg(stamp(QStringLiteral("finished")), deadline);
+    if (issue == protocol::AgentDeadlineExpired)
+        return QStringLiteral("Агент не успел принять задание до %1. Проверьте связь с хостом и повторите запуск.")
+            .arg(deadline);
+    if ((status == QLatin1String("queued") || status == QLatin1String("sent"))
+        && job.value(QStringLiteral("expires")).toDouble() > 0)
+        return QStringLiteral("Агент может принять задание до %1.").arg(deadline);
+    if (status == QLatin1String("queued") && job.contains(QStringLiteral("expires")))
+        return QStringLiteral("Задание ждёт подключения агента без ограничения по времени.");
+    return job.value(QStringLiteral("error")).toString();
 }
 
 QString durationText(double seconds)
@@ -252,6 +284,10 @@ AgentRunDialog::AgentRunDialog(CoreConnection *connection, const QJsonArray &age
     if (connection) {
         connection->get(QStringLiteral("/hosts"), this, [this, connection](const ApiResult &hosts) {
             const QJsonArray tree = hosts.ok ? hosts.object().value(QStringLiteral("tree")).toArray() : QJsonArray();
+            if (m_presetTask == protocol::AgentUpdateTask || !m_fixedTask.isEmpty()) {
+                populate(tree, {});
+                return;
+            }
             connection->get(QStringLiteral("/commands"), this, [this, tree](const ApiResult &tasks) {
                 populate(tree, tasks.ok ? tasks.object().value(QStringLiteral("tasks")).toArray() : QJsonArray());
             });
@@ -303,7 +339,13 @@ void AgentRunDialog::setOkText(const QString &text)
 void AgentRunDialog::setPresetTask(const QString &taskIid)
 {
     m_presetTask = taskIid;
-    applyPresetTask();
+    if (taskIid == protocol::AgentUpdateTask) {
+        setWindowTitle(QStringLiteral("Обновление агента"));
+        m_taskPane->hide();
+        resize(560, height());
+    } else {
+        applyPresetTask();
+    }
     update();
 }
 
@@ -432,6 +474,8 @@ void AgentRunDialog::fillTasks(const QJsonArray &tree, QTreeWidgetItem *parent)
     for (const QJsonValue &value : tree) {
         const QJsonObject object = value.toObject();
         if (object.contains(QStringLiteral("commands"))) {
+            if (object.value(QStringLiteral("iid")).toString() == protocol::AgentUpdateTask)
+                continue;
             auto *item = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(m_tasks);
             item->setText(0, object.value(QStringLiteral("name")).toString());
             item->setIcon(0, icons::icon(QStringLiteral("command")));
@@ -590,18 +634,24 @@ QStringList AgentRunDialog::selectedAgents() const
 
 QString AgentRunDialog::taskIid() const
 {
+    if (m_presetTask == protocol::AgentUpdateTask)
+        return m_presetTask;
     QTreeWidgetItem *item = m_tasks->currentItem();
     return item ? item->data(0, IidRole).toString() : QString();
 }
 
 QString AgentRunDialog::taskName() const
 {
+    if (m_presetTask == protocol::AgentUpdateTask)
+        return QStringLiteral("Обновление агента");
     QTreeWidgetItem *item = m_tasks->currentItem();
     return item && !taskIid().isEmpty() ? item->text(0) : QString();
 }
 
 QStringList AgentRunDialog::taskParams() const
 {
+    if (m_presetTask == protocol::AgentUpdateTask)
+        return {};
     QStringList parameters;
     QTreeWidgetItem *item = m_tasks->currentItem();
     if (item && !taskIid().isEmpty())
@@ -621,6 +671,8 @@ void AgentRunDialog::update()
                                         : QStringLiteral("Параметров у задачи: %1, значения спросим после «%2».")
                                               .arg(parameters.size())
                                               .arg(m_ok->text()));
+    if (taskIid() == protocol::AgentUpdateTask)
+        m_taskNote->setText(QStringLiteral("Служба перезапустится. Актуальные агенты пропускаются."));
     m_summary->setText(QStringLiteral("Выбрано хостов: %1").arg(count));
     m_ok->setEnabled(count > 0 && haveTask);
 }
@@ -632,10 +684,13 @@ AgentTasksWidget::AgentTasksWidget(CoreConnection *connection, QWidget *parent) 
         "Задачи из редактора задач выполняют агенты хостов: ядро подписывает задание, агент проверяет подпись и "
         "запускает шаги SSH от root. Выполнять задачи могут только агенты с отметкой «Агент выполняет задачи» "
         "(вкладка «Агент» свойств хоста). Файловые и локальные шаги агентам не подходят.")));
-    m_add = new QPushButton(QStringLiteral("Добавить…"));
+    m_add = new QPushButton(QStringLiteral("Добавить"));
     m_add->setToolTip(QStringLiteral("Выбрать хосты и задачу и выполнить её сейчас, один раз в заданное время или "
                                      "периодически"));
-    connect(m_add, &QPushButton::clicked, this, &AgentTasksWidget::addRun);
+    auto *addMenu = new QMenu(m_add);
+    addMenu->addAction(QStringLiteral("Задача из списка"), this, [this] { addRun(); });
+    addMenu->addAction(QStringLiteral("Обновление агента"), this, [this] { addUpdate(); });
+    m_add->setMenu(addMenu);
     // Как в главном окне: слева хосты (хосты выбранного запуска деревом), справа запуски и результат.
     auto *split = new QSplitter(Qt::Horizontal);
     m_split = split;
@@ -718,6 +773,11 @@ AgentTasksWidget::AgentTasksWidget(CoreConnection *connection, QWidget *parent) 
     auto *outLayout = new QVBoxLayout(outBox);
     outLayout->setContentsMargins(0, 0, 0, 0);
     outLayout->addWidget(new QLabel(QStringLiteral("Результат")));
+    m_jobNotice = new HintLabel(QString());
+    m_jobNotice->setTextFormat(Qt::PlainText);
+    m_jobNotice->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_jobNotice->hide();
+    outLayout->addWidget(m_jobNotice);
     m_output = new QPlainTextEdit;
     m_output->setReadOnly(true);
     m_output->setLineWrapMode(QPlainTextEdit::NoWrap);
@@ -916,8 +976,10 @@ void AgentTasksWidget::fillRuns()
             QStringList names;
             for (const QJsonValue &host : item.value(QStringLiteral("hosts")).toArray())
                 names << host.toObject().value(QStringLiteral("name")).toString();
+            const int wait = item.value(QStringLiteral("wait_min")).toInt();
             QStringList tip{QStringLiteral("Хосты: %1").arg(names.join(QStringLiteral(", "))),
-                            QStringLiteral("Ждать агента: %1 мин").arg(item.value(QStringLiteral("wait_min")).toInt())};
+                            wait > 0 ? QStringLiteral("Время на получение: %1 мин").arg(wait)
+                                     : QStringLiteral("Без ограничения времени получения")};
             const double last = item.value(QStringLiteral("last_run")).toDouble();
             if (last > 0)
                 tip << QStringLiteral("Последний запуск: %1").arg(formatTime(last));
@@ -1165,9 +1227,9 @@ void AgentTasksWidget::fillJobs(const QJsonObject &run)
             if (status == QLatin1String("failed") && !job.value(QStringLiteral("exit_code")).isNull())
                 text += QStringLiteral(" (код %1)").arg(job.value(QStringLiteral("exit_code")).toInt());
             setStateCell(host, text, status == QLatin1String("queued") ? QString() : status);
-            const QString error = job.value(QStringLiteral("error")).toString();
-            if (!error.isEmpty())
-                host->setToolTip(1, error);
+            const QString notice = agenttasks::jobNotice(job);
+            if (!notice.isEmpty())
+                host->setToolTip(1, notice);
             const double started = job.value(QStringLiteral("started")).toDouble();
             const double finished = job.value(QStringLiteral("finished")).toDouble();
             if (started > 0)
@@ -1284,6 +1346,12 @@ void AgentTasksWidget::updateButtons()
                              && m_runObject.value(QStringLiteral("jobs")).toArray().size() > 1);
     for (QAction *action : m_jobs->actions())
         action->setEnabled(action->text() == m_editHosts->text() ? m_editHosts->isEnabled() : m_removeHost->isEnabled());
+    const QTreeWidgetItem *item = m_jobs->currentItem();
+    const QString notice = item && !m_jobId.isEmpty() ? item->toolTip(1) : QString();
+    m_jobNotice->setText(notice);
+    m_jobNotice->setVisible(!notice.isEmpty());
+    m_output->setPlaceholderText(m_jobId.isEmpty() ? QStringLiteral("Выберите хост запуска, чтобы увидеть вывод")
+                                                   : QString());
     const bool output = !m_output->toPlainText().isEmpty();
     m_copy->setEnabled(output);
     m_save->setEnabled(output);
@@ -1337,6 +1405,18 @@ QJsonObject AgentTasksWidget::askRun(AgentRunDialog &dialog, AgentWhenPanel *pan
 void AgentTasksWidget::addRun()
 {
     AgentRunDialog dialog(m_connection, m_agents, this);
+    createRun(dialog);
+}
+
+void AgentTasksWidget::addUpdate()
+{
+    AgentRunDialog dialog(m_connection, m_agents, this);
+    dialog.setPresetTask(protocol::AgentUpdateTask);
+    createRun(dialog);
+}
+
+void AgentTasksWidget::createRun(AgentRunDialog &dialog)
+{
     auto *when = new AgentWhenPanel;
     dialog.addPanel(when);
     auto okText = [&dialog, when] {
@@ -1368,8 +1448,7 @@ void AgentTasksWidget::startTask(const QString &taskIid, const QStringList &agen
     QJsonObject body{{QStringLiteral("task_iid"), taskIid}, {QStringLiteral("agent_ids"), ids}};
     if (!params.isEmpty())
         body.insert(QStringLiteral("params"), params);
-    if (waitMin > 0)
-        body.insert(QStringLiteral("wait_min"), waitMin);
+    body.insert(QStringLiteral("wait_min"), waitMin);
     m_add->setEnabled(false);
     m_connection->request("POST", QStringLiteral("/agents/runs"), body, {}, this, [this](const ApiResult &result) {
         updateButtons();
