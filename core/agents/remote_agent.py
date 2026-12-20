@@ -44,6 +44,7 @@ WAIT_ENROLL_SEC = 30
 FORGOTTEN_SLEEP_SEC = 600
 REJECTED_SLEEP_SEC = 3600
 JOB_FLUSH_SEC = 1.0
+JOB_HEARTBEAT_SEC = 5.0
 JOB_CHUNK = 32 * 1024
 _stopping = False
 _peer_der = b""
@@ -427,7 +428,6 @@ def run_job(config, job, der):
     pending = ""
     last_flush = time.monotonic()
     for step in job["steps"]:
-        pending += "$ " + step + "\n"
         try:
             process = subprocess.Popen(["/bin/sh", "-c", step], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, cwd="/", start_new_session=True)
@@ -443,7 +443,8 @@ def run_job(config, job, der):
                     break
                 pending += decoder.decode(data)
             now = time.monotonic()
-            if pending and (now - last_flush >= JOB_FLUSH_SEC or len(pending) >= JOB_CHUNK):
+            flush_interval = JOB_FLUSH_SEC if pending or state["seq"] == 0 else JOB_HEARTBEAT_SEC
+            if now - last_flush >= flush_interval or len(pending) >= JOB_CHUNK:
                 post(pending)
                 pending, last_flush = "", now
             if state["cancel"] or _stopping or now > deadline:
