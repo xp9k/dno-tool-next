@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
+from console import SEPARATED
 from themes import THEMES
 
 
@@ -19,6 +20,9 @@ class Canvas:
         if size < 14:
             raise ValueError("Недостаточное разрешение экрана")
 
+        size = max(14, round(size * 0.8))
+        self.bar = round(size * 1.35)
+
         def load(name: str, pixels: int) -> ImageFont.FreeTypeFont:
             return ImageFont.truetype(
                 str(Path(fonts) / f"DejaVuSans{name}.ttf"), pixels, layout_engine=ImageFont.Layout.BASIC
@@ -29,8 +33,9 @@ class Canvas:
         self.bold = load("-Bold", size)
         self.cw = round(self.font.getlength("0"))
         self.rh = round(size * 1.36)
-        self.cols = min(110, width // self.cw - 4)
-        self.rows = min(34, height // self.rh - 2)
+        self.group_gap = round(self.rh * 0.45)
+        self.cols = width // self.cw - 4
+        self.rows = height // self.rh
         self.x0 = (width - self.cols * self.cw) // 2
         self.y0 = (height - self.rows * self.rh) // 2
         self.theme = THEMES[0]
@@ -55,11 +60,11 @@ class Canvas:
 
     def header(self, name: str, clock: str) -> None:
         d, w, h = self.draw, self.cw, self.rh
-        x, y = self.x0, self.y0 + h // 2
+        x, y = self.x0, self.bar // 2
         t = self.theme
-        d.rectangle((0, 0, self.width, y + h), t.bar)
-        d.rectangle((0, self.height - self.y0 - h, self.width, self.height), t.bar)
-        r = h * 2 // 3
+        d.rectangle((0, 0, self.width, self.bar - 1), t.bar)
+        d.rectangle((0, self.height - self.bar, self.width, self.height), t.bar)
+        r = self.bar * 35 // 100
         box = (x, y - r, x + 2 * r, y + r)
         shadow = t.blend(t.heading, t.bar, 48)
         for a in range(0, 360, 45):
@@ -115,32 +120,41 @@ class Canvas:
             d.arc(points(1, 1, 15, 15), -55, 235, color, stroke)
             line(8, 0, 8, 8)
 
+    def tool_rect(self, index: int) -> tuple[int, int, int, int]:
+        """Общие границы выделения и зоны нажатия, без промежутков между группами."""
+        step = round(self.rh * 1.3)
+        offset = self.group_gap * sum(index >= n for n in SEPARATED)
+        top = self.bar + 2 * self.rh + index * step + offset
+        return self.x0, top, self.x0 + (self.cols // 2 - 2) * self.cw, top + step
+
     def home(self, data: tuple[Any, ...]) -> None:
         t = self.theme
         index, tools, status, good, net, ram, disks, task = data
         ip, interface, gateway, error = net
         d, w, h = self.draw, self.cw, self.rh
-        x, y = self.x0, self.y0
+        x = self.x0
         middle = x + self.cols // 2 * w
         right = middle + 3 * w
         room = self.width - x - right - w
-        step = (self.rows - 8) * h // 12
-        base = y + 4 * h
-        end = y + (self.rows - 4) * h
-        d.rounded_rectangle((middle, base - h // 2, self.width - x, end - h // 3), h // 3, t.panel)
-        self.text(x + w, y + 5 * h // 2, "ИНСТРУМЕНТЫ", t.accent, self.bold, middle - x)
+        base = self.bar + 2 * h
+        end = self.height - self.bar - 2 * h
+        menu_bottom = self.tool_rect(len(tools) - 1)[3]
+        panel_bottom = min(end - h // 3, max(menu_bottom, base + (9 + max(1, len(disks))) * h) + h // 2)
+        d.rounded_rectangle((middle, base - h // 2, self.width - x, panel_bottom), h // 3, t.panel)
+        self.text(x + w, self.bar + 3 * h // 4, "ИНСТРУМЕНТЫ", t.accent, self.bold, middle - x)
         self.text(
-            middle, y + 5 * h // 2, status, t.good if good else t.warning if error else t.ink, self.sans, room + 4 * w
+            middle, self.bar + 3 * h // 4, status, t.good if good else t.warning if error else t.ink, self.sans, room + 4 * w
         )
         for i, (name, _) in enumerate(tools):
-            row = i + sum(i >= n for n in (3, 5, 7))
-            cy = base + row * step + step // 2
+            left, top, edge, bottom = self.tool_rect(i)
+            cy = (top + bottom) // 2
             color = t.selected if i == index else t.ink
             if i == index:
-                d.rounded_rectangle((x, cy - step // 2, middle - 2 * w, cy + step // 2 - 1), h // 5, t.focus)
-                d.rectangle((x, cy - step // 2 + 2, x + max(3, w // 3), cy + step // 2 - 3), t.accent)
-            if i in (3, 5, 7):
-                d.line((x + w, cy - step, middle - 3 * w, cy - step), t.line)
+                d.rounded_rectangle((left, top, edge - 1, bottom - 1), h // 5, t.focus)
+                d.rectangle((left, top + 2, left + max(3, w // 3), bottom - 3), t.accent)
+            if i in SEPARATED:
+                line = top - self.group_gap // 2
+                d.line((x + w, line, middle - 3 * w, line), t.line)
             self.text(x + 2 * w, cy, str(i + 1), t.selected if i == index else t.muted, self.font, 2 * w)
             self.icon(i, x + 5 * w, cy, t.selected if i == index else t.muted)
             self.text(x + 8 * w, cy, name, color, self.bold if i == index else self.sans, middle - x - 11 * w)
@@ -175,6 +189,7 @@ class Canvas:
         self.header(name, clock)
         if dashboard:
             self.home(dashboard)
+            second_line = any(row == self.rows - 2 and text.strip() for row, _, text, _ in commands)
         palette = {
             "accent": t.accent,
             "bright": t.ink,
@@ -187,8 +202,13 @@ class Canvas:
             if row == 0 or (dashboard and row < self.rows - 3):
                 continue
             x, y = self.x0 + col * w, self.y0 + row * h
-            if dashboard and row < self.rows - 1:
-                y -= h // 2
+            if row == self.rows - 1:
+                y = self.height - (self.bar + h) // 2
+            elif dashboard:
+                # Подсказка занимает одну или две строки над нижней полосой.
+                y = self.height - self.bar - (self.rows - 1 - row) * h
+                if row == self.rows - 3 and not second_line:
+                    y += h // 2
             kind = self.styles.get(style, "")
             value = raw.rstrip()
             color = palette.get(kind, t.muted)

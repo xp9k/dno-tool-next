@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import screen
+from console import CLICK
 from graphics import Canvas
 from PIL import ImageDraw
 
@@ -110,9 +111,8 @@ class Display:
         x, y = c.x0 + col * c.cw, c.y0 + row * c.rh
         length, height = cells * c.cw, c.rh
         if self.dashboard:
-            height = (c.rows - 8) * c.rh // 12
-            y = c.y0 + 4 * c.rh + (row - 5 - (c.rows - 22) // 3) * height
-            x, length = c.x0, (c.cols // 2 - 2) * c.cw
+            self.hits.append((*c.tool_rect(key - CLICK), key))
+            return
         self.hits.append((x, y, x + length, y + height, key))
 
     def addstr(self, row: int, col: int, value: str, style: int) -> None:
@@ -139,7 +139,7 @@ class Display:
                     self.hits.append(
                         (
                             self.canvas.x0 + start * self.canvas.cw,
-                            self.canvas.y0 + row * self.canvas.rh,
+                            self.canvas.height - self.canvas.bar,
                             self.canvas.x0 + (end if end > start else len(value.rstrip())) * self.canvas.cw,
                             self.fb.height,
                             key,

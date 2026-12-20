@@ -113,7 +113,7 @@ class Console:
     def frame(self) -> None:
         height, width = self.screen.getmaxyx()
         self.w = width if hasattr(self.screen, "canvas") else min(110, width - 2)
-        self.h = min(34, height)
+        self.h = height if hasattr(self.screen, "canvas") else min(34, height)
         self.left = (width - self.w) // 2
         self.top = (height - self.h) // 2
 
