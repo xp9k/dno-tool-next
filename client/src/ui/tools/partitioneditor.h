@@ -158,7 +158,7 @@ public:
     QDialog *openRecoveryLogs();
     QAction *recoveryLogsAction() const { return m_logsAction; }
     QPushButton *agentLeaveButton() const { return m_agentLeave; }
-    QPushButton *agentConsoleButton() const { return m_agentConsole; }
+    QAction *screenAction() const { return m_screenAction; }
 
 signals:
     void runningChanged(bool running);
@@ -216,9 +216,10 @@ private:
     // Папка хранилища образов ядра (GET /clone/images/store).
     QString m_storeDir;
     QWidget *m_recoveryEntry = nullptr;
-    QPushButton *m_installerScreen = nullptr;
-    void openRecoveryScreen();
-    void openRecoveryConsole();
+    // Экран хоста по VNC через ядро: на порту VNC хоста отвечает то, что сейчас на нём
+    // (система, консоль DNO Recovery или установщик).
+    QAction *m_screenAction = nullptr;
+    void openScreen();
     QSettings *m_settings = nullptr;
     QSplitter *m_split = nullptr;
     QSplitter *m_vsplit = nullptr;
@@ -265,8 +266,6 @@ private:
     QWidget *m_agentBar = nullptr;
     QLabel *m_agentText = nullptr;
     QPushButton *m_agentLeave = nullptr;
-    // Экран консоли DNO Recovery хоста (VNC через ядро).
-    QPushButton *m_agentConsole = nullptr;
     QComboBox *m_mode = nullptr;
     QAction *m_logsAction = nullptr;
     QHash<QString, QJsonObject> m_jobs;

@@ -419,13 +419,20 @@ QWidget *PartitionEditorDialog::buildRight()
     m_refreshButton->setAutoRaise(true);
     m_refreshButton->setIconSize(QSize(16, 16));
     head->addWidget(m_refreshButton);
+    // «Экран хоста» - там же: на порту VNC хоста отвечает то, что сейчас на нём.
+    m_screenAction = new QAction(icons::icon(QStringLiteral("menu_vnc")), QStringLiteral("Экран хоста"), this);
+    m_screenAction->setProperty("dnoIconKey", QStringLiteral("menu_vnc"));
+    m_screenAction->setToolTip(QStringLiteral("Экран хоста по VNC через ядро: система, консоль DNO Recovery "
+                                              "или установщик МОС, смотря что сейчас на хосте"));
+    connect(m_screenAction, &QAction::triggered, this, &PartitionEditorDialog::openScreen);
+    auto *screenButton = new QToolButton;
+    screenButton->setObjectName(QStringLiteral("hostScreen"));
+    screenButton->setDefaultAction(m_screenAction);
+    screenButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    screenButton->setAutoRaise(true);
+    screenButton->setIconSize(QSize(16, 16));
+    head->addWidget(screenButton);
     head->addStretch(1);
-    m_installerScreen = new QPushButton(QStringLiteral("Подключиться по VNC"));
-    m_installerScreen->setObjectName(QStringLiteral("recoveryVnc"));
-    m_installerScreen->setAutoDefault(false);
-    m_installerScreen->setToolTip(QStringLiteral("Открыть экран установщика МОС через защищённый канал Recovery"));
-    head->addWidget(m_installerScreen);
-    connect(m_installerScreen, &QPushButton::clicked, this, &PartitionEditorDialog::openRecoveryScreen);
     m_progress = new QProgressBar;
     m_progress->setRange(0, 0);
     m_progress->setMaximumWidth(160);
@@ -557,12 +564,6 @@ QWidget *PartitionEditorDialog::buildRight()
     m_agentText->setWordWrap(true);
     m_agentText->setTextInteractionFlags(Qt::TextSelectableByMouse);
     agentLayout->addWidget(m_agentText, 1);
-    m_agentConsole = new QPushButton(icons::icon(QStringLiteral("menu_vnc")), QStringLiteral("Экран консоли"));
-    m_agentConsole->setProperty("dnoIconKey", QStringLiteral("menu_vnc"));
-    m_agentConsole->setToolTip(QStringLiteral("Консоль DNO Recovery хоста по VNC. Установка МОС, запущенная с консоли "
-                                              "по сети, продолжается в том же окне"));
-    agentLayout->addWidget(m_agentConsole);
-    connect(m_agentConsole, &QPushButton::clicked, this, &PartitionEditorDialog::openRecoveryConsole);
     m_agentLeave = new QPushButton(QStringLiteral("Вернуться в систему"));
     agentLayout->addWidget(m_agentLeave);
     connect(m_agentLeave, &QPushButton::clicked, this, &PartitionEditorDialog::leaveAgent);
@@ -1164,7 +1165,7 @@ void PartitionEditorDialog::rebuild()
 void PartitionEditorDialog::updateActions()
 {
     const bool running = isRunning();
-    m_installerScreen->setEnabled(!m_iid.isEmpty() && (!running || m_runAction == recovery::commands.at(recovery::Iso)));
+    m_screenAction->setEnabled(!m_iid.isEmpty() && (!running || m_runAction == recovery::commands.at(recovery::Iso)));
     const bool waiting = str(m_agents.value(m_iid), "state") == recovery::waiting;
     const bool loaded = !waiting && !m_preview.isEmpty()
                         && (!m_recoveryOnly || recoveryReady() || m_agents.value(m_iid).isEmpty());
@@ -2223,7 +2224,7 @@ void PartitionEditorDialog::onFinished(const QJsonObject &data)
         m_status->setText(ok ? QStringLiteral("DNO Recovery: готово") : error);
         const auto vnc = data.value(QStringLiteral("vnc")).toObject();
         if (ok && !vnc.isEmpty())
-            openRecoveryScreen();
+            openScreen();
         if (!ok) {
             appendLog(error);
             if (action != recovery::commands.at(recovery::Connect))
@@ -2340,7 +2341,7 @@ void PartitionEditorDialog::applyAgent(const QJsonObject &data)
             && data.value(QStringLiteral("console_screen")).toBool()) {
             m_consoleForJob.clear();
             if (iid == m_iid)
-                openRecoveryConsole();
+                openScreen();
         }
         // Если окно открыли во время восстановления связи, первый анализ мог ещё не запуститься.
         if (iid == m_iid && !isRunning() && m_ops.isEmpty() && (m_preview.isEmpty() || str(previous, "state") == recovery::waiting)
@@ -2365,9 +2366,6 @@ void PartitionEditorDialog::updateAgentBar()
                           || (recoverystate::jobProblem(jobState) && !job.value(QStringLiteral("acknowledged")).toBool());
     m_agentBar->setVisible(!agent.isEmpty() || jobShown);
     m_agentLeave->setVisible(!agent.isEmpty());
-    m_agentConsole->setVisible(str(agent, "method") == QLatin1String("recovery")
-                               && agent.value(QStringLiteral("console_screen")).toBool());
-    m_agentConsole->setEnabled(str(agent, "state") == QLatin1String("ready"));
     if (agent.isEmpty()) {
         m_agentText->setText(jobShown ? recoverystate::stateText({}, job) : QString());
         return;
@@ -2629,13 +2627,7 @@ QDialog *PartitionEditorDialog::openRecoveryLogs()
     return dialog;
 }
 
-void PartitionEditorDialog::openRecoveryScreen()
-{
-    const auto name = m_names.value(m_iid, m_iid);
-    openHostScreen(m_connection, m_iid, name, name);
-}
-
-void PartitionEditorDialog::openRecoveryConsole()
+void PartitionEditorDialog::openScreen()
 {
     const auto name = m_names.value(m_iid, m_iid);
     openHostScreen(m_connection, m_iid, name, name);
