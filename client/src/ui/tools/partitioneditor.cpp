@@ -2519,7 +2519,9 @@ QDialog *PartitionEditorDialog::openRecoveryLogs()
     auto *text = new QPlainTextEdit;
     text->setObjectName(QStringLiteral("logText"));
     text->setReadOnly(true);
-    text->setLineWrapMode(QPlainTextEdit::NoWrap);
+    // Длинные строки журнала переносятся по ширине окна: справа от списка их иначе не видно целиком.
+    text->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+    text->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     text->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     split->addWidget(list);
     split->addWidget(text);
@@ -2532,6 +2534,8 @@ QDialog *PartitionEditorDialog::openRecoveryLogs()
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
     constexpr int JobRole = Qt::UserRole + 1;
     constexpr int FileRole = Qt::UserRole + 2;
+    // Запись задания целиком (шаги, ошибка): заголовок текста журнала.
+    constexpr int RecordRole = Qt::UserRole + 3;
     // Номер заполнения: ответ прежнего «Обновить» в новый список не попадает.
     const auto fill = [this, iid, list] {
         const int generation = list->property("generation").toInt() + 1;
@@ -2559,6 +2563,7 @@ QDialog *PartitionEditorDialog::openRecoveryLogs()
                                       auto *item = new QListWidgetItem(QStringLiteral("  %1: %2").arg(
                                           when, recoverystate::jobStateText(job.value(QStringLiteral("state")).toString())));
                                       item->setData(JobRole, job.value(QStringLiteral("id")).toString());
+                                      item->setData(RecordRole, QVariant(job));
                                       item->setToolTip(recoverystate::stateText({}, job));
                                       list->insertItem(row++, item);
                                   }
@@ -2598,21 +2603,11 @@ QDialog *PartitionEditorDialog::openRecoveryLogs()
             return;
         text->setPlainText(QStringLiteral("Чтение…"));
         if (!job.isEmpty()) {
+            const QJsonObject record = item->data(RecordRole).toJsonObject();
             m_connection->request("GET", QStringLiteral("/partitions/jobs/%1/log").arg(job), QJsonValue(), {}, text,
-                                  [text](const ApiResult &result) {
-                                      if (!result.ok) {
-                                          text->setPlainText(result.message);
-                                          return;
-                                      }
-                                      QStringList lines;
-                                      for (const QJsonValue &value : result.object().value(QStringLiteral("lines")).toArray()) {
-                                          const QJsonObject line = value.toObject();
-                                          lines << QStringLiteral("%1 %2").arg(
-                                              QDateTime::fromSecsSinceEpoch(qint64(line.value(QStringLiteral("at")).toDouble()))
-                                                  .toString(QStringLiteral("HH:mm:ss")),
-                                              line.value(QStringLiteral("text")).toString());
-                                      }
-                                      text->setPlainText(lines.isEmpty() ? QStringLiteral("Журнал пуст") : lines.join(QLatin1Char('\n')));
+                                  [text, record](const ApiResult &result) {
+                                      const QJsonArray lines = result.object().value(QStringLiteral("lines")).toArray();
+                                      text->setPlainText(result.ok ? recoverystate::jobLogText(record, lines) : result.message);
                                   });
             return;
         }

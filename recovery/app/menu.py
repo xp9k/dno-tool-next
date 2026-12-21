@@ -14,6 +14,7 @@ from typing import Any
 import agent
 import diagnostics
 import job_runner
+import journal
 from boot_menu import BootMenu
 from image_menu import ImageMenu
 from disk_menu import DiskMenu
@@ -22,9 +23,35 @@ from console import (Back, TOOLS, TOOL_DISKS, TOOL_EFI, TOOL_IMAGES, TOOL_INSTAL
 from profile_efi import start_session_log
 import remote_clone as host
 
+# stderr консоли (rootfs/init): после сбоя в нём трассировка, перезапущенная консоль переносит её в журнал.
+CONSOLE_ERRORS = Path("/run/recovery.log")
+# Отметка первого запуска консоли в этой загрузке.
+CONSOLE_STARTED = Path("/run/dno-console-started")
 # Экран консоли для ядра (agent.activity) по пункту меню.
 ACTIVITY = {TOOL_INSTALL: "install", TOOL_IMAGES: "images", TOOL_DISKS: "disks", TOOL_EFI: "efi",
             TOOL_SMART: "smart", TOOL_JOURNAL: "menu", TOOL_NETWORK: "network"}
+
+
+def note_restart() -> None:
+    """Консоль запущена в этой загрузке не первый раз (прежний процесс упал): причина из stderr - в журнал,
+    файл сеанса продолжается (profile_efi.session_log_name)."""
+    restarted = CONSOLE_STARTED.exists()
+    try:
+        CONSOLE_STARTED.touch()
+        lines = [line for line in CONSOLE_ERRORS.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if line.strip()]
+    except OSError:
+        lines = []
+    if lines:
+        journal.record(("Консоль перезапущена после сбоя: " if restarted else "Сообщения консоли: ") + lines[-1])
+        journal.detail(lines[-80:])
+        try:
+            # init дописывает stderr следующего запуска в тот же файл (2>>).
+            CONSOLE_ERRORS.write_text("")
+        except OSError:
+            pass
+    elif restarted:
+        journal.record("Консоль перезапущена")
 
 
 def serial(text: str) -> None:
@@ -173,7 +200,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         action = self.operator_view()
         try:
             if action == 0:
-                self.choose("Журнал", agent.journal[::-1] or ["Пусто"], section="Журнал операций")
+                self.journal_view("Журнал операций")
             elif action == 1:
                 if self.choose("Перейти в обычный режим? Локальные инструменты меняют диски наравне с оператором.",
                                ["Отмена", "Обычный режим"], section="Сеанс оператора") == 1 and self.unlock(cancel=True):
@@ -206,7 +233,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
         action = self.job_view()
         try:
             if action == 0:
-                self.choose("Журнал", agent.journal[::-1] or ["Пусто"], section="Задание DNO Recovery")
+                self.journal_view("Задание DNO Recovery")
             elif action == 1:
                 if self.choose("Перейти в обычный режим? Локальные инструменты меняют диски наравне с оператором.",
                                ["Отмена", "Обычный режим"], section="Задание DNO Recovery") == 1 \
@@ -291,7 +318,7 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
             agent.activity = ACTIVITY.get(i, "menu")
             try:
                 if i == TOOL_JOURNAL:
-                    self.choose("Журнал", agent.journal[::-1] or ["Пусто"])
+                    self.journal_view()
                     continue
                 if i == TOOL_IMAGES and self.job and self.job["done"]:
                     self.job_progress()
@@ -355,4 +382,14 @@ if __name__ == "__main__":
     host.write_json(host.AGENT_MARK, dict(method="recovery", op=secrets.token_hex(8)))
     host.write_json(host.AGENT_CONFIG, dict(method="recovery"))
     host.step_mark = agent.step_record
-    curses.wrapper(main)
+    journal.install_excepthook()
+    note_restart()
+    try:
+        curses.wrapper(main)
+    except BaseException as error:
+        if not isinstance(error, (KeyboardInterrupt, SystemExit)):
+            journal.record(f"Сбой консоли: {type(error).__name__}: {error}")
+            # Строки, ещё не записанные на ESP; трассировку перезапущенная консоль возьмёт из stderr.
+            if not agent.lock.locked() and not host.lease_holder():
+                agent.flush_log()
+        raise

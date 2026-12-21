@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -23,6 +24,8 @@ LOG_FOLDER = "logs"
 LOG_KEEP = 10
 LOG_PERIOD = 30
 LOG_READ_MAX = 2 * 1024 * 1024
+# Имя файла журнала сеанса на эту загрузку (tmpfs): консоль, перезапущенная после сбоя, дописывает тот же файл.
+SESSION_NAME = Path("/run/dno-session-log")
 esp_lock = threading.Lock()
 
 
@@ -196,7 +199,24 @@ def write_file(folder: Path, name: str, text: str) -> None:
 
 # --- журнал сеанса на ESP ---------------------------------------------------------------------
 
-session_log = {"name": "", "written": 0}
+# written - сквозной номер первой строки journal.history, ещё не записанной в файл (journal.since).
+session_log: dict[str, Any] = {"name": "", "written": 0, "failed": False}
+
+
+def session_log_name(cfg: dict[str, Any]) -> str:
+    """Имя файла журнала этой загрузки: прежнее (консоль запущена заново) или новое по времени и виду загрузки."""
+    try:
+        name = SESSION_NAME.read_text(encoding="utf-8").strip()
+    except OSError:
+        name = ""
+    if re.fullmatch(r"[0-9A-Za-z_.-]{1,80}\.log", name):
+        return name
+    name = time.strftime("%Y%m%d-%H%M%S-") + str(cfg.get("boot") or "manual") + ".log"
+    try:
+        SESSION_NAME.write_text(name, encoding="utf-8")
+    except OSError:
+        pass
+    return name
 
 
 def start_session_log(cfg: dict[str, Any], busy: Callable[[], bool]) -> None:
@@ -204,7 +224,7 @@ def start_session_log(cfg: dict[str, Any], busy: Callable[[], bool]) -> None:
     пока идёт операция с дисками (busy), ESP не трогается."""
     if not (cfg.get("esp") or {}).get("writable"):
         return
-    session_log["name"] = time.strftime("%Y%m%d-%H%M%S-") + str(cfg.get("boot") or "manual") + ".log"
+    session_log["name"] = session_log_name(cfg)
 
     def loop() -> None:
         while True:
@@ -216,31 +236,38 @@ def start_session_log(cfg: dict[str, Any], busy: Callable[[], bool]) -> None:
 
 
 def flush_session_log(cfg: dict[str, Any]) -> None:
-    lines = journal.history[:]
-    start = session_log["written"]
-    if not session_log["name"] or start >= len(lines):
+    """Дописать в файл сеанса строки журнала, которых там ещё нет. Строки, отброшенные журналом до записи
+    (больше HISTORY_LIMIT между записями), отмечаются строкой пропуска."""
+    if not session_log["name"]:
         return
+    lines, end, skipped = journal.since(session_log["written"])
+    if not lines and not skipped:
+        return
+    if skipped:
+        lines = [time.strftime("%Y-%m-%d %H:%M:%S ") + f"... пропущено строк журнала: {skipped} ...", *lines]
 
     def append(folder: Path) -> None:
         logs = folder / LOG_FOLDER
         logs.mkdir(exist_ok=True)
         with open(logs / session_log["name"], "a", encoding="utf-8") as handle:
-            handle.write("".join(line + "\n" for line in lines[start:]))
+            handle.write("".join(line + "\n" for line in lines))
             handle.flush()
             os.fsync(handle.fileno())
         for old in sorted(logs.glob("*.log"))[:-LOG_KEEP]:
-            old.unlink()
+            if old.name != session_log["name"]:
+                old.unlink()
 
     try:
         esp_access(cfg, append)
-        session_log["written"] = len(lines)
+        session_log["written"] = end
     except Exception as error:  # noqa: BLE001 - без журнала на ESP Recovery работает
-        if start == 0:
+        if not session_log.get("failed"):
+            session_log["failed"] = True
             record(f"Журнал сеанса на разделе EFI не записан: {error}")
 
 
 def read_logs(cfg: dict[str, Any], name: str = "") -> dict[str, Any]:
-    """Журналы сеансов на ESP: список или один файл (хвост до LOG_READ_MAX)."""
+    """Журналы сеансов на ESP: список или один файл (конец до LOG_READ_MAX, как при чтении из системы)."""
     flush_session_log(cfg)
 
     def read(folder: Path) -> dict[str, Any]:
@@ -249,8 +276,7 @@ def read_logs(cfg: dict[str, Any], name: str = "") -> dict[str, Any]:
             path = logs / name
             if path.parent != logs or not path.is_file():
                 raise ValueError("Журнал не найден")
-            data = path.read_bytes()[-LOG_READ_MAX:]
-            return {"name": name, "text": data.decode("utf-8", "replace")}
+            return {"name": name, "text": host.read_tail(str(path), LOG_READ_MAX)}
         items = [{"name": p.name, "size": p.stat().st_size, "mtime": int(p.stat().st_mtime)}
                  for p in sorted(logs.glob("*.log"), reverse=True)] if logs.is_dir() else []
         return {"items": items}

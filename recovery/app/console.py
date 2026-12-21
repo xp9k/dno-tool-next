@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import curses
+import re
 import textwrap
 import time
 from pathlib import Path
 from typing import Any
 
 import agent
+import journal
 import remote_clone as host
 from core.hosts.partitions.model import size_text
 
@@ -83,6 +85,29 @@ def transfer_text() -> str:
 
 def clean(text: str) -> str:
     return " ".join(str(text).split())
+
+
+# Время в начале строки журнала (HH:MM:SS) и дата строки файла сеанса (journal.history).
+JOURNAL_TIME = re.compile(r"\d\d:\d\d:\d\d ")
+JOURNAL_DATE = re.compile(r"\d{4}-\d\d-\d\d (?=\d\d:\d\d:\d\d )")
+
+
+def wrap_entry(line: str, width: int) -> list[str]:
+    """Строка журнала по ширине width: длинная переносится, продолжение - с отступом под текстом после времени."""
+    width = max(8, width)
+    text = str(line).replace("\r", " ").replace("\n", " ").expandtabs(4).rstrip()
+    indent = " " * 9 if JOURNAL_TIME.match(text) and width >= 30 else "  " if width >= 20 else ""
+    return textwrap.wrap(text, width, subsequent_indent=indent, break_on_hyphens=False) or [""]
+
+
+def journal_rows(lines: list[str], width: int, rows: int) -> list[str]:
+    """Строки экрана для колонки журнала: новые записи сверху, длинные переносятся, не больше rows строк."""
+    out: list[str] = []
+    for line in reversed(lines):
+        if len(out) >= rows:
+            break
+        out += wrap_entry(line, width)
+    return out[:max(0, rows)]
 
 
 class Console:
@@ -297,7 +322,7 @@ class Console:
             width = split - 4
             self.put(top, 2, "ЖУРНАЛ ОПЕРАЦИЙ", self.accent)
             rows = max(0, self.h - 3 - top - 1)
-            lines = agent.journal[::-1][:rows] or ["Пусто"]
+            lines = journal_rows(agent.journal, width, rows) or ["Пусто"]
             for i, line in enumerate(lines):
                 self.put(top + 1 + i, 2, line, 0, width)
             self.put(self.h - 2, 2, "Компьютером управляет оператор. Локальные инструменты - F9.", self.warn)
@@ -358,7 +383,7 @@ class Console:
                     row += 1
             row += 1
             self.put(row, 2, "ЖУРНАЛ", self.accent)
-            for i, line in enumerate(agent.journal[::-1][:max(0, self.h - 4 - row)]):
+            for i, line in enumerate(journal_rows(agent.journal, width, self.h - 4 - row)):
                 self.put(row + 1 + i, 2, line, 0, width)
             if running:
                 self.put(self.h - 2, 2, "Не выключайте компьютер: идёт изменение дисков.", self.warn)
@@ -376,6 +401,58 @@ class Console:
                 return 1
             if key == curses.KEY_F10 and job.get("state") == "failed":
                 return 2
+
+    def journal_view(self, section: str = "") -> None:
+        """Журнал сеанса целиком (journal.history, не только последние строки экрана): новые записи сверху,
+        длинные строки переносятся по ширине экрана. ↑ ↓ - строка, PgUp / PgDn - страница, Home / End -
+        начало и конец; Esc, Backspace, Enter, F4 - назад. Пока журнал листают, новые записи не сдвигают вид."""
+        offset = 0
+        total = 0
+        wrapped: dict[int, list[str]] = {}
+        width = 0
+        while True:
+            self.screen.timeout(1000)
+            self.header(section or TOOLS[TOOL_JOURNAL][0])
+            if width != self.w - 4:
+                width, wrapped = self.w - 4, {}
+            lines, end, _ = journal.since(0)
+            first = end - len(lines)
+            for number in [n for n in wrapped if n < first]:
+                del wrapped[number]
+            body: list[str] = []
+            for number in range(end - 1, first - 1, -1):
+                rows = wrapped.get(number)
+                if rows is None:
+                    rows = wrapped[number] = wrap_entry(JOURNAL_DATE.sub("", lines[number - first], count=1), width)
+                body += rows
+            if offset and total:
+                offset += max(0, len(body) - total)
+            total = len(body)
+            self.put(2, 2, f"Записей в сеансе: {len(lines)}. Новые сверху.", self.accent)
+            top = 4
+            capacity = max(1, self.h - top - 3)
+            offset = min(max(0, offset), max(0, len(body) - capacity))
+            for i, row in enumerate(body[offset:offset + capacity]):
+                self.put(top + i, 2, row, 0, width)
+            if not body:
+                self.put(top, 2, "Пусто", self.warn)
+            elif len(body) > capacity:
+                self.put(self.h - 2, 2, f"Строки {offset + 1}-{min(len(body), offset + capacity)} из {len(body)}",
+                         self.bright)
+            self.put(self.h - 1, 0, "  ↑ ↓  Строка    PgUp / PgDn  Страница    Home / End    Esc/Backspace  Назад"
+                     .ljust(self.w), self.bar)
+            key = self.screen.getch()
+            if key in BACK_KEYS or key in (10, 13, curses.KEY_ENTER, curses.KEY_F4):
+                return
+            if key in (curses.KEY_UP, curses.KEY_DOWN):
+                offset += 1 if key == curses.KEY_DOWN else -1
+            elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+                offset += capacity if key == curses.KEY_NPAGE else -capacity
+            elif key == curses.KEY_HOME:
+                offset = 0
+            elif key == curses.KEY_END:
+                offset = len(body)
+            offset = min(max(0, offset), max(0, len(body) - capacity))
 
     def choose(self, title: str, options: list[str], main: bool = False, section: str = "", start: int = 0,
                preview: Any = None, preview_rows: int = 0) -> int:

@@ -4,6 +4,7 @@
 
 #include <QDateTime>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QStringList>
 
 namespace dno::recoverystate {
@@ -106,6 +107,57 @@ QString jobProgressText(const QJsonObject &job)
     }
     const QString head = QStringLiteral("шаг %1 из %2").arg(step + 1).arg(total);
     return text.isEmpty() ? head : head + QStringLiteral(": ") + text;
+}
+
+QString jobLogText(const QJsonObject &job, const QJsonArray &lines)
+{
+    const auto when = [](const QJsonValue &seconds) {
+        return QDateTime::fromSecsSinceEpoch(qint64(seconds.toDouble())).toString(QStringLiteral("dd.MM.yyyy HH:mm"));
+    };
+    QStringList out;
+    out << QStringLiteral("Задание %1").arg(str(job, "id"));
+    QString created = QStringLiteral("Создано: %1").arg(when(job.value(QStringLiteral("created"))));
+    if (!str(job, "author").isEmpty())
+        created += QStringLiteral(", автор: %1").arg(str(job, "author"));
+    out << created;
+    QString state = QStringLiteral("Состояние: %1").arg(jobStateText(str(job, "state")));
+    if (job.value(QStringLiteral("finished")).toDouble() > 0)
+        state += QStringLiteral(" (%1)").arg(when(job.value(QStringLiteral("finished"))));
+    if (!str(job, "error").isEmpty())
+        state += QStringLiteral(": ") + str(job, "error");
+    out << state;
+    const QJsonArray steps = job.value(QStringLiteral("steps")).toArray();
+    if (!steps.isEmpty()) {
+        out << QString() << QStringLiteral("Шаги:");
+        for (const QJsonValue &value : steps) {
+            const QJsonObject step = value.toObject();
+            const QString state = str(step, "state");
+            const QString mark = state == QLatin1String("done")      ? QStringLiteral("✓")
+                                 : state == QLatin1String("failed")  ? QStringLiteral("✗")
+                                 : state == QLatin1String("running") ? QStringLiteral("▶")
+                                                                     : QStringLiteral("·");
+            const QString number = QString::number(step.value(QStringLiteral("index")).toInt() + 1);
+            QString line = QStringLiteral("  %1 %2. %3").arg(mark, number, str(step, "text"));
+            if (!str(step, "error").isEmpty())
+                line += QStringLiteral(": ") + str(step, "error");
+            out << line;
+        }
+    }
+    out << QString() << QStringLiteral("Журнал:");
+    if (lines.isEmpty())
+        out << QStringLiteral("  пуст");
+    static const QRegularExpression ownTime(QStringLiteral("^\\d\\d:\\d\\d:\\d\\d "));
+    for (const QJsonValue &value : lines) {
+        const QJsonObject line = value.toObject();
+        const QString text = str(line, "text");
+        if (ownTime.match(text).hasMatch())
+            out << text;
+        else
+            out << QDateTime::fromSecsSinceEpoch(qint64(line.value(QStringLiteral("at")).toDouble()))
+                           .toString(QStringLiteral("HH:mm:ss "))
+                       + text;
+    }
+    return out.join(QLatin1Char('\n'));
 }
 
 QString stateText(const QJsonObject &agent, const QJsonObject &job)

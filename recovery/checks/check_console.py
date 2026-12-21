@@ -398,6 +398,15 @@ for w, h in ((60, 20), (80, 25), (160, 50)):
         assert "ЖУРНАЛ ОПЕРАЦИЙ" in page and "Изменение разделов" in page and "192.168.1.103" in page
         assert page.index("Изменение разделов") < page.index("Чтение разметки")
         assert all(name not in page for name, _ in TOOLS[:5])
+# Длинная строка журнала при сведениях справа переносится по ширине колонки, а не обрезается.
+LONG = "10:00:10 Сервер: Изменение разделов: " + "слово " * 30 + "конец"
+menu.agent.journal[:] = ["10:00:00 Чтение разметки", LONG]
+for w, h in ((60, 20), (80, 25), (160, 50)):
+    ui = console(w, h, [curses.KEY_F4])
+    assert ui.operator_view() == 0
+    page = "\n".join(ui.screen.rows)
+    assert "конец" in page and "Чтение разметки" in page, page
+    assert page.index("конец") < page.index("Чтение разметки")
 ui = console(80, 25, [curses.KEY_F9, curses.KEY_DOWN, 10])
 ui.operator = True
 ui.operator_screen()
@@ -632,7 +641,52 @@ for w, h in ((60, 20), (80, 25), (106, 33), (160, 50)):
     page = "\n".join(ui.screen.rows)
     assert "Задание не выполнено" in page and "нет места" in page and "F9" in page
     assert console(w, h, [curses.KEY_F10]).job_view() == 2
+    menu.agent.journal[:] = ["10:00:00 Задание j1", LONG]
+    ui = console(w, h, [curses.KEY_F4])
+    assert ui.job_view() == 0
+    assert "конец" in "\n".join(ui.screen.rows), "\n".join(ui.screen.rows)
 job_runner.state.clear()
+
+# Журнал целиком: весь сеанс (больше 300 строк экрана), новые сверху, длинные строки переносятся,
+# PgDn листает, End - самые старые записи, новые записи не сдвигают листаемый вид.
+import journal
+
+journal.history.clear()
+journal.history_start = 0
+for n in range(400):
+    journal.record(f"запись {n}")
+journal.record("Длинная " + "строка " * 40 + "хвост")
+ui = console(80, 25, [27])
+ui.journal_view()
+page = "\n".join(ui.screen.rows)
+assert "хвост" in page and "Записей в сеансе: 401" in page and "запись 399" in page, page
+assert all(len(row.rstrip()) <= 80 for row in ui.screen.rows)
+ui = console(80, 25, [curses.KEY_NPAGE, 27])
+ui.journal_view()
+page = "\n".join(ui.screen.rows)
+assert "запись 399" not in page and "Строки 19-36 из" in page, page
+ui = console(80, 25, [curses.KEY_END, 27])
+ui.journal_view()
+page = "\n".join(ui.screen.rows)
+assert "запись 0 " in page, page
+assert "запись 399" not in page and "запись 380" not in page
+
+
+class Growing(Screen):
+    """Новая запись журнала между кадрами просмотра."""
+
+    def getch(self):
+        key = super().getch()
+        journal.record("новая")
+        return key
+
+
+with patch.object(curses, "has_colors", return_value=False):
+    ui = menu.Menu(Growing(80, 25, [curses.KEY_NPAGE, curses.KEY_NPAGE, 27]))
+ui.next_refresh = float("inf")
+ui.journal_view()
+# Две страницы вниз и по новой записи после каждой: вид сдвинут на них, а не на страницу выше.
+assert "Строки 39-56 из" in "\n".join(ui.screen.rows), "\n".join(ui.screen.rows)
 menu.agent.profile = {}
 # Длинная строка состояния бежит по кругу, пока она видна, экран перерисовывается чаще.
 import ssl

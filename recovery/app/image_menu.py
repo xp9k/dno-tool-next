@@ -8,7 +8,7 @@ from typing import Any
 
 import agent
 import remote_clone as host
-from console import BACK_KEYS, Back, Console
+from console import BACK_KEYS, Back, Console, journal_rows
 from core.hosts.partitions import model
 
 
@@ -374,10 +374,8 @@ class ImageMenu(Console):
             self.put(2, 2, f"Установка {name}: передача установщика", self.bright)
             self.put(4, 2, f"Состояние: {agent.status}")
             self.put(5, 2, f"Прошло: {duration_text(time.monotonic() - start)}")
-            row = 7
-            for line in agent.journal[-(self.h - 10):][::-1]:
-                self.put(row, 2, line[: self.w - 4])
-                row += 1
+            for row, line in enumerate(journal_rows(agent.journal, self.w - 4, self.h - 10), 7):
+                self.put(row, 2, line, 0, self.w - 4)
             self.put(self.h - 1, 0, "  Esc  В меню (установка продолжится)".ljust(self.w), self.bar)
             self.screen.refresh()
             if self.screen.getch() in BACK_KEYS:

@@ -57,6 +57,20 @@ polled = threading.Event()
 # Команды, которые не дают отметок шагов: им не нужна подмена step_mark (её держит задание).
 QUIET = ("agent-status", "job-log", "recovery-logs", "store-reply", "core-refuse", "inspect", "efi-inspect",
          "lease", "unlease", "cleanup", "cancel")
+# Перезагрузку после shutdown выполняет один из каналов ядра.
+rebooting = threading.Lock()
+
+
+def flush_log() -> None:
+    """Журнал сеанса на ESP перед уходом (перезагрузка, выключение, ISO, сбой консоли): иначе пропадут
+    строки после последней записи."""
+    try:
+        from profile_efi import flush_session_log
+
+        if profile:
+            flush_session_log(profile)
+    except Exception:  # noqa: BLE001 - уход не зависит от журнала
+        pass
 
 
 def announce_leaving(kind: str, wait: float = 4) -> None:
@@ -67,13 +81,23 @@ def announce_leaving(kind: str, wait: float = 4) -> None:
     if connected.is_set():
         polled.clear()
         polled.wait(wait)
-    try:
-        from profile_efi import flush_session_log
+    flush_log()
 
-        if profile:
-            flush_session_log(profile)
-    except Exception:  # noqa: BLE001 - уход не зависит от журнала
-        pass
+
+def note_result(title: str, command: str, result: Any) -> None:
+    """Итог команды сервера в журнал: пояснения (notes, warnings) и ошибка потока образа (код и текст
+    DNOCLONE-ERROR); сам ответ уходит серверу как прежде."""
+    if not isinstance(result, dict):
+        return
+    for key in ("notes", "warnings"):
+        items = result.get(key)
+        for item in items if isinstance(items, list) else []:
+            record(f"{title}: {item}")
+    if command in ("send", "receive") and result.get("code"):
+        err = str(result.get("err") or "").splitlines()
+        reasons = [line[len(host.ERROR_MARK):] for line in err if line.startswith(host.ERROR_MARK)] or \
+            [line for line in err if line.strip() and not line.startswith("DNOCLONE-")][-1:]
+        record(f"{title}: ошибка, код {result['code']}" + (f": {reasons[-1]}" if reasons else ""))
 
 
 def network(dev: str, cfg: dict[str, Any]) -> None:
@@ -387,8 +411,10 @@ def serve_channel(cfg: dict[str, Any], automatic: bool, cancel: threading.Event,
                                   "part-apply": "Изменение разделов", "efi-apply": "Изменение UEFI",
                                   "part-mount": "Подключение раздела", "part-unmount": "Отключение раздела",
                                   "live": "Запуск установщика", "agent-leave": "Перезагрузка",
-                                  "prepare": "Подготовка разделов", "receive": "Приём образа",
-                                  "send": "Передача образа", "finalize": "Завершение операции"}.get(args[0])
+                                  "prepare": "Подготовка разделов", "undo": "Возврат разделов",
+                                  "receive": "Приём образа", "send": "Передача образа",
+                                  "finalize": "Завершение операции"}.get(args[0])
+                        title = "Сервер: " + (action or args[0])
                         if args[0] in STAGES:
                             operation["stage"] = STAGES[args[0]]
                         if action:
@@ -412,9 +438,11 @@ def serve_channel(cfg: dict[str, Any], automatic: bool, cancel: threading.Event,
                                     previous["result"] = image_stream(args, sock, reader)
                                 else:
                                     previous["result"] = execute(args, cfg["public_key_cert"])
+                            if args[0] not in QUIET:
+                                note_result(title, args[0], previous["result"])
                         except Exception as error:
                             previous["error"] = str(error)
-                            record(str(error))
+                            record(f"{title}: {error}" if action else str(error))
                         finally:
                             if args[0] not in QUIET:
                                 host.step_mark = step_record
@@ -454,8 +482,11 @@ def serve_channel(cfg: dict[str, Any], automatic: bool, cancel: threading.Event,
                 shutdown.set()
                 break
             cancel.wait(delay)
-    if shutdown.is_set():
+    if shutdown.is_set() and rebooting.acquire(blocking=False):
+        record("Перезагрузка по запросу сервера" if leaving == "reboot" else
+               "Перезагрузка: 30 минут без связи с сервером и без операций")
         time.sleep(2)
+        flush_log()
         os.sync()
         subprocess.run(["reboot", "-f"], check=True)
 

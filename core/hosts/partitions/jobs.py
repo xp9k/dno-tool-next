@@ -77,6 +77,11 @@ def _clip(text: Any) -> str:
     return " ".join(str(text or "").split())[:TEXT_LIMIT]
 
 
+def _clip_line(text: Any) -> str:
+    """Строка журнала: отступ (список операций задания) сохраняется, управляющие символы - пробелы."""
+    return "".join(ch if ch.isprintable() else " " for ch in str(text or "").rstrip())[:TEXT_LIMIT]
+
+
 class RecoveryJobs:
     """Записи заданий в базе ядра; изменения публикуются событием partitions.job."""
 
@@ -207,11 +212,18 @@ class RecoveryJobs:
         return self._emit(job_id)
 
     def add_log(self, job_id: str, lines: list[str], replace: bool = False) -> None:
-        """Строки журнала задания (replace - журнал целиком, с раздела EFI хоста)."""
-        lines = [_clip(line) for line in lines if str(line).strip()]
+        """Строки журнала задания (replace - журнал целиком, с раздела EFI хоста). Файл на разделе EFI
+        Recovery пишет после шагов, поэтому последние строки, полученные по ходу, бывают только у ядра:
+        журнал ядра, который начинается строками файла и длиннее его, остаётся."""
+        lines = [_clip_line(line) for line in lines if str(line).strip()]
         with self._lock, self.storage.transaction():
             if replace:
-                self.storage.execute("DELETE FROM {t:job_log} WHERE job_id=?", (job_id,), notify=False)
+                current = [row[0] for row in self.storage.query(
+                    "SELECT text FROM {t:job_log} WHERE job_id=? ORDER BY seq", (job_id,))]
+                if len(current) >= len(lines) and current[:len(lines)] == lines:
+                    lines, replace = [], False
+                else:
+                    self.storage.execute("DELETE FROM {t:job_log} WHERE job_id=?", (job_id,), notify=False)
             start = self.log_size(job_id)
             room = max(0, LOG_LIMIT - start)
             now = time.time()

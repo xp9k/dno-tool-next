@@ -28,7 +28,7 @@ from core.hosts.partitions import model
 
 import journal
 from journal import record, step_record
-from profile_efi import esp_access, write_file
+from profile_efi import esp_access, flush_session_log, write_file
 
 # Состояние для консоли и ядра (agent-status): id, state (checking, running, done, failed), step, total,
 # text, error, steps [[состояние, ошибка], ...].
@@ -236,5 +236,6 @@ def return_to_system(cfg: dict[str, Any]) -> None:
             host.efi_bootmgr(["-n", entry])
         except Exception as error:  # noqa: BLE001 - загрузка пойдёт по порядку UEFI
             record(f"Следующая загрузка не задана ({error}): загрузка по порядку UEFI")
+    flush_session_log(cfg)
     os.sync()
     subprocess.run(["reboot", "-f"], check=True)

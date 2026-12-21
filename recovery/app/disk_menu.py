@@ -9,6 +9,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
+import agent
 from console import Back, Console
 import remote_clone as host
 from core.hosts.partitions import model
@@ -137,10 +138,13 @@ class DiskMenu(Console):
         self.header("Диски и разделы")
         self.line(2, "Применение изменений. Не выключайте питание.")
         self.screen.refresh()
+        agent.record(f"Консоль: изменение разметки {disk['path']}")
         reply = host.part_apply(dict(op=secrets.token_hex(8), steps=plan["steps"]))
         notes = list((reply or {}).get("notes") or [])
         if op["op"] == "check" and not notes:
             notes.append(f"Проверка {op['part']}: ошибок не найдено")
+        for note in notes:
+            agent.record(note)
         self.dialog("Проверка завершена" if op["op"] == "check" else "Изменения применены", [*steps, *notes])
 
     # ------------------------------------------------------------------ загрузка UEFI
@@ -172,6 +176,7 @@ class DiskMenu(Console):
         self.screen.erase()
         self.line(1, "Копирование. Не выключайте питание.")
         self.screen.refresh()
+        agent.record(f"Консоль: поблочная копия {src['path']} в {dst['path']}")
         started = time.monotonic()
         last = 0.0
 
@@ -199,6 +204,9 @@ class DiskMenu(Console):
         notes = list(reply.get("warnings", []))
         if src["uuid"] and host.blkid(dst["path"]).get("uuid") == src["uuid"]:
             notes.append("UUID совпадают. Отключите копию перед загрузкой ОС.")
+        agent.record(f"Поблочная копия {src['path']} в {dst['path']} завершена")
+        for note in notes:
+            agent.record(note)
         self.dialog("Копирование завершено", notes or ["Готово"])
 
     def filesystem(self) -> str:
@@ -240,6 +248,7 @@ class DiskMenu(Console):
                 raise ValueError("Файл с таким именем уже есть на USB. Он остался без изменений.") from None
         finally:
             host.run(["umount", str(EXPORT_ROOT)])
+        agent.record(f"Файл {filename} ({model.size_text(size)}) записан на USB {device}")
         self.dialog("Файл записан", [f"{device}:/{filename}", model.size_text(size)])
 
     def export_report(self, lines: list[str]) -> None:

@@ -8114,9 +8114,28 @@ def recovery(params):
 # взял его (при загрузке, до выполнения: задание выполняется не больше одного раза), job.expired.json -
 # Recovery загрузился позже срока и задание не выполнял, job.log - журнал хода, job.result.json - итог.
 JOB_FILES = ("job.json", "job.running.json", "job.expired.json", "job.log", "job.result.json")
-# Журналы сеансов Recovery на разделе EFI (каждая загрузка - файл).
+# Журналы сеансов Recovery на разделе EFI (каждая загрузка - файл): читается конец не больше LOG_READ_MAX.
 RECOVERY_LOGS = "logs"
+LOG_READ_MAX = 2 * MIB
 JOB_MAX = 4 * MIB
+
+
+def read_tail(path, limit=None):
+    """Конец текстового файла не больше limit (LOG_READ_MAX) байт с начала строки; отрезанное начало - первой
+    строкой."""
+    limit = limit or LOG_READ_MAX
+    size = os.path.getsize(path)
+    with open(path, "rb") as handle:
+        if size > limit:
+            handle.seek(size - limit)
+        data = handle.read(limit)
+    if size <= limit:
+        return data.decode("utf-8", "replace")
+    cut = data.find(b"\n")
+    if cut >= 0:
+        data = data[cut + 1:]
+    size_text = ("%.1f МиБ" % (size / MIB)).replace(".", ",") if size >= MIB else "%d КиБ" % max(1, size // 1024)
+    return "... начало журнала не показано: файл %s, показан конец ...\n" % size_text + data.decode("utf-8", "replace")
 
 
 def recovery_job_files(action, folder, params):
@@ -8128,8 +8147,7 @@ def recovery_job_files(action, folder, params):
         if name:
             if name not in names:
                 raise OpError("Нет журнала %s" % name)
-            with open(posixpath.join(logs, name), "rb") as handle:
-                return {"name": name, "text": handle.read(2 * MIB).decode("utf-8", "replace")}
+            return {"name": name, "text": read_tail(posixpath.join(logs, name))}
         return {"items": [{"name": n, "size": os.path.getsize(posixpath.join(logs, n)),
                            "mtime": int(os.path.getmtime(posixpath.join(logs, n)))} for n in names]}
     job = str(params.get("job") or "")
