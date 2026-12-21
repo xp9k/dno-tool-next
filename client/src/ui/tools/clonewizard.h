@@ -5,6 +5,10 @@
 // радиокнопками или открытый образ, разметка полосами, выбор разделов, действие), цели и план
 // (дерево с флажками, анализ, раскладка с правкой в ячейках), параметры (путь данных, сжатие, число
 // одновременных целей, подтверждение), выполнение (ход по хостам и разделам с анимацией, журнал).
+// Перенос на цели идёт в работающей системе или заданием DNO Recovery (цель перезагружается в Recovery,
+// где ни один её раздел не подключён, ядро переносит разделы туда, затем цель возвращается в систему).
+// Переносить можно отмеченные разделы или диск целиком (отметка диска в таблице источника): диск цели
+// размечается заново, лишнее место остаётся, достаётся последнему разделу или делится между разделами данных.
 // Работу выполняет ядро (`/clone/runs`, `/clone/plan`, события `clone.*`); вид окна и последние
 // параметры запуска - раздел [ui.clone] config.conf.
 
@@ -73,6 +77,7 @@ public:
                      RunResultColumn, RunColumnCount };
     static constexpr int ChoiceRole = Qt::UserRole + 70;
     static constexpr int KeyRole = Qt::UserRole + 71;
+    static constexpr int DiskRole = Qt::UserRole + 72;
     static constexpr int ProgressRole = Qt::UserRole + 72;
     static constexpr int FlowRole = Qt::UserRole + 73;
     // Целей в волне: от 1 до ParallelMax (предел ядра).
@@ -116,6 +121,17 @@ public:
     QPushButton *abortButton() const { return m_abort; }
     QCheckBox *confirmBox() const { return m_confirm; }
     QCheckBox *rebootBox() const { return m_reboot; }
+    // Диск источника целиком (пусто - отмеченные разделы): новая таблица на диске цели, разделы на прежних местах.
+    QString wholeDisk() const { return m_wholeDisk; }
+    void setWholeDisk(const QString &path);
+    // Диск цели для диска целиком: выбор окна, иначе диск с тем же путём, иначе первый.
+    QString targetDiskFor(const QString &iid) const;
+    void setTargetDisk(const QString &iid, const QString &path);
+    QComboBox *targetDiskBox() const { return m_targetDisk; }
+    QComboBox *alignBox() const { return m_align; }
+    // Где выполнить перенос на цели: в работающей системе или заданием DNO Recovery.
+    QComboBox *runModeBox() const { return m_runMode; }
+    bool recoveryJobMode() const;
     QCheckBox *compressBox() const { return m_compress; }
     QSlider *parallelSlider() const { return m_parallel; }
     QCheckBox *screenBox() const { return m_screen; }
@@ -205,6 +221,8 @@ private:
     void refreshPlanView();
     void refreshPlanBars(const QString &currentKey);
     void refreshSummary();
+    // Режим «Выполнить»: что доступно на шагах плана и параметров.
+    void applyRunMode();
     void setTargetStatus(const QString &iid, int part, const QString &text, const QString &toolTip = {}, bool error = false);
     // Состояние цели в дереве: монитор темы (default, online, offline), отметка и строки подсказки.
     void describeTarget(const QString &iid, QString *monitor, int *badge, QStringList *lines, bool *error) const;
@@ -280,6 +298,14 @@ private:
     QTextBrowser *m_summary = nullptr;
     QCheckBox *m_confirm = nullptr;
     QCheckBox *m_reboot = nullptr;
+    QComboBox *m_runMode = nullptr;
+    QWidget *m_diskRow = nullptr;
+    QComboBox *m_targetDisk = nullptr;
+    QComboBox *m_align = nullptr;
+    QString m_wholeDisk;
+    QHash<QString, QString> m_diskTargets;  // iid цели -> диск цели (диск целиком)
+    bool m_diskSyncing = false;
+    HintLabel *m_runModeHint = nullptr;
     QPushButton *m_dryRun = nullptr;
 
     QSplitter *m_runSplitter = nullptr;

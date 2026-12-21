@@ -65,6 +65,7 @@ from core.setup import recovery_image, recovery_keys
 from protocol.recovery import INSTALLER_DESKTOP, ISO_PERCENT, SCREEN_SOURCE, RecoveryTarget
 from core.errors import Busy, Invalid, NotFound
 from core.hosts.clone.remote import WINDOW, Aborted, CloneConnection, ConnectSettings, RemoteError
+from core.hosts.clone.plan import layout_shape  # noqa: F401 - сверка раскладки диска, её берёт и консоль
 from core.hosts.clone.service import Stale
 from core.hosts.partitions import efi, model
 from core.hosts import screen as host_screen
@@ -152,10 +153,6 @@ class _BackInSystem(Exception):
 
 
 
-def layout_shape(layout: list[dict[str, Any]]) -> list[list[Any]]:
-    """Раскладка диска из образа для сверки: номер, начало, размер и раздел образа каждого раздела."""
-    return sorted([int(e.get("number") or 0), int(e.get("start") or 0), int(e.get("size") or 0), str(e.get("key") or "")]
-                  for e in layout)
 
 @dataclass(eq=False)
 class _Run:
@@ -185,6 +182,10 @@ class _Run:
     released: threading.Event = field(default_factory=threading.Event)
     # Задание Recovery «диск из образа»: проверенное восстановление (_check_image_job).
     restore: dict[str, Any] | None = None
+    # Задание Recovery для цели клонирования (dispatch_clone_job): {text, disks, partuuids, accept}.
+    clone: dict[str, Any] | None = None
+    # Наблюдатель запуска без окна (запуск клонирования): получает те же события, что и окно.
+    listener: Callable[[str, dict[str, Any]], None] | None = None
 
 
 class PartitionService:
@@ -811,6 +812,12 @@ class PartitionService:
 
     def _event(self, run: _Run, kind: str, data: dict[str, Any]) -> None:
         self._publish(kind, {"client_id": run.client_id, "run_id": run.run_id, "iid": run.iid, **data})
+        listener = getattr(run, "listener", None)
+        if listener is not None:
+            try:
+                listener(kind, data)
+            except Exception:  # noqa: BLE001 - наблюдатель не должен ронять запуск
+                log.exception("Наблюдатель запуска %s", run.run_id)
 
     def _state(self, run: _Run, state: str, phase: str, percent: int | None = None,
                done: int | None = None, total: int | None = None) -> None:
@@ -1500,20 +1507,83 @@ class PartitionService:
 
     # ------------------------------------------------------------------ задание DNO Recovery
 
+    def _status_params(self, connection: CloneConnection, iid: str) -> tuple[str, dict[str, Any]]:
+        """Адрес ядра для Recovery и параметры проверки DNO Recovery на хосте (recovery status)."""
+        peer = self._recovery_address(self._core_address(connection))
+        params: dict[str, Any] = dict(action="status", op=uuid.uuid4().hex, peer=peer, port=self._recovery_port(),
+                                      public_key_cert=recovery_keys.public_certificate(),
+                                      password=self._recovery_password(), sha256=recovery_image.SHA256,
+                                      screen_port=self._screen_port(iid))
+        try:
+            params["size"] = recovery_image.IMAGE.stat().st_size
+        except OSError:
+            params["size"] = 0
+        return peer, params
+
+    # ------------------------------------------------------------------ задание Recovery для клонирования
+
+    def recovery_check(self, iid: str, connection: CloneConnection) -> dict[str, Any]:
+        """Проверка цели клонирования без изменений: годится ли DNO Recovery хоста для задания. Ответ: reason
+        (пусто - годится), install (задание сначала поставит или обновит Recovery)."""
+        if self.jobs is None:
+            return {"reason": "Задания DNO Recovery недоступны", "install": False}
+        _peer, params = self._status_params(connection, iid)
+        reply = connection.run_script(["recovery", _encode(params)], timeout=180)
+        target = RecoveryTarget.model_validate(reply["target"]).model_dump()
+        self._remember_target(iid, target)
+        return {"reason": self.job_reason(iid), "install": bool(self._recovery_targets[iid]["install"])}
+
+    def dispatch_clone_job(self, iid: str, inspect: dict[str, Any], clone: dict[str, Any], owner: Any = None,
+                           listener: Callable[[str, dict[str, Any]], None] | None = None,
+                           abort: threading.Event | None = None) -> dict[str, Any]:
+        """Задание DNO Recovery для цели клонирования (выполняется в потоке запуска клонирования): проверка
+        Recovery на хосте (нет или устарел - ставится), свежий анализ сверяется с inspect (разметка, по которой
+        строился план), задание «перенос с сервера» на раздел EFI и перезагрузка. Дальше Recovery задания сам
+        просит перенос запросом консоли job_restore, его принимает clone["accept"]. Ответ - итог запуска
+        ({ok, error, job, notes, stale}).
+
+        clone: text - строка задания, disks - диски цели, которые меняет план, partuuids - разделы, которые
+        план заменяет, accept(session, request, inspect, mapping, reply) - приём запроса Recovery."""
+        device = self._device(iid)
+        if self.jobs is None:
+            raise Invalid("Задания DNO Recovery недоступны")
+        if not clone.get("disks") or not callable(clone.get("accept")):
+            raise Invalid("Нет дисков задания или приёма переноса")
+        run = _Run(f"clone:{iid}", "clone-" + uuid.uuid4().hex[:16], iid, "recovery_job", device,
+                   {"fingerprint": model.fingerprint(inspect), "confirm": True})
+        run.owner, run.clone, run.listener = owner, clone, listener
+        if abort is not None:
+            run.abort = abort
+        run.released.set()
+        with self._lock:
+            if iid in self._busy:
+                raise Busy("С разметкой хоста уже работает другой запуск")
+            self._busy[iid] = run.run_id
+            self._runs[run.run_id] = run
+        self._work(run)
+        return dict(run.finished or {"ok": False, "error": "Задание не передано"})
+
+    def job_state(self, job_id: str) -> dict[str, Any]:
+        """Состояние задания для запуска клонирования: {state, error}; задания нет - state пустой."""
+        record = self.jobs.get(job_id, steps=False) if self.jobs is not None else None
+        return {"state": record["state"], "error": record["error"]} if record else {"state": "", "error": ""}
+
+    def agent_phase(self, iid: str) -> str:
+        """Что сейчас с DNO Recovery хоста (фаза сеанса) - для строки цели клонирования."""
+        session = self.agents.get(iid)
+        return session.phase if session is not None else ""
+
+    def forget_job(self, job_id: str) -> None:
+        """Перенос задания закончен или не нужен: ядро больше не примет его запрос job_restore."""
+        with self._lock:
+            self._image_jobs.pop(job_id, None)
+
     def _recovery_job(self, run: _Run, connection: CloneConnection, result: dict[str, Any]) -> None:
         """Задание: проверка Recovery и разметки, задание на раздел EFI, перезагрузка. Дальше - _job_monitor."""
         if self.jobs is None:
             raise RemoteError("Задания DNO Recovery недоступны")
         self._state(run, "preparing", "Проверка DNO Recovery на хосте")
-        peer = self._recovery_address(self._core_address(connection))
-        params: dict[str, Any] = dict(action="status", op=uuid.uuid4().hex, peer=peer, port=self._recovery_port(),
-                                      public_key_cert=recovery_keys.public_certificate(),
-                                      password=self._recovery_password(), sha256=recovery_image.SHA256,
-                                      screen_port=self._screen_port(run.iid))
-        try:
-            params["size"] = recovery_image.IMAGE.stat().st_size
-        except OSError:
-            params["size"] = 0
+        peer, params = self._status_params(connection, run.iid)
         reply = connection.run_script(["recovery", _encode(params)], timeout=180)
         target = RecoveryTarget.model_validate(reply["target"]).model_dump()
         self._remember_target(run.iid, target)
@@ -1565,6 +1635,23 @@ class PartitionService:
                                         "но после восстановления Recovery на хосте не останется")
             with self._lock:
                 self._image_jobs[job_id] = dict(spec, iid=run.iid)
+        elif run.clone is not None:
+            # Цель клонирования: перенос выполняет ядро, когда Recovery задания попросит его (job_restore). Вид
+            # задания тот же, что у «диска из образа»: Recovery проверяет диски и ждёт итога переноса.
+            touched = {str(path) for path in run.clone["disks"]}
+            missing = touched - {str(disk.get("path") or "") for disk in fresh.get("disks") or []}
+            if missing:
+                raise Stale("На хосте нет дисков плана (%s): постройте план заново" % ", ".join(sorted(missing)),
+                            [run.iid])
+            texts = [str(run.clone.get("text") or "Клонирование разделов")]
+            job = {"id": job_id, "version": 1, "kind": "image", "ops": [], "total": 1, "texts": texts,
+                   "restore": {"target": sorted(touched)[0], "transfer": "clone"}}
+            if target["partuuid"] and target["partuuid"] in (run.clone.get("partuuids") or ()):
+                self._note(run, result, "Раздел EFI с DNO Recovery заменяется копией: задание выполнится из памяти, "
+                                        "но после переноса Recovery на хосте не останется")
+            with self._lock:
+                self._image_jobs[job_id] = {"iid": run.iid, "clone": run.clone["accept"],
+                                            "disks": model.job_disks(fresh, touched)}
         else:
             checked = model.simulate(fresh, run.body["operations"], offline=True, locked=[target["partuuid"]])
             if not checked["ok"]:
@@ -1588,6 +1675,7 @@ class PartitionService:
             session.link = self._job_link(run.iid, run.device.host, peer)
         except Exception as error:
             self.jobs.update(job_id, state="cancelled", error="Задание не передано: %s" % error, acknowledged=1)
+            self.forget_job(job_id)
             raise
         session.link.boot_before = session.boot_before
         session.link.machine_before = str(identity.get("machine_id") or "")
@@ -1599,6 +1687,7 @@ class PartitionService:
         except Exception as error:
             self.jobs.update(job_id, state="cancelled", error="Задание не передано: %s" % error, acknowledged=1)
             self.agents.drop(session, state="failed", error=str(error) or type(error).__name__)
+            self.forget_job(job_id)
             raise
         boot = str(reply.get("boot_id") or session.boot_before)
         machine = str(reply.get("machine_id") or session.link.machine_before)
@@ -1609,7 +1698,10 @@ class PartitionService:
         self.agents.update(session, state="rebooting", phase="Хост перезагружается в DNO Recovery для задания")
         connection.close()
         result["job"] = job_id
-        if run.restore is not None:
+        if run.clone is not None:
+            result["notes"].append("Задание передано хосту. Хост перезагружается в DNO Recovery и ждёт переноса "
+                                   "разделов, затем вернётся в систему")
+        elif run.restore is not None:
             result["notes"].append("Задание передано хосту. Хост перезагружается в DNO Recovery, получит образ с "
                                    "сервера, восстановит диск и вернётся в систему")
         else:

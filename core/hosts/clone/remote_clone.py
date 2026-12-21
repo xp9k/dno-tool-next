@@ -812,8 +812,10 @@ def build_inventory(nodes, tables, mountinfo, swaps, fstab, holders=None):
             part["fstab_mount"] = fstab_mount(entries, part)
             part["system"] = "/" in targets
             esp = part["parttype"] == ESP_GUID or ptype in ("ef", "0xef")
-            part["role"] = ("system" if part["system"] else "swap" if part["fstype"] == "swap"
-                            else "efi" if esp or "/boot/efi" in targets else "boot" if "/boot" in targets else "data")
+            # В агенте и DNO Recovery разделы системы не подключены: роль - по строке fstab установленной системы.
+            points = targets or ([part["fstab_mount"]] if part["fstab_mount"] else [])
+            part["role"] = ("system" if part["system"] or "/" in points else "swap" if part["fstype"] == "swap"
+                            else "efi" if esp or "/boot/efi" in points else "boot" if "/boot" in points else "data")
             disk["partitions"].append(part)
             if disk["table"] == "dos":
                 if part["extended"]:

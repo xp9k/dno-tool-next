@@ -184,6 +184,7 @@ CloneInspect parseCloneInspect(const QJsonObject &data)
         disk.size = num(object, "size");
         disk.usable = object.value(QStringLiteral("usable")).toBool(true);
         disk.newTable = object.value(QStringLiteral("new_table")).toBool();
+        disk.whole = object.value(QStringLiteral("whole")).toBool();
         for (const QJsonValue &regionValue : object.value(QStringLiteral("free")).toArray()) {
             const QJsonObject region = regionValue.toObject();
             disk.free.append({num(region, "start"), num(region, "size")});
@@ -230,6 +231,11 @@ ClonePlan parseClonePlan(const QJsonObject &data)
         target.iid = str(object, "iid");
         target.reason = str(object, "reason");
         target.okRows = int(num(object, "ok_rows"));
+        const QJsonObject whole = object.value(QStringLiteral("disk")).toObject();
+        target.wholeDisk = str(whole, "target");
+        target.diskRemove = strings(whole.value(QStringLiteral("remove")));
+        target.diskWarnings = strings(whole.value(QStringLiteral("warnings")));
+        target.diskRecovery = whole.value(QStringLiteral("recovery")).toBool();
         for (const QJsonValue &rowValue : object.value(QStringLiteral("rows")).toArray()) {
             const QJsonObject r = rowValue.toObject();
             ClonePlanRow row;
@@ -447,10 +453,16 @@ QList<PartitionDisk> clonePlanBars(const CloneInspect &inspect, const ClonePlanT
             }
         }
         QList<Range> freeRanges;
-        for (const auto &region : disk.free)
-            freeRanges.append({region.first, region.first + region.second});
+        // Диск целиком: прежних разделов после переноса нет, место - весь диск.
+        const bool whole = plan && plan->wholeDisk == disk.path;
+        if (whole)
+            freeRanges.append({qint64(1024 * 1024), disk.size});
+        for (const auto &region : disk.free) {
+            if (!whole)
+                freeRanges.append({region.first, region.first + region.second});
+        }
         for (const ClonePartition &part : disk.partitions) {
-            if (part.extended)
+            if (part.extended || whole)
                 continue;
             PartitionSegment segment = partitionSegment(part);
             if (const ClonePlanRow *row = replaced.value(part.path)) {
@@ -547,6 +559,10 @@ QList<PartitionDisk> cloneCurrentBars(const CloneInspect &inspect, const ClonePl
             if (part.extended)
                 continue;
             PartitionSegment segment = partitionSegment(part);
+            if (plan && plan->wholeDisk == disk.path) {
+                segment.replaced = true;
+                segment.toolTip += QStringLiteral("\nДиск переносится целиком: раздел будет удалён");
+            }
             if (const ClonePlanRow *row = replaced.value(part.path)) {
                 const bool merge = row->action == QLatin1String("merge");
                 segment.replaced = !merge;

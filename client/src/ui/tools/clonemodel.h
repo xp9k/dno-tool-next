@@ -49,6 +49,7 @@ struct CloneDisk {
     qint64 size = 0;
     bool usable = true;
     bool newTable = false;
+    bool whole = false;  // диск образа сохранён целиком (его можно перенести целиком)
     QList<ClonePartition> partitions;
     QList<QPair<qint64, qint64>> free;  // начало, размер
 };
@@ -105,6 +106,11 @@ struct ClonePlanTarget {
     QString reason;
     int okRows = 0;
     QList<ClonePlanRow> rows;
+    // Диск целиком: диск цели (новая таблица, прежние разделы удаляются), они же и предупреждения плана диска.
+    QString wholeDisk;
+    QStringList diskRemove;
+    QStringList diskWarnings;
+    bool diskRecovery = false;  // диск занят в системе: перенос возможен заданием DNO Recovery
 };
 
 struct ClonePlan {

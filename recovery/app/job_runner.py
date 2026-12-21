@@ -2,7 +2,8 @@
 
 Задание «диск из образа» (kind image) - наоборот, со связью: проверив диск, Recovery просит сервер
 восстановить его (запрос консоли job_restore: образ лежит на сервере), ждёт итога и так же возвращается в
-систему или остаётся оператору.
+систему или остаётся оператору. Так же идёт перенос разделов на цель клонирования (restore.transfer clone):
+сервер переносит разделы с хоста-источника или образа, Recovery ждёт итога.
 
 Порядок: блокировка дисков (lease), свежая разметка, сопоставление дисков по признакам (номера устройств
 в Recovery могут отличаться), проверка отпечатка и очереди (model.simulate offline), пробный прогон,
@@ -177,7 +178,7 @@ def run(cfg: dict[str, Any]) -> bool:
 
 
 def _run_image(job: dict[str, Any], texts: list[str]) -> bool:
-    """Диск из образа: проверка диска задания, запрос переноса серверу, ожидание итога."""
+    """Диск из образа или цель клонирования: проверка дисков задания, запрос переноса серверу, ожидание итога."""
     import agent
 
     record("Задание %s, хост %s: %s" % (state["id"], job.get("host") or "?", texts[0] if texts else "образ"))
@@ -202,7 +203,8 @@ def _run_image(job: dict[str, Any], texts: list[str]) -> bool:
                 raise JobError("Нет связи с сервером: образ не получен")
         try:
             reply = agent.ask_core("job_restore", {"job": state["id"], "target": target}, timeout=600)
-            record("Сервер начал восстановление диска %s" % target)
+            clone = (job.get("restore") or {}).get("transfer") == "clone"
+            record("Сервер начал перенос разделов" if clone else "Сервер начал восстановление диска %s" % target)
             done = agent.wait_reply(reply["id"] + ":done", time.monotonic() + RESTORE_WAIT)
         except ValueError as error:
             raise JobError(str(error)) from None

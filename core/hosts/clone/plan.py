@@ -11,6 +11,7 @@ btrfs - на лету, ext2/3/4 - сразу (смонтированный от�
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -700,6 +701,19 @@ def _place_shrunk(rows: dict[str, dict], parts, state: _State) -> None:
                 cursor += row["size"]
 
 
+def offline_view(inspect: dict[str, Any]) -> dict[str, Any]:
+    """Разметка цели, какой её увидит задание DNO Recovery: система не загружена, ни один раздел не подключён
+    и не занят подкачкой, сеансов и программ на разделах нет. Строки fstab и роли разделов остаются: Recovery
+    читает fstab установленной системы."""
+    view = copy.deepcopy(inspect)
+    for disk in view.get("disks") or []:
+        for part in disk.get("partitions") or []:
+            part.update(mountpoints=[], mounted_ro=False, swap_active=False, system=False)
+            part.pop("users", None)
+            part.pop("sessions", None)
+    return view
+
+
 def plan_all(sources: list[dict[str, Any]], targets: dict[str, dict[str, Any]],
              pins: dict[str, dict[str, str]] | None = None, allow_reboot: bool = False) -> dict[str, list[dict[str, Any]]]:
     pins = pins or {}
@@ -717,7 +731,8 @@ def fingerprint(inspect: dict[str, Any]) -> list:
 
 
 def plan_hash(source_iid: str, sources: list[dict[str, Any]], source_inspect: dict[str, Any],
-              plans: dict[str, list[dict[str, Any]]], targets: dict[str, dict[str, Any]]) -> str:
+              plans: dict[str, list[dict[str, Any]]], targets: dict[str, dict[str, Any]], recovery: bool = False) -> str:
+    """recovery - план для заданий DNO Recovery (другой отпечаток, чем у такого же плана в системе)."""
     data = {
         "source": source_iid,
         "parts": [[s["key"], s["kind"], (s.get("uuid") or "").lower(), s["size"]] for s in sources],
@@ -728,8 +743,41 @@ def plan_hash(source_iid: str, sources: list[dict[str, Any]], source_inspect: di
                                    for r in rows]}
                     for iid, rows in sorted(plans.items())},
     }
+    if recovery:
+        data["recovery_job"] = True
     text = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def recovery_pins(rows: list[dict[str, Any]], mapping: dict[str, str]) -> dict[str, str]:
+    """Выбор каждой строки плана (и точка подключения нового раздела) с путями этой загрузки цели: план в DNO
+    Recovery строится заново по тем же выборам. mapping - прежний путь диска или раздела -> путь в Recovery."""
+    pins: dict[str, str] = {}
+    for row in rows:
+        choice = str(row.get("choice") or "")
+        kind, sep, rest = choice.partition(":")
+        if sep and kind == "free":
+            disk, _, origin = rest.rpartition(":")
+            choice = f"free:{mapping.get(disk, disk)}:{origin}"
+        elif sep:
+            choice = f"{kind}:{mapping.get(rest, rest)}"
+        pins[row["key"]] = choice or "skip"
+        if row.get("action") in ("free", "shrink"):
+            pins["mount:" + row["key"]] = row.get("mount") or ""
+    return pins
+
+
+def row_shape(row: dict[str, Any], mapping: dict[str, str] | None = None) -> list[Any]:
+    """Что строка плана делает с разметкой цели (пути - через mapping): так план в DNO Recovery сверяется с
+    подтверждённым в программе."""
+    mapping = mapping or {}
+
+    def path(value: Any) -> str:
+        return mapping.get(str(value or ""), str(value or ""))
+
+    return [row["key"], row["action"], path(row.get("device")), path(row.get("disk")), int(row.get("start") or 0),
+            int(row.get("size") or 0), str(row.get("mount") or ""), path(row.get("shrink")),
+            int(row.get("shrink_to") or 0), bool(row.get("image")), bool(row.get("swap"))]
 
 
 def validate_against(inspect: dict[str, Any], fresh: dict[str, Any]) -> str:
@@ -1062,6 +1110,13 @@ def _align_disk(info: dict[str, Any], rows: list[dict[str, Any]], growable: dict
     if grown:
         info["warnings"].append("Размеры разделов изменены: " + ", ".join(
             f"{e['number']} ({'+' if d > 0 else '-'}{size_text(abs(d))})" for e, d in grown))
+
+
+def layout_shape(layout: list[dict[str, Any]]) -> list[list[Any]]:
+    """Раскладка диска целиком для сверки (план в программе и в DNO Recovery, на других именах устройств):
+    номер, начало, размер и раздел источника каждого раздела."""
+    return sorted([int(e.get("number") or 0), int(e.get("start") or 0), int(e.get("size") or 0), str(e.get("key") or "")]
+                  for e in layout)
 
 
 def disk_steps(info: dict[str, Any]) -> list[dict[str, Any]]:

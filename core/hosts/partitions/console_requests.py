@@ -27,7 +27,9 @@
   restore (`accepted` с объёмом данных и именем файла, затем `<id>:done`).
 - job_restore {job, target} - задание «диск из образа» (исполнитель задания Recovery): файл образа и выбор диска
   ядро берёт из своего задания (от хоста - только номер задания и путь диска в этой загрузке), строит план по
-  свежему анализу и сверяет раскладку с подтверждённой в программе; ответы как у restore.
+  свежему анализу и сверяет раскладку с подтверждённой в программе; ответы как у restore. Задание цели
+  клонирования (мастер «Диски и резервные копии») ядро передаёт запуску клонирования, который ждёт эту цель:
+  он сверяет план по разметке в Recovery и сам отвечает «<id>:done» после переноса.
 Прежняя консоль присылает один раздел (`key`, `choice`) и читает поля первой строки плана в корне ответа.
 Ход восстановления виден окнам в фазе сеанса (событие partitions.agent).
 """
@@ -330,6 +332,8 @@ class ConsoleRequests:
         if spec is None or spec["iid"] != session.iid or (session.job or {}).get("id") != job_id:
             raise Invalid("Сервер не знает это задание восстановления (сервер перезапускался после передачи "
                           "задания): образ не передан, восстановите диск заново")
+        if spec.get("clone") is not None:
+            return self._job_clone(session, request, spec)
         target = request.get("target")
         if not isinstance(target, str) or not target.startswith("/dev/"):
             raise Invalid("Неверный диск задания")
@@ -356,6 +360,19 @@ class ConsoleRequests:
         with self._service.job_restore(session.iid):
             run_id = self._start(session, request, body, _Progress(self, session, str(request["id"]), summary["name"]))
         return {"accepted": True, "run_id": run_id, "total": total}
+
+    def _job_clone(self, session: Any, request: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+        """Задание цели клонирования: свежая разметка в Recovery, пути дисков и разделов этой загрузки, затем запрос
+        уходит запуску клонирования (он ждёт цель и выполняет перенос; итог - ответ «:done»)."""
+        from core.hosts.partitions import model
+
+        data = session.link.inspect(session.boot_id)
+        self._service.remember(session.iid, data)
+        try:
+            mapping = model.path_map(spec.get("disks") or [], data)
+        except model.ModelError as error:
+            raise Invalid(f"Диски хоста не совпадают с заданием: {error}") from None
+        return spec["clone"](session, request, data, mapping, self.reply)
 
     def _restore(self, session: Any, request: dict[str, Any]) -> dict[str, Any]:
         iid = session.iid

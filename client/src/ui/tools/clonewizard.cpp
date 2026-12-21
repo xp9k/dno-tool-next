@@ -445,6 +445,13 @@ QWidget *CloneWizardDialog::buildSourcePage()
     connect(m_parts, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem *item, int column) {
         if (m_planSyncing || column != PartNameColumn)
             return;
+        const QString disk = item->data(PartNameColumn, DiskRole).toString();
+        if (!disk.isEmpty()) {
+            // Таблица перестраивается после обработки сигнала: элемент ещё нужен Qt.
+            const QString wanted = item->checkState(PartNameColumn) == Qt::Checked ? disk : QString();
+            QTimer::singleShot(0, this, [this, wanted] { setWholeDisk(wanted); });
+            return;
+        }
         const QString key = item->data(PartNameColumn, KeyRole).toString();
         if (key.isEmpty())
             return;
@@ -525,6 +532,65 @@ QWidget *CloneWizardDialog::buildTargetsPage()
                                             QStringLiteral("Действие"), QStringLiteral("Раздел цели"),
                                             QStringLiteral("Размер"), QStringLiteral("Подключение"),
                                             QStringLiteral("Примечание")});
+    // Где выполнить перенос: в системе цели или в DNO Recovery (корень и занятые разделы заменяются без
+    // перезагрузок по одной, ядро ведёт перенос в Recovery и возвращает цель в систему).
+    auto *modeRow = new QHBoxLayout;
+    modeRow->addWidget(new QLabel(QStringLiteral("Выполнить:")));
+    m_runMode = new QComboBox;
+    m_runMode->addItem(QStringLiteral("В работающей системе"), QStringLiteral("system"));
+    m_runMode->addItem(QStringLiteral("Заданием DNO Recovery (с перезагрузкой)"), QStringLiteral("recovery_job"));
+    modeRow->addWidget(m_runMode);
+    modeRow->addStretch(1);
+    rightLayout->addLayout(modeRow);
+    m_runModeHint = new HintLabel(QStringLiteral("Цель перезагружается в DNO Recovery: разделы системы там не подключены, "
+                                                 "поэтому заменяется и корень. Recovery, которого на цели нет или который "
+                                                 "устарел, ставится сам. После переноса цель возвращается в систему, при "
+                                                 "ошибке Recovery остаётся ждать оператора."));
+    m_runModeHint->setWordWrap(true);
+    rightLayout->addWidget(m_runModeHint);
+    connect(m_runMode, &QComboBox::currentIndexChanged, this, [this] {
+        // Выбор с перезагрузкой или отключением на лету в Recovery не нужен: те же разделы заменяются как есть.
+        const bool recovery = recoveryJobMode();
+        for (auto &own : m_pins) {
+            for (auto it = own.begin(); it != own.end(); ++it) {
+                const QString kind = it.value().section(QLatin1Char(':'), 0, 0);
+                if (recovery && (kind == QLatin1String("replace_live") || kind == QLatin1String("replace_reboot")))
+                    it.value() = QStringLiteral("replace:") + it.value().section(QLatin1Char(':'), 1);
+                else if (recovery && kind == QLatin1String("shrink_reboot"))
+                    it.value() = QStringLiteral("shrink:") + it.value().section(QLatin1Char(':'), 1);
+            }
+        }
+        applyRunMode();
+        m_planTimer->start();
+        updateNavigation();
+    });
+    // Диск целиком: диск цели (у каждой цели свой выбор) и лишнее место, как при восстановлении из образа.
+    m_diskRow = new QWidget;
+    auto *diskLayout = new QHBoxLayout(m_diskRow);
+    diskLayout->setContentsMargins(0, 0, 0, 0);
+    diskLayout->addWidget(new QLabel(QStringLiteral("Диск цели:")));
+    m_targetDisk = new QComboBox;
+    m_targetDisk->setToolTip(QStringLiteral("Диск выбранной цели, который размечается заново: все его разделы удаляются"));
+    diskLayout->addWidget(m_targetDisk, 1);
+    diskLayout->addWidget(new QLabel(QStringLiteral("Лишнее место:")));
+    m_align = new QComboBox;
+    m_align->addItem(QStringLiteral("Оставить свободным (разделы как на источнике)"), QStringLiteral("keep"));
+    m_align->addItem(QStringLiteral("Растянуть последний раздел до конца диска"), QStringLiteral("last"));
+    m_align->addItem(QStringLiteral("Распределить между разделами данных пропорционально"), QStringLiteral("spread"));
+    m_align->setToolTip(QStringLiteral("Если диск цели больше диска источника. Растягиваются только разделы, файловая "
+                                       "система которых создаётся заново: EFI, /boot, подкачка и копии образом "
+                                       "остаются прежнего размера"));
+    diskLayout->addWidget(m_align, 1);
+    rightLayout->addWidget(m_diskRow);
+    m_diskRow->hide();
+    connect(m_targetDisk, &QComboBox::currentIndexChanged, this, [this] {
+        if (!m_diskSyncing && !m_planIid.isEmpty())
+            setTargetDisk(m_planIid, m_targetDisk->currentData().toString());
+    });
+    connect(m_align, &QComboBox::currentIndexChanged, this, [this] {
+        if (!m_diskSyncing)
+            m_planTimer->start();
+    });
     m_reboot = new QCheckBox(QStringLiteral("Разрешить перезагрузку целей"));
     m_reboot->setToolTip(QStringLiteral("Сжатие системного ext4 (до загрузки системы) и замена занятых разделов вроде /var "
                                         "(при загрузке они не подключаются). Цель перезагружается до переноса, а после "
@@ -761,6 +827,18 @@ void CloneWizardDialog::restoreState()
     m_parallel->setValue(std::clamp(m_settings->value(QStringLiteral("parallel"), 4).toInt(), 1, int(ParallelMax)));
     m_screen->setChecked(m_settings->value(QStringLiteral("screen"), false).toBool());
     m_compress->setChecked(m_settings->value(QStringLiteral("compression"), QStringLiteral("auto")).toString() != QLatin1String("off"));
+    // Режим ставится последним: в Recovery путь данных - только через ядро, а сохранённый выбор пути остаётся.
+    m_align->setCurrentIndex(std::max(0, m_align->findData(m_settings->value(QStringLiteral("disk_align"),
+                                                                               QStringLiteral("keep")).toString())));
+    const bool directSaved = m_direct->isChecked();
+    const bool screenSaved = m_screen->isChecked();
+    m_runMode->setCurrentIndex(std::max(0, m_runMode->findData(m_settings->value(QStringLiteral("run_mode"),
+                                                                                    QStringLiteral("system")).toString())));
+    applyRunMode();
+    if (!recoveryJobMode()) {
+        m_direct->setChecked(directSaved);
+        m_screen->setChecked(screenSaved);
+    }
 }
 
 void CloneWizardDialog::setVariant(Variant variant)
@@ -827,9 +905,14 @@ void CloneWizardDialog::saveState()
     m_settings->setValue(QStringLiteral("target_splitter"), m_targetSplitter->saveState());
     m_settings->setValue(QStringLiteral("run_splitter"), m_runSplitter->saveState());
     m_settings->setValue(QStringLiteral("plan_header"), m_planView->header()->saveState());
-    m_settings->setValue(QStringLiteral("transport"), m_direct->isChecked() ? QStringLiteral("direct") : QStringLiteral("relay"));
+    m_settings->setValue(QStringLiteral("run_mode"), m_runMode->currentData().toString());
+    m_settings->setValue(QStringLiteral("disk_align"), m_align->currentData().toString());
+    // В режиме Recovery путь данных и экран выключены: сохраняется прежний выбор для работы в системе.
+    if (!recoveryJobMode()) {
+        m_settings->setValue(QStringLiteral("transport"), m_direct->isChecked() ? QStringLiteral("direct") : QStringLiteral("relay"));
+        m_settings->setValue(QStringLiteral("screen"), m_screen->isChecked());
+    }
     m_settings->setValue(QStringLiteral("parallel"), m_parallel->value());
-    m_settings->setValue(QStringLiteral("screen"), m_screen->isChecked());
     m_settings->setValue(QStringLiteral("compression"), m_compress->isChecked() ? QStringLiteral("auto") : QStringLiteral("off"));
 }
 
@@ -894,6 +977,7 @@ void CloneWizardDialog::setPage(int page)
     m_dryRun->setVisible(!save);
     m_compress->setText(save ? QStringLiteral("Сжимать файлы образа (zstd, если он есть на источнике, иначе gzip)")
                              : QStringLiteral("Сжимать поток (zstd или gzip, если они есть на всех хостах волны)"));
+    applyRunMode();
     if (page == TargetsPage) {
         refreshTargets();
         if (m_plan.hash.isEmpty())
@@ -955,6 +1039,7 @@ void CloneWizardDialog::updateNavigation()
     m_toTargets->setEnabled(!m_running);
     m_toImage->setEnabled(!m_running && !imageSource());
     m_dryRun->setEnabled(!m_running && !m_plan.hash.isEmpty());
+    m_runMode->setEnabled(!m_running);
     emit navigationChanged();
 }
 
@@ -1152,6 +1237,7 @@ void CloneWizardDialog::sourceChanged()
     }
     m_shownSource = iid;
     m_selected.clear();
+    m_wholeDisk.clear();
     m_plan = {};
     refreshSource();
     refreshTargets();
@@ -1235,6 +1321,22 @@ void CloneWizardDialog::refreshSource()
         return;
     }
     const CloneInspect &inspect = m_inspects[iid];
+    if (!m_wholeDisk.isEmpty()) {
+        // Диск целиком: переносятся все читаемые разделы диска и подкачка (по свежему анализу).
+        m_selected.clear();
+        bool found = false;
+        for (const CloneDisk &disk : inspect.disks) {
+            if (disk.path != m_wholeDisk)
+                continue;
+            found = true;
+            for (const ClonePartition &part : disk.partitions) {
+                if (part.available || part.swap)
+                    m_selected.insert(part.key, part.swap);
+            }
+        }
+        if (!found)
+            m_wholeDisk.clear();
+    }
     if (!inspect.hostname.isEmpty() && !imageSource())
         m_sourceTitle->setText(QStringLiteral("Источник: %1 (%2)").arg(hostName(iid), inspect.hostname));
     const QColor disabled = palette().color(QPalette::Disabled, QPalette::Text);
@@ -1249,6 +1351,19 @@ void CloneWizardDialog::refreshSource()
         font.setBold(true);
         top->setFont(PartNameColumn, font);
         top->setFlags(Qt::ItemIsEnabled);
+        top->setData(PartNameColumn, DiskRole, disk.path);
+        // Диск целиком: таблица GPT или MBR с читаемыми разделами; у образа - диск, сохранённый целиком.
+        const bool anyAvailable = std::any_of(disk.partitions.cbegin(), disk.partitions.cend(),
+                                              [](const ClonePartition &part) { return part.available; });
+        const bool wholeOk = imageSource() ? disk.whole
+                                           : anyAvailable && (disk.table == QLatin1String("gpt") || disk.table == QLatin1String("dos"));
+        if (wholeOk) {
+            top->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+            top->setCheckState(PartNameColumn, m_wholeDisk == disk.path ? Qt::Checked : Qt::Unchecked);
+            top->setToolTip(PartNameColumn, QStringLiteral("Отметьте диск, чтобы перенести его целиком: на диске цели "
+                                                           "создаётся та же таблица разделов, разделы встают на прежние "
+                                                           "места, прежние разделы диска цели удаляются"));
+        }
         for (const ClonePartition &part : disk.partitions) {
             auto *item = new QTreeWidgetItem(top);
             item->setText(PartNameColumn, part.path);
@@ -1263,7 +1378,9 @@ void CloneWizardDialog::refreshSource()
             item->setData(PartNameColumn, ChoiceRole, part.swap);
             Qt::ItemFlags flags = Qt::ItemIsEnabled | Qt::ItemIsSelectable;
             if (part.available || part.swap) {
-                flags |= Qt::ItemIsUserCheckable;
+                // Диск целиком: разделы отмечены самим диском.
+                if (m_wholeDisk.isEmpty())
+                    flags |= Qt::ItemIsUserCheckable;
                 item->setFlags(flags);
                 item->setCheckState(PartNameColumn, m_selected.contains(part.key) ? Qt::Checked : Qt::Unchecked);
                 item->setText(PartMethodColumn, part.swap ? QString() : cloneMethodText(part.method));
@@ -1505,18 +1622,95 @@ QJsonObject CloneWizardDialog::selectionBody() const
             values.insert(it.key(), it.value());
         pins.insert(iid, values);
     }
+    if (!m_wholeDisk.isEmpty() && !saveMode()) {
+        // Диск целиком: разделы задаёт диск, у каждой цели свой диск.
+        QJsonObject disks;
+        for (const QString &iid : targets)
+            disks.insert(iid, targetDiskFor(iid));
+        return {{QStringLiteral("source"), sourceIid()},
+                {QStringLiteral("partitions"), QJsonArray()},
+                {QStringLiteral("targets"), QJsonArray::fromStringList(targets)},
+                {QStringLiteral("disk"), QJsonObject{{QStringLiteral("image"), m_wholeDisk},
+                                                     {QStringLiteral("target"), m_wholeDisk},
+                                                     {QStringLiteral("targets"), disks},
+                                                     {QStringLiteral("align"), m_align->currentData().toString()}}},
+                {QStringLiteral("allow_reboot"), false},
+                {QStringLiteral("recovery_job"), recoveryJobMode()}};
+    }
     return {{QStringLiteral("source"), sourceIid()},
             {QStringLiteral("partitions"), partitions},
             {QStringLiteral("targets"), QJsonArray::fromStringList(targets)},
             {QStringLiteral("pins"), pins},
-            {QStringLiteral("allow_reboot"), m_reboot->isChecked()}};
+            {QStringLiteral("allow_reboot"), !recoveryJobMode() && m_reboot->isChecked()},
+            {QStringLiteral("recovery_job"), recoveryJobMode()}};
+}
+
+void CloneWizardDialog::setWholeDisk(const QString &path)
+{
+    if (path == m_wholeDisk)
+        return;
+    m_wholeDisk = path;
+    m_selected.clear();
+    m_plan = {};
+    refreshSource();  // выбор разделов по диску
+    applyRunMode();
+    if (currentPage() == TargetsPage)
+        m_planTimer->start();
+}
+
+QString CloneWizardDialog::targetDiskFor(const QString &iid) const
+{
+    const CloneInspect inspect = m_inspects.value(iid);
+    const QString chosen = m_diskTargets.value(iid);
+    const auto has = [&inspect](const QString &path) {
+        return std::any_of(inspect.disks.cbegin(), inspect.disks.cend(), [&path](const CloneDisk &d) { return d.path == path; });
+    };
+    if (!chosen.isEmpty() && (!inspect.valid || has(chosen)))
+        return chosen;
+    if (has(m_wholeDisk) || inspect.disks.isEmpty())
+        return m_wholeDisk;
+    return inspect.disks.first().path;
+}
+
+void CloneWizardDialog::setTargetDisk(const QString &iid, const QString &path)
+{
+    if (iid.isEmpty() || path.isEmpty() || targetDiskFor(iid) == path)
+        return;
+    m_diskTargets.insert(iid, path);
+    m_planTimer->start();
+}
+
+bool CloneWizardDialog::recoveryJobMode() const
+{
+    // Сохранение образа идёт с хоста-источника, целей нет.
+    return m_runMode && !saveMode() && m_runMode->currentData().toString() == QLatin1String("recovery_job");
+}
+
+void CloneWizardDialog::applyRunMode()
+{
+    const bool recovery = recoveryJobMode();
+    // Диск целиком размечается одной командой: сжатия и замены с перезагрузкой у него нет.
+    m_reboot->setVisible(!recovery && m_wholeDisk.isEmpty());
+    m_diskRow->setVisible(!m_wholeDisk.isEmpty() && !saveMode());
+    m_runModeHint->setVisible(recovery);
+    // В Recovery поток идёт только через ядро, своего экрана хода у цели нет (на экране - консоль Recovery).
+    m_direct->setEnabled(!recovery);
+    m_screen->setEnabled(!recovery);
+    const QString why = recovery ? QStringLiteral("При переносе заданием DNO Recovery поток идёт через ядро, "
+                                                  "ход показывает консоль Recovery на экране цели")
+                                 : QString();
+    m_direct->setToolTip(why);
+    m_screen->setToolTip(why);
+    if (recovery)
+        m_relay->setChecked(true);
 }
 
 QJsonObject CloneWizardDialog::optionsBody() const
 {
-    return {{QStringLiteral("transport"), m_direct->isChecked() ? QStringLiteral("direct") : QStringLiteral("relay")},
+    const bool recovery = recoveryJobMode();
+    return {{QStringLiteral("transport"), !recovery && m_direct->isChecked() ? QStringLiteral("direct") : QStringLiteral("relay")},
             {QStringLiteral("parallel"), m_parallel->value()},
-            {QStringLiteral("screen"), m_screen->isChecked()},
+            {QStringLiteral("screen"), !recovery && m_screen->isChecked()},
             {QStringLiteral("compression"), m_compress->isChecked() ? QStringLiteral("auto") : QStringLiteral("off")},
             {QStringLiteral("confirm"), m_confirm->isChecked()},
             {QStringLiteral("plan_hash"), m_plan.hash}};
@@ -1727,6 +1921,25 @@ void CloneWizardDialog::refreshPlanView()
             title += QStringLiteral(" (%1)").arg(inspectSummary(m_inspects.value(m_planIid)));
         m_planTitle->setText(title);
     }
+    // Диск целиком: диски показанной цели и её выбор.
+    m_diskSyncing = true;
+    m_targetDisk->clear();
+    if (!m_wholeDisk.isEmpty() && inspected) {
+        for (const CloneDisk &disk : m_inspects.value(m_planIid).disks) {
+            QString text = QStringLiteral("%1 (%2)").arg(disk.path, cloneSizeText(disk.size));
+            if (!disk.model.isEmpty())
+                text += QStringLiteral(" ") + disk.model;
+            m_targetDisk->addItem(text, disk.path);
+        }
+        m_targetDisk->setCurrentIndex(std::max(0, m_targetDisk->findData(targetDiskFor(m_planIid))));
+    }
+    m_targetDisk->setEnabled(!m_running && m_targetDisk->count() > 0);
+    m_align->setEnabled(!m_running);
+    m_diskSyncing = false;
+    if (target && !target->diskWarnings.isEmpty())
+        m_planTitle->setToolTip(target->diskWarnings.join(QLatin1Char('\n')));
+    else
+        m_planTitle->setToolTip(QString());
     if (!target) {
         m_currentBar->setDisks(inspected ? cloneCurrentBars(m_inspects.value(m_planIid), nullptr) : QList<PartitionDisk>());
         m_currentBar->setPlaceholder(inspected ? QString() : QStringLiteral("Цель ещё не проанализирована"));
@@ -1838,6 +2051,11 @@ void CloneWizardDialog::refreshSummary()
                        .arg(hostName(sourceIid()).toHtmlEscaped())
                        .arg(m_selected.size())
                        .arg(m_plan.targets.size());
+    if (recoveryJobMode())
+        html += QStringLiteral("<p><b>Заданием DNO Recovery:</b> каждая цель перезагрузится в DNO Recovery (нет на "
+                               "цели или устарел - сначала поставится), перенос пойдёт там через ядро, затем цель "
+                               "вернётся в систему. При ошибке Recovery останется на цели и будет ждать оператора. "
+                               "Окно должно оставаться открытым до конца переноса.</p>");
     QStringList skipped;
     for (const QString &iid : targetIids()) {
         if (m_inspectErrors.contains(iid))
@@ -1851,7 +2069,19 @@ void CloneWizardDialog::refreshSummary()
         html += QStringLiteral("<p><b>%1</b>").arg(hostName(target.iid).toHtmlEscaped());
         if (!target.reason.isEmpty())
             html += QStringLiteral(" <span style='color:#d93025'>%1</span>").arg(target.reason.toHtmlEscaped());
-        html += QStringLiteral("</p><ul>");
+        if (target.diskRecovery && !recoveryJobMode())
+            html += QStringLiteral(" (диск занят системой: выберите «Выполнить: заданием DNO Recovery»)");
+        html += QStringLiteral("</p>");
+        if (!target.wholeDisk.isEmpty()) {
+            html += QStringLiteral("<p><span style='color:#d93025'>Диск %1 размечается заново (%2 целиком)%3</span></p>")
+                        .arg(target.wholeDisk.toHtmlEscaped(), m_wholeDisk.toHtmlEscaped(),
+                             target.diskRemove.isEmpty() ? QString()
+                             : QStringLiteral(": удаляются %1").arg(target.diskRemove.join(QStringLiteral(", ")).toHtmlEscaped()));
+            destroyed += int(target.diskRemove.size());
+            for (const QString &warning : target.diskWarnings)
+                html += QStringLiteral("<p style='color:gray'>%1</p>").arg(warning.toHtmlEscaped());
+        }
+        html += QStringLiteral("<ul>");
         for (const ClonePlanRow &row : target.rows) {
             QString line = row.key.toHtmlEscaped() + QStringLiteral(": ");
             if (row.action == QLatin1String("replace")) {
@@ -1890,7 +2120,10 @@ void CloneWizardDialog::cloneClicked()
     const int targets = int(m_plan.targets.size());
     const auto answer = QMessageBox::warning(
         this, QStringLiteral("Клонирование разделов"),
-        QStringLiteral("Перенести разделы на целей: %1? Данные заменяемых разделов будут уничтожены.").arg(targets),
+        (recoveryJobMode()
+             ? QStringLiteral("Перенести разделы на целей: %1? Цели перезагрузятся в DNO Recovery, перенос пойдёт там. "
+                              "Данные заменяемых разделов будут уничтожены.")
+             : QStringLiteral("Перенести разделы на целей: %1? Данные заменяемых разделов будут уничтожены.")).arg(targets),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (answer != QMessageBox::Yes)
         return;
@@ -2002,10 +2235,13 @@ bool CloneWizardDialog::startSave()
     QJsonObject body{{QStringLiteral("run_id"), QUuid::createUuid().toString(QUuid::Id128)},
                      {QStringLiteral("action"), QStringLiteral("save_image")},
                      {QStringLiteral("source"), sourceIid()},
-                     {QStringLiteral("partitions"), selectionBody().value(QStringLiteral("partitions"))},
+                     {QStringLiteral("partitions"), m_wholeDisk.isEmpty() ? selectionBody().value(QStringLiteral("partitions"))
+                                                                          : QJsonValue(QJsonArray())},
                      {QStringLiteral("image"), QJsonObject{{QStringLiteral("path"), path}}},
                      {QStringLiteral("options"), QJsonObject{{QStringLiteral("compression"),
                                                               m_compress->isChecked() ? QStringLiteral("auto") : QStringLiteral("off")}}}};
+    if (!m_wholeDisk.isEmpty())
+        body.insert(QStringLiteral("disk"), QJsonArray{m_wholeDisk});  // описание образа хранит все разделы диска
     m_settings->setValue(QStringLiteral("save_parent"), QFileInfo(path).absolutePath());
     m_runId = body.value(QStringLiteral("run_id")).toString();
     m_runAction = QStringLiteral("save_image");
@@ -2119,6 +2355,7 @@ void CloneWizardDialog::applyInspect(const QString &iid, const QJsonObject &insp
         if (m_shownSource != iid) {
             m_shownSource = iid;
             m_selected.clear();
+            m_wholeDisk.clear();
         }
         refreshSource();
     }

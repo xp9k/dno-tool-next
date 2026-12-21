@@ -68,6 +68,12 @@ CLIENT_GRACE = 60.0
 REBOOT_WINDOW = 1200.0
 REBOOT_POLL = 5.0
 GUARD_NOTE = "страховка на цели вернёт fstab и initramfs через 30 минут после загрузки"
+# Перенос заданием DNO Recovery: сколько ждать запроса Recovery цели после передачи задания (перезагрузка,
+# установка Recovery, его ожидание связи) и как часто смотреть на задание.
+RECOVERY_WINDOW = 3600.0
+RECOVERY_POLL = 2.0
+# Итоговые состояния задания Recovery, при которых цель переноса уже не попросит.
+JOB_OVER = ("done", "failed", "expired", "interrupted", "cancelled")
 RUN_ID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
 class Stale(CoreError):
     """Анализ или план устарел: окно должно повторить анализ или пересчитать план.
@@ -115,6 +121,24 @@ def _is_node_ref(iid: str) -> bool:
     return split_host_ref(iid)[0] is not None
 
 
+class _JobWait:
+    """Цель ждёт своего DNO Recovery: задание передано, Recovery задания просит перенос (job_restore).
+
+    closed - ожидание кончилось (отмена, срок, итог): запрос, пришедший позже, получает отказ."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.event = threading.Event()
+        self.closed = False
+        self.job_id = ""
+        self.session: Any = None
+        self.request_id = ""
+        self.inspect: dict[str, Any] = {}
+        self.mapping: dict[str, str] = {}
+        self.reply: Callable[[Any, dict[str, Any]], None] | None = None
+        self.replied = False
+
+
 @dataclass(eq=False)
 class _Host:
     iid: str
@@ -147,6 +171,12 @@ class _Host:
     error: str = ""
     # Заменяемые разделы, которые цель вернула из резервной копии после сбоя (их fstab не трогается).
     restored: list[str] = field(default_factory=list)
+    # Перенос заданием DNO Recovery: разметка цели в системе (по ней сверяется анализ до задания; inspect - она же
+    # глазами Recovery) и ожидание запроса Recovery задания.
+    system_inspect: dict[str, Any] = field(default_factory=dict)
+    job: _JobWait | None = None
+    # Диск целиком: сведения plan_disk этой цели (новая таблица, разделы источника на прежних местах).
+    disk: dict[str, Any] | None = None
 
 
 @dataclass
@@ -176,10 +206,15 @@ class _Run:
     image: dict[str, Any] | None = None
     # Наблюдатель запуска без окна (консоль DNO Recovery): получает те же события, что и окно.
     listener: Callable[[str, dict[str, Any]], None] | None = None
-    # Восстановление диска целиком из образа: сведения plan_disk (новая таблица, разделы образа).
-    disk: dict[str, Any] | None = None
+    # Диск целиком на цели: выбор окна (_disk_choice: диск источника, выравнивание, размеры); раскладка
+    # каждой цели - _Host.disk.
+    disk_choice: dict[str, Any] | None = None
     # Сохранение диска целиком: путь диска источника (описание образа хранит все его разделы).
     whole_disks: frozenset[str] = frozenset()
+    # Цели переносятся заданием DNO Recovery (план строился по разметке без подключённых разделов).
+    recovery: bool = False
+    # Пользователь программы: автор заданий Recovery.
+    owner: Any = None
 
 
 class CloneService:
@@ -204,6 +239,11 @@ class CloneService:
         # Причина, по которой сеанс Recovery хоста недоступен (текст отказа).
         self.recovery_refusal: Callable[[str], str] = lambda _iid: ""
         self.agent_busy: Callable[[str], bool] = lambda _iid: False
+        # Задания DNO Recovery для целей (редактор разделов: dispatch_clone_job, recovery_check, job_state,
+        # agent_phase, forget_job); None - перенос заданием недоступен.
+        self.recovery_jobs: Any = None
+        self.recovery_window = RECOVERY_WINDOW
+        self.recovery_poll = RECOVERY_POLL
 
     # ------------------------------------------------------------------ анализ в памяти
 
@@ -306,13 +346,18 @@ class CloneService:
 
     @staticmethod
     def _disk_choice(body: dict[str, Any]) -> dict[str, Any] | None:
-        """Восстановление диска целиком: {image: диск образа, target: диск цели, align, sizes, skip} или None."""
+        """Диск целиком: {image: диск источника (хоста или образа), target: диск цели, targets: {iid: диск цели}
+        (у этих целей диск другой), align, sizes, skip} или None."""
         disk = body.get("disk")
         if disk is None:
             return None
         if (not isinstance(disk, dict) or not isinstance(disk.get("image"), str) or not disk["image"]
                 or not isinstance(disk.get("target"), str) or not disk["target"]):
-            raise Invalid("disk - объект {image, target, align?}: диск образа, диск цели и выравнивание")
+            raise Invalid("disk - объект {image, target, align?}: диск источника, диск цели и выравнивание")
+        targets = disk.get("targets") or {}
+        if not isinstance(targets, dict) or not all(isinstance(k, str) and isinstance(v, str) and v
+                                                    for k, v in targets.items()):
+            raise Invalid("targets - объект {iid: диск цели}")
         align = disk.get("align", "keep")
         if align not in planner.ALIGN_MODES:
             raise Invalid("align - " + ", ".join(planner.ALIGN_MODES))
@@ -326,43 +371,61 @@ class CloneService:
         offline = disk.get("offline", False)
         if not isinstance(offline, bool):
             raise Invalid("offline - true или false")
-        return {"image": disk["image"], "target": disk["target"], "align": align, "sizes": dict(sizes),
-                "skip": sorted(set(skip)), "offline": offline}
+        return {"image": disk["image"], "target": disk["target"], "targets": dict(targets), "align": align,
+                "sizes": dict(sizes), "skip": sorted(set(skip)), "offline": offline}
+
+    @staticmethod
+    def _recovery_mode(body: dict[str, Any]) -> bool:
+        """recovery_job - цели переносятся заданием DNO Recovery: план по разметке без подключённых разделов
+        (recovery - другое: работа в уже открытом сеансе Recovery, IMAGE_MODE)."""
+        recovery = body.get("recovery_job", False)
+        if not isinstance(recovery, bool):
+            raise Invalid("recovery_job - true или false")
+        if recovery and body.get(IMAGE_MODE):
+            raise Invalid("recovery_job и recovery вместе не используются")
+        return recovery
 
     def plan(self, body: dict[str, Any]) -> dict[str, Any]:
-        return self._compute(*self._selection(body), disk=self._disk_choice(body))[0]
+        return self._compute(*self._selection(body), disk=self._disk_choice(body),
+                             recovery=self._recovery_mode(body))[0]
 
     def _compute(self, source: str, partitions, targets, pins, allow_reboot: bool = False,
-                 disk: dict[str, Any] | None = None):
+                 disk: dict[str, Any] | None = None, recovery: bool = False):
         if not (isinstance(source, str) and source.startswith("image:")):
             # Источник и цели проверяются вместе: окно узнаёт сразу все устаревшие анализы.
             self._inspections_of([source, *targets])
         source_inspect = self.inspection(source)
-        if disk is not None:
-            if not source.startswith("image:"):
-                raise Invalid("Диск целиком восстанавливается только из образа")
-            if len(targets) != 1:
-                raise Invalid("Диск целиком восстанавливается на один хост")
         try:
             if disk is not None:
-                partitions = [p for p in planner.disk_selection(source_inspect, disk["image"])
-                              if p["key"] not in disk.get("skip", ())]
+                if source.startswith("image:"):
+                    whole = planner.disk_selection(source_inspect, disk["image"])
+                else:
+                    # Диск хоста: раздел загрузчика BIOS переносится образом раздела (без него диск BIOS с GPT
+                    # не загрузится); анализ в кэше не меняется.
+                    source_inspect = copy.deepcopy(source_inspect)
+                    whole = self._whole_selection(source_inspect, disk["image"])
+                partitions = [p for p in whole if p["key"] not in disk.get("skip", ())]
             sources = planner.source_rows(source_inspect, partitions)
         except ValueError as error:
             raise Invalid(str(error)) from None
         if not sources:
             raise Invalid("Не выбраны разделы")
         inspects = {iid: self.inspection(iid) for iid in targets}
+        if recovery:
+            # В Recovery система цели не загружена: подключённые разделы и подкачка не мешают, перезагрузка не нужна.
+            inspects = {iid: planner.offline_view(data) for iid, data in inspects.items()}
+            allow_reboot = False
         layouts: dict[str, dict[str, Any]] = {}
         if disk is not None:
-            rows, layouts[targets[0]] = planner.plan_disk(sources, source_inspect, inspects[targets[0]],
-                                                          disk["image"], disk["target"], disk["align"],
-                                                          disk.get("sizes"), set(disk.get("skip", ())),
-                                                          bool(disk.get("offline")))
-            plans = {targets[0]: rows}
+            plans = {}
+            for iid in targets:
+                plans[iid], layouts[iid] = planner.plan_disk(
+                    sources, source_inspect, inspects[iid], disk["image"],
+                    (disk.get("targets") or {}).get(iid) or disk["target"], disk["align"], disk.get("sizes"),
+                    set(disk.get("skip", ())), bool(disk.get("offline")) or recovery)
         else:
             plans = planner.plan_all(sources, inspects, pins, allow_reboot)
-        digest = planner.plan_hash(source, sources, source_inspect, plans, inspects)
+        digest = planner.plan_hash(source, sources, source_inspect, plans, inspects, recovery)
         items = []
         for iid in targets:
             rows = plans[iid]
@@ -370,6 +433,8 @@ class CloneService:
             reason = "" if active else "Ни один раздел не помещается на цель" if any(
                 r["action"] == "none" for r in rows) else "Ничего не переносится"
             item = {"iid": iid, "rows": rows, "ok_rows": len(active), "reason": reason}
+            if recovery:
+                item["recovery_job"] = True
             if iid in layouts:
                 item["disk"] = layouts[iid]
                 item["reason"] = layouts[iid]["reason"] or reason
@@ -414,13 +479,18 @@ class CloneService:
                 source_host = _Host(source_iid, self._device(source_iid), "source")
             target_hosts = [_Host(iid, self._device(iid), "target") for iid in targets]
             disk = self._disk_choice(body)
+            recovery = self._recovery_mode(body)
+            if recovery and self.recovery_jobs is None:
+                raise Invalid("Задания DNO Recovery недоступны")
             result, sources, plans, inspects, source_inspect = self._compute(source_iid, partitions, targets, pins,
-                                                                             allow_reboot, disk)
+                                                                             allow_reboot, disk, recovery)
             if disk is not None and disk.get("offline"):
                 raise Invalid("План для DNO Recovery (offline) только проверяется: запуск - заданием Recovery")
-            layout = result["targets"][0].get("disk") if disk is not None else None
-            if layout is not None and layout.get("reason"):
-                raise Invalid(layout["reason"])
+            layouts = {item["iid"]: item["disk"] for item in result["targets"] if item.get("disk") is not None}
+            refused = [(iid, layout["reason"]) for iid, layout in layouts.items() if layout.get("reason")]
+            if refused:
+                raise Invalid(refused[0][1] if len(targets) == 1 else "; ".join(
+                    f"{self._device(iid).name or iid}: {reason}" for iid, reason in refused))
             if action == "clone":
                 if options.get("confirm") is not True:
                     raise Invalid("Клонирование нужно подтвердить")
@@ -429,10 +499,17 @@ class CloneService:
             for host in target_hosts:
                 host.rows = plans[host.iid]
                 host.inspect = inspects[host.iid]
+                host.disk = layouts.get(host.iid)
+                if recovery:
+                    # Поток идёт только через ядро: в Recovery нет входа по SSH для источника и консоли хода.
+                    host.system_inspect = self.inspection(host.iid)
+                    host.relay_only = True
+            if recovery:
+                options.update(transport="relay", screen=False)
             source_host.inspect = source_inspect
             hosts = target_hosts if action == "dry_run" else [source_host] + target_hosts
             run = _Run(client_id, run_id, action, hosts, options, source=source_host, sources=sources, image=image,
-                       disk=layout)
+                       disk_choice=disk, recovery=recovery, owner=owner)
             run.op = uuid.uuid4().hex[:16]
         run.listener = listener
         with self.partition_lock, self._lock:
@@ -662,6 +739,9 @@ class CloneService:
                     if state not in ("failed", "cancelled"):
                         self._emit(run, host, state="cancelled" if run.cancel.is_set() else "failed",
                                    phase="Отменено" if run.cancel.is_set() else "Не выполнено")
+            for host in run.hosts:
+                # Recovery цели, который ждёт итога переноса, получает его и при сбое запуска.
+                self._recovery_done(run, host)
             run.ok, run.failed = ok, failed
             stop.set()
             flushing.join(1)
@@ -949,6 +1029,11 @@ class CloneService:
             self._emit(run, host, state="done", phase="Нечего переносить", percent=100.0)
             host.failed = True
             return
+        if run.recovery and dry:
+            self._recovery_check(run, host)
+            return
+        if run.recovery and not self._enter_recovery(run, host):
+            return
         try:
             connection = self._connect(run, host)
         except RemoteError as error:
@@ -981,7 +1066,7 @@ class CloneService:
                 connection = self._reboot_phase(run, host, connection, offline)
                 if connection is None:
                     return
-        steps = planner.disk_steps(run.disk) if run.disk else planner.steps_for(host.rows)
+        steps = planner.disk_steps(host.disk) if host.disk else planner.steps_for(host.rows)
         self._emit(run, host, state="preparing", phase="Разметка диска")
         reply = connection.run_script(["prepare", _encode({"op": run.op, "steps": steps, "dry_run": dry})],
                                       timeout=7200)
@@ -1007,6 +1092,200 @@ class CloneService:
             host.parts[row["key"]].update(state="done", percent=100.0)
             host.done_keys.append(row["key"])
         self._emit(run, host, state="waiting", phase="Ожидание передачи", partitions=list(host.parts.values()))
+
+    # ------------------------------------------------------------------ перенос заданием DNO Recovery
+
+    def _recovery_check(self, run: _Run, host: _Host) -> None:
+        """Проверка цели без изменений для переноса заданием: разметка не изменилась, DNO Recovery годится."""
+        try:
+            connection = self._connect(run, host)
+        except RemoteError as error:
+            self._fail(run, host, str(error), "Нет связи")
+            return
+        self._emit(run, host, state="inspecting", phase="Проверка разметки")
+        fresh = connection.run_script(["inspect"], timeout=300)
+        self.remember(host.iid, fresh)
+        problem = planner.validate_against(host.system_inspect, fresh)
+        if problem:
+            self._fail(run, host, problem)
+            return
+        self._emit(run, host, phase="Проверка DNO Recovery")
+        state = self.recovery_jobs.recovery_check(host.iid, connection)
+        if state["reason"]:
+            self._fail(run, host, state["reason"], "DNO Recovery недоступен")
+            return
+        if state["install"]:
+            self._log(run, host, "DNO Recovery на хосте нет или он устарел: задание поставит его само")
+        self._log(run, host, "перенос пойдёт заданием DNO Recovery: команды разметки проверяются в Recovery "
+                             "перед переносом")
+        self._emit(run, host, state="done", phase="Проверено: перенос заданием DNO Recovery", percent=100.0)
+
+    def _job_text(self, run: _Run, host: _Host) -> str:
+        source = run.source.device.name or run.source.device.host if run.source is not None else ""
+        if host.disk is not None and run.disk_choice is not None:
+            return f"Клонирование диска {run.disk_choice['image']} с {source} целиком на {host.disk['target']}"
+        bits = []
+        for row in host.rows:
+            if row["action"] not in ACTIVE:
+                continue
+            where = row["device"] if row["action"] in ("replace", "merge") else f"новый раздел на {row['disk']}"
+            bits.append(f"{row['key']} -> {where}")
+        text = f"Клонирование разделов с {source}: " + ", ".join(bits)
+        return text if len(text) <= 300 else text[:297] + "..."
+
+    def _enter_recovery(self, run: _Run, host: _Host) -> bool:
+        """Задание DNO Recovery цели и ожидание его запроса переноса. True - Recovery цели ждёт перенос, план
+        сверен с разметкой в Recovery (host.rows и host.inspect - уже по ней, соединение - канал Recovery)."""
+        jobs = self.recovery_jobs
+        waiter = _JobWait()
+        host.job = waiter
+
+        def accept(session: Any, request: dict[str, Any], data: dict[str, Any], mapping: dict[str, str],
+                   reply: Callable[[Any, dict[str, Any]], None]) -> dict[str, Any]:
+            with waiter.lock:
+                if waiter.closed:
+                    raise Invalid("Клонирование на этот хост отменено в программе: перенос не выполнялся")
+                if waiter.event.is_set():
+                    raise Busy("Перенос этого задания уже идёт")
+                waiter.session, waiter.request_id = session, str(request.get("id") or "")
+                waiter.inspect, waiter.mapping, waiter.reply = data, dict(mapping), reply
+                waiter.event.set()
+            return {"accepted": True, "total": host.bytes_total}
+
+        def watch(kind: str, data: dict[str, Any]) -> None:
+            if kind == "partitions.state" and data.get("phase"):
+                self._emit(run, host, phase="Задание DNO Recovery: " + str(data["phase"]))
+            elif kind == "partitions.note" and data.get("text"):
+                self._log(run, host, str(data["text"]))
+
+        active = [r for r in host.rows if r["action"] in ACTIVE]
+        parts = {p.get("path"): p for d in host.system_inspect.get("disks") or [] for p in d.get("partitions") or []}
+        replaced = [r["device"] for r in active if r["action"] == "replace"]
+        disks = {r["disk"] for r in active if r.get("disk")}
+        if host.disk is not None:
+            # Диск целиком: заменяются все разделы диска цели.
+            replaced = list(host.disk.get("remove") or [])
+            disks.add(host.disk["target"])
+        clone = {"text": self._job_text(run, host), "accept": accept, "disks": sorted(disks),
+                 "partuuids": [parts[path]["partuuid"] for path in replaced if (parts.get(path) or {}).get("partuuid")]}
+        self._emit(run, host, state="preparing", phase="Задание DNO Recovery: подготовка", percent=None)
+        try:
+            finished = jobs.dispatch_clone_job(host.iid, host.system_inspect, clone, run.owner, watch, run.hard)
+        except CoreError as error:
+            self._fail(run, host, str(error), "Задание DNO Recovery не передано")
+            return False
+        for note in finished.get("notes") or []:
+            self._log(run, host, str(note))
+        if not finished.get("ok"):
+            self._fail(run, host, str(finished.get("error") or "Задание не передано"), "Задание DNO Recovery не передано")
+            return False
+        waiter.job_id = str(finished.get("job") or "")
+        self._log(run, host, f"задание DNO Recovery {waiter.job_id} передано, хост перезагружается в Recovery")
+        self._emit(run, host, state="rebooting", phase="Перезагрузка в DNO Recovery")
+        deadline = time.monotonic() + self.recovery_window
+        shown = ""
+        problem = ""
+        while not waiter.event.wait(self.recovery_poll):
+            if run.cancel.is_set() or run.hard.is_set():
+                problem = "cancelled"
+            else:
+                state = jobs.job_state(waiter.job_id)
+                if state["state"] in JOB_OVER:
+                    problem = state["error"] or {"done": "Задание закончилось без переноса"}.get(
+                        state["state"], "Задание DNO Recovery не выполнено")
+                elif time.monotonic() > deadline:
+                    problem = "DNO Recovery не запросил перенос за %d мин" % (self.recovery_window // 60)
+                else:
+                    phase = jobs.agent_phase(host.iid)
+                    if phase and phase != shown:
+                        shown = phase
+                        self._emit(run, host, phase="DNO Recovery: " + phase)
+                    continue
+            with waiter.lock:
+                if waiter.event.is_set():
+                    problem = ""
+                    break
+                waiter.closed = True
+            jobs.forget_job(waiter.job_id)
+            if problem == "cancelled":
+                host.failed = True
+                self._emit(run, host, state="cancelled", phase="Отменено")
+                self._log(run, host, "клонирование отменено до переноса: DNO Recovery на хосте получит отказ и "
+                                     "останется ждать оператора (диски не менялись)")
+            else:
+                self._fail(run, host, problem, "Перенос не выполнялся")
+            return False
+        # Recovery на связи: тот же план по его разметке (пути этой загрузки) должен совпасть с подтверждённым.
+        host.recovery = waiter.session
+        fresh, mapping = waiter.inspect, waiter.mapping
+        if host.disk is not None:
+            self._recovery_disk(run, host, fresh, mapping)
+            return True
+        rows = planner.plan_target(run.sources, fresh, planner.recovery_pins(host.rows, mapping), False)
+        expected = [planner.row_shape(r, mapping) for r in host.rows]
+        actual = [planner.row_shape(r) for r in rows]
+        for old, new, row in zip(expected, actual, rows):
+            if old[1] == new[1] == "shrink":
+                # Сжатие: размер освобождаемого места зависит от занятого на разделе (оно меняется).
+                old, new = old[:4] + old[5:8] + old[9:], new[:4] + new[5:8] + new[9:]
+            if old != new:
+                raise RemoteError("План в DNO Recovery не совпадает с подтверждённым (%s: %s): перенос не выполнялся"
+                                  % (row["key"], row.get("reason") or "раскладка разделов другая"))
+        host.rows, host.inspect = rows, fresh
+        self.remember(host.iid, fresh)
+        for row in rows:
+            if row["key"] in host.parts:
+                host.parts[row["key"]]["device"] = row["device"]
+        self._log(run, host, "DNO Recovery на связи, перенос в Recovery")
+        self._emit(run, host, state="inspecting", phase="DNO Recovery на связи", partitions=list(host.parts.values()))
+        return True
+
+    def _recovery_disk(self, run: _Run, host: _Host, fresh: dict[str, Any], mapping: dict[str, str]) -> None:
+        """Диск целиком в DNO Recovery: раскладка по разметке этой загрузки должна совпасть с подтверждённой."""
+        choice = run.disk_choice or {}
+        target = mapping.get(host.disk["target"])
+        if not target:
+            raise RemoteError(f"В DNO Recovery нет диска {host.disk['target']}: перенос не выполнялся")
+        rows, layout = planner.plan_disk(run.sources, run.source.inspect, fresh, choice["image"], target,
+                                         choice["align"], choice.get("sizes"), set(choice.get("skip", ())), True)
+        if layout["reason"]:
+            raise RemoteError(f"Диск в DNO Recovery: {layout['reason']}: перенос не выполнялся")
+        if planner.layout_shape(layout["layout"]) != planner.layout_shape(host.disk["layout"]):
+            raise RemoteError("Раскладка диска в DNO Recovery не совпадает с подтверждённой: перенос не выполнялся")
+        host.rows, host.inspect, host.disk = rows, fresh, layout
+        self.remember(host.iid, fresh)
+        self._log(run, host, f"DNO Recovery на связи, диск {target} размечается заново")
+        self._emit(run, host, state="inspecting", phase="DNO Recovery на связи", partitions=list(host.parts.values()))
+
+    def _recovery_done(self, run: _Run, host: _Host) -> None:
+        """Итог переноса для Recovery задания цели: успех - Recovery возвращает хост в систему, ошибка - ждёт
+        оператора."""
+        waiter = host.job
+        if waiter is None:
+            return
+        with waiter.lock:
+            waiter.closed = True
+            if waiter.session is None or waiter.replied or waiter.reply is None:
+                return
+            waiter.replied = True
+        state = run.states.get(host.iid, {}).get("state")
+        ok = state == "done" and not host.failed and not host.errors
+        error = "" if ok else (host.error or "; ".join(host.errors)
+                               or ("Клонирование отменено" if run.cancel.is_set() or run.hard.is_set()
+                                   else "Перенос не выполнен"))
+        try:
+            waiter.reply(waiter.session, {"id": waiter.request_id + ":done", "done": True, "ok": ok, "error": error,
+                                          "warnings": list(host.warnings), "title": "Клонирование разделов"})
+        except Exception:  # noqa: BLE001 - Recovery узнает итог по сроку ожидания
+            log.exception("Итог переноса для DNO Recovery хоста %s", host.iid)
+        if self.recovery_jobs is not None:
+            self.recovery_jobs.forget_job(waiter.job_id)
+        if ok:
+            self._emit(run, host, phase=str(run.states.get(host.iid, {}).get("phase") or "Готово")
+                       + "; хост возвращается в систему")
+            self._log(run, host, "DNO Recovery возвращает хост в систему")
+        else:
+            self._log(run, host, "DNO Recovery остаётся на хосте и ждёт оператора")
 
     def _reboot_phase(self, run: _Run, host: _Host, connection: CloneConnection,
                       offline: dict[str, list[dict[str, Any]]]) -> CloneConnection | None:
@@ -1092,7 +1371,7 @@ class CloneService:
             if row["action"] == "replace" and old and new and old.lower() != new.lower():
                 uuids[old] = new
         devices = []
-        if uuids and not run.disk:
+        if uuids and not host.disk:
             for disk in host.inspect.get("disks") or []:
                 for part in disk.get("partitions") or []:
                     if part.get("role") in ("efi", "boot") and part.get("path") not in touched \
@@ -1123,7 +1402,7 @@ class CloneService:
                 mapping["partuuid"][source["partuuid"]] = info["partuuid"]
             if source.get("path"):
                 mapping["device"][source["path"]] = "UUID=" + info["uuid"]
-        if run.disk:
+        if host.disk:
             # Диск восстанавливается целиком: прежних разделов цели не остаётся, ссылки ведут на диск образа.
             return mapping
         # Разделы источника, которые не переносятся, - на разделы цели с той же точкой в fstab цели (/home,
@@ -1453,6 +1732,7 @@ class CloneService:
             self._finish_target_work(run, host)
         finally:
             self._screen_off(run, host)
+            self._recovery_done(run, host)
 
     def _finish_target_work(self, run: _Run, host: _Host) -> None:
         connection = host.connection
@@ -1516,7 +1796,7 @@ class CloneService:
                 mounts += list(row["hide"])
         mounts += host.remount
         root, boot_fix = self._system_changes(run, host, done)
-        if run.disk:
+        if host.disk:
             # Диск восстановлен целиком: fstab системы из образа уже ведёт на его разделы (UUID те же).
             replace, append, swaps, failed = [], [], [], []
         self._emit(run, host, state="finalizing", phase="fstab цели")

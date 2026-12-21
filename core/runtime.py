@@ -255,6 +255,7 @@ class CoreRuntime:
         self.clone.partition_lock = self.partitions.reservation_lock
         self.clone.recovery_session = self.partitions.available_recovery
         self.clone.recovery_refusal = self.partitions.recovery_refusal
+        self.clone.recovery_jobs = self.partitions
         self.partitions.inspected = self.clone.remember
         from core.hosts.clone.store import ImageStore
 
