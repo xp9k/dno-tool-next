@@ -295,6 +295,7 @@ private:
     QCheckBox *m_screen = nullptr;
     QWidget *m_pathGroup = nullptr;
     QWidget *m_targetOptions = nullptr;
+    QLabel *m_compressHint = nullptr;
     QTextBrowser *m_summary = nullptr;
     QCheckBox *m_confirm = nullptr;
     QCheckBox *m_reboot = nullptr;

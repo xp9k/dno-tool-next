@@ -8,6 +8,7 @@
 #include "ui/common/viewstate.h"
 #include "ui/main/devicetree.h"
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
@@ -38,7 +39,9 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardItemModel>
+#include <QStyle>
 #include <QTextBrowser>
+#include <QTextDocument>
 #include <QTimer>
 #include <QTreeView>
 #include <QTreeWidget>
@@ -670,67 +673,105 @@ QWidget *CloneWizardDialog::buildOptionsPage()
     auto *layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
 
+    // Пояснение сразу под флажком или радиокнопкой, с левого края её текста; между пунктами - отступ.
+    const auto addOption = [](QVBoxLayout *box, QAbstractButton *button, const QString &text) {
+        const bool radio = qobject_cast<QRadioButton *>(button);
+        QStyle *style = button->style();
+        const int indent = radio ? style->pixelMetric(QStyle::PM_ExclusiveIndicatorWidth, nullptr, button)
+                                       + style->pixelMetric(QStyle::PM_RadioButtonLabelSpacing, nullptr, button)
+                                 : style->pixelMetric(QStyle::PM_IndicatorWidth, nullptr, button)
+                                       + style->pixelMetric(QStyle::PM_CheckBoxLabelSpacing, nullptr, button);
+        auto *hint = new HintLabel(text);
+        hint->setWordWrap(true);
+        hint->setContentsMargins(indent, 0, 0, 0);
+        if (box->count())
+            box->addSpacing(8);
+        box->addWidget(button);
+        box->addSpacing(2);
+        box->addWidget(hint);
+        return hint;
+    };
+
+    // Путь данных и параметры передачи - две колонки одной высоты.
+    auto *optionsRow = new QHBoxLayout;
     auto *path = new QGroupBox(QStringLiteral("Путь данных"));
     auto *pathLayout = new QVBoxLayout(path);
+    pathLayout->setSpacing(0);
     m_relay = new QRadioButton(QStringLiteral("Через ядро"));
     m_direct = new QRadioButton(QStringLiteral("Напрямую с источника на цели"));
     auto *group = new QButtonGroup(page);
     group->addButton(m_relay);
     group->addButton(m_direct);
     m_relay->setChecked(true);
-    auto *relayHint = new HintLabel(QStringLiteral("Поток источника идёт через этот компьютер: работает всегда, "
-                                                   "но нагружает его сеть."));
-    auto *directHint = new HintLabel(QStringLiteral("Источник отдаёт поток сам по временному ключу SSH, который "
-                                                    "действует только во время переноса и только с адреса источника. "
-                                                    "Цель, к которой источник не подключится, получит поток через ядро."));
-    relayHint->setWordWrap(true);
-    directHint->setWordWrap(true);
-    pathLayout->addWidget(m_relay);
-    pathLayout->addWidget(relayHint);
-    pathLayout->addWidget(m_direct);
-    pathLayout->addWidget(directHint);
-    layout->addWidget(path);
+    addOption(pathLayout, m_relay,
+              QStringLiteral("Поток источника идёт через этот компьютер: работает всегда, но нагружает его сеть."));
+    addOption(pathLayout, m_direct,
+              QStringLiteral("Источник отдаёт поток сам по временному ключу SSH, который действует только во время "
+                             "переноса и только с адреса источника. Цель, к которой источник не подключится, "
+                             "получит поток через ядро."));
+    pathLayout->addStretch(1);
+    optionsRow->addWidget(path, 1);
     m_pathGroup = path;
 
+    auto *transfer = new QGroupBox(QStringLiteral("Передача"));
+    auto *transferLayout = new QVBoxLayout(transfer);
+    transferLayout->setSpacing(0);
     // Параметры переноса на цели (при сохранении образа скрыты).
     m_targetOptions = new QWidget;
-    auto *form = new QFormLayout(m_targetOptions);
-    form->setContentsMargins(0, 0, 0, 0);
+    auto *targetLayout = new QVBoxLayout(m_targetOptions);
+    targetLayout->setContentsMargins(0, 0, 0, 0);
+    targetLayout->setSpacing(0);
     // Ползунок числа целей волны и его значение справа.
     auto *parallelRow = new QHBoxLayout;
     m_parallel = new QSlider(Qt::Horizontal);
     m_parallel->setRange(1, ParallelMax);
     m_parallel->setPageStep(4);
-    m_parallel->setTickPosition(QSlider::TicksBelow);
-    m_parallel->setTickInterval(4);
     m_parallelValue = new QLabel;
     m_parallelValue->setMinimumWidth(fontMetrics().horizontalAdvance(QStringLiteral("888")));
     m_parallelValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     connect(m_parallel, &QSlider::valueChanged, this, [this](int value) { m_parallelValue->setNum(value); });
     m_parallel->setValue(4);
     m_parallelValue->setNum(4);
+    parallelRow->setSpacing(10);
+    parallelRow->addWidget(new QLabel(QStringLiteral("Одновременно целей:")));
     parallelRow->addWidget(m_parallel, 1);
     parallelRow->addWidget(m_parallelValue);
-    form->addRow(QStringLiteral("Одновременно целей:"), parallelRow);
+    targetLayout->addLayout(parallelRow);
+    targetLayout->addSpacing(2);
     auto *parallelHint = new HintLabel(QStringLiteral("Цели идут волнами: источник читается один раз на волну, поток "
                                                       "раздаётся всем целям волны. Меньше целей - меньше нагрузка на сеть."));
     parallelHint->setWordWrap(true);
-    form->addRow(QString(), parallelHint);
+    targetLayout->addWidget(parallelHint);
     m_screen = new QCheckBox(QStringLiteral("Показывать ход на экране целей"));
-    form->addRow(QString(), m_screen);
-    auto *screenHint = new HintLabel(QStringLiteral("Экран каждой цели переключается на текстовую консоль с этапами "
-                                                    "и объёмом принятого; через 20 с после итога возвращается прежний "
-                                                    "экран. Работающие за целью на время переноса видят консоль."));
-    screenHint->setWordWrap(true);
-    form->addRow(QString(), screenHint);
-    layout->addWidget(m_targetOptions);
-    m_compress = new QCheckBox(QStringLiteral("Сжимать поток (zstd или gzip, если они есть на всех хостах волны)"));
+    addOption(targetLayout, m_screen,
+              QStringLiteral("Экран каждой цели переключается на текстовую консоль с этапами и объёмом принятого; "
+                             "через 20 с после итога возвращается прежний экран. Работающие за целью на время "
+                             "переноса видят консоль."));
+    transferLayout->addWidget(m_targetOptions);
+    m_compress = new QCheckBox(QStringLiteral("Сжимать поток"));
     m_compress->setChecked(true);
-    layout->addWidget(m_compress);
+    m_compressHint = addOption(transferLayout, m_compress, QString());
+    transferLayout->addStretch(1);
+    optionsRow->addWidget(transfer, 1);
+    layout->addLayout(optionsRow);
 
+    // Сводка: что произойдёт с каждой целью.
+    auto *summaryBox = new QGroupBox(QStringLiteral("Что будет сделано"));
+    auto *summaryLayout = new QVBoxLayout(summaryBox);
     m_summary = new QTextBrowser;
     m_summary->setOpenLinks(false);
-    layout->addWidget(m_summary, 1);
+    // Текст прямо в рамке группы, без второй рамки и своего фона.
+    m_summary->setFrameShape(QFrame::NoFrame);
+    m_summary->setStyleSheet(QStringLiteral("QTextBrowser { background: transparent; border: none; }"));
+    m_summary->viewport()->setAutoFillBackground(false);
+    // Плотная сводка: без пустых строк между абзацами и с узким отступом списков.
+    m_summary->document()->setDefaultStyleSheet(
+        QStringLiteral("p { margin-top: 0px; margin-bottom: 4px; } "
+                       "ul { margin-top: 0px; margin-bottom: 10px; }"));
+    m_summary->document()->setIndentWidth(fontMetrics().horizontalAdvance(QStringLiteral("MM")));
+    m_summary->document()->setDocumentMargin(2);
+    summaryLayout->addWidget(m_summary);
+    layout->addWidget(summaryBox, 1);
     auto *confirmRow = new QHBoxLayout;
     m_confirm = new QCheckBox(QStringLiteral("Я понимаю, что данные заменяемых разделов будут уничтожены"));
     m_dryRun = new QPushButton(QStringLiteral("Проверить без изменений"));
@@ -975,8 +1016,9 @@ void CloneWizardDialog::setPage(int page)
     m_targetOptions->setVisible(!save);
     m_confirm->setVisible(!save);
     m_dryRun->setVisible(!save);
-    m_compress->setText(save ? QStringLiteral("Сжимать файлы образа (zstd, если он есть на источнике, иначе gzip)")
-                             : QStringLiteral("Сжимать поток (zstd или gzip, если они есть на всех хостах волны)"));
+    m_compress->setText(save ? QStringLiteral("Сжимать файлы образа") : QStringLiteral("Сжимать поток"));
+    m_compressHint->setText(save ? QStringLiteral("zstd, если он есть на источнике, иначе gzip.")
+                                 : QStringLiteral("zstd или gzip, если они есть на всех хостах волны."));
     applyRunMode();
     if (page == TargetsPage) {
         refreshTargets();
