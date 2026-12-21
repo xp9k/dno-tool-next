@@ -321,12 +321,12 @@ class PartitionService:
         log.warning("Задание %s хоста %s: %s", record["id"], iid, error)
 
     def recovery_refusal(self, iid: str) -> str:
-        """Почему сеанс Recovery хоста сейчас нельзя занять (для текста отказа); пусто - можно."""
-        if self.jobs is not None and self.jobs.active(iid) is not None:
+        """Почему сеанс Recovery хоста сейчас нельзя занять (для текста отказа); пусто - можно. Проверки те же, что
+        у available_recovery, и так же вызывается под reservation_lock: замок не берёт (он не повторный)."""
+        if self.jobs is not None and self.jobs.active(iid) is not None and iid not in self._job_restoring:
             return "У хоста идёт задание DNO Recovery: дождитесь его итога или откажитесь от ожидания в программе"
-        with self._lock:
-            if iid in self._busy:
-                return "Сеанс Recovery занят другой операцией редактора разделов"
+        if iid in self._busy:
+            return "Сеанс Recovery занят другой операцией редактора разделов"
         session = self.agents.get(iid)
         if session is None or session.method != "recovery":
             return "Нет сеанса DNO Recovery этого хоста"
@@ -1765,7 +1765,11 @@ class PartitionService:
                                      note=(record or {}).get("error") or "Задание удалено")
                     return
                 status = None
-                if not link.lock.locked():
+                if link.lock.locked():
+                    # Канал занят (поток образа держит его весь перенос): Recovery на связи, проверять систему
+                    # по SSH и показывать «нет связи» рано. Обрыв посреди потока завершит перенос по таймауту.
+                    next_check = time.monotonic() + self.system_check
+                else:
                     try:
                         status = link.run_script(["agent-status"], timeout=4)
                     except RemoteError:
@@ -1809,6 +1813,10 @@ class PartitionService:
                            "error": "DNO Recovery загружен без задания"}
             self._recovery_ready(session)
             return True, remote_next
+        if session.state != "ready" and job.get("state") not in ("done", "failed", "expired", "interrupted"):
+            # Recovery задания на связи. Запрос консоли (job_restore) может прийти в первом же ответе после
+            # перезагрузки, а перенос занимает только готовый сеанс (available_recovery).
+            self.agents.update(session, state="ready", address=session.link.peer, since=session.since or time.time())
         # Задание «диск из образа» просит образ запросом консоли (job_restore).
         self.console.handle(session, status)
         steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
