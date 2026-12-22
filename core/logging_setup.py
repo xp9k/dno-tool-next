@@ -133,7 +133,9 @@ class _State:
     def __init__(self) -> None:
         self.stream: logging.Handler | None = None
         self.file: logging.Handler | None = None
+        # Счётчик у каждого обработчика свой: общий считал бы одну запись дважды.
         self.repeat = RepeatFilter()
+        self.stream_repeat = RepeatFilter()
         self.level = DEFAULT_LEVEL
         self.journal_level = DEFAULT_JOURNAL_LEVEL
         # Уровень файла из командной строки (--log-level) главнее раздела [log].
@@ -179,7 +181,7 @@ def setup_logging(base: Path, level: str | None = None) -> None:
         else:
             stream.setFormatter(formatter)
         stream.addFilter(runtime_filter)
-        stream.addFilter(state.repeat)
+        stream.addFilter(state.stream_repeat)
         root.addHandler(stream)
         state.stream = stream
     try:
@@ -229,7 +231,8 @@ def apply_settings(section: Any) -> None:
         limit = DEFAULT_REPEAT_LIMIT
     limit = max(REPEAT_LIMIT_RANGE[0], min(REPEAT_LIMIT_RANGE[1], limit))
     changed = (level, journal_level, limit) != (state.level, state.journal_level, state.repeat.limit)
-    state.level, state.journal_level, state.repeat.limit = level, journal_level, limit
+    state.level, state.journal_level = level, journal_level
+    state.repeat.limit = state.stream_repeat.limit = limit
     _apply_levels(state)
     if changed:
         logging.getLogger(__name__).info("Журнал: файл %s, stderr %s, одинаковых записей в минуту %s",
