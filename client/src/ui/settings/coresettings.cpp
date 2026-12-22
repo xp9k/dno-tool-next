@@ -9,6 +9,7 @@
 #include "ui/settings/configwidgets.h"
 #include "ui/settings/recoverytab.h"
 #include "ui/settings/storagetabs.h"
+#include "ui/settings/tlskeybox.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -24,9 +25,11 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 
@@ -136,18 +139,27 @@ CoreSettingsDialog::CoreSettingsDialog(CoreData *data, QWidget *parent) : QDialo
     auto *keysLayout = new QVBoxLayout(keysPage);
     keysLayout->addWidget(m_keys);
     m_tabs->addTab(keysPage, QStringLiteral("Ключи SSH"));
+    auto *tlsPage = new QWidget;
+    auto *tlsLayout = new QVBoxLayout(tlsPage);
+    tlsLayout->addWidget(new TlsKeyBox(data->connection()));
+    tlsLayout->addStretch(1);
+    m_tabs->addTab(tlsPage, QStringLiteral("Ключ TLS"));
     m_tabs->addTab(buildResourcesPage(settings.value(QStringLiteral("network")).toObject(),
                                       settings.value(QStringLiteral("execution")).toObject(),
                                       settings.value(QStringLiteral("log")).toObject()),
                    QStringLiteral("Сеть и ресурсы"));
     m_tabs->addTab(buildServersPage(), QStringLiteral("Серверы и интеграции"));
     m_tabs->addTab(new RecoveryTab(data->connection()), QStringLiteral("Recovery"));
+    // Все вкладки видны без прокрутки и при крупном шрифте.
+    m_tabs->tabBar()->ensurePolished();
+    const QMargins margins = mainLayout->contentsMargins();
+    resize(std::max(820, m_tabs->tabBar()->sizeHint().width() + margins.left() + margins.right() + 8), height());
 
     auto *buttons = new QDialogButtonBox;
     m_saveButton = buttons->addButton(QStringLiteral("Сохранить"), QDialogButtonBox::AcceptRole);
     buttons->addButton(QStringLiteral("Отмена"), QDialogButtonBox::RejectRole);
     m_saveButton->setToolTip(QStringLiteral("Сохраняет поля вкладок «SSH» и «Сеть и ресурсы». Кнопки вкладок «Состояние»,\n"
-                                            "«Хранение данных» и «Recovery» действуют сразу."));
+                                            "«Хранение данных», «Ключ TLS» и «Recovery» действуют сразу."));
     // Окно могли открыть до подключения к ядру: настройки и ресурсы подтягиваются, когда связь появилась, а
     // «Сохранить» недоступна, пока настоящих значений нет (иначе записались бы значения по умолчанию).
     m_settingsApplied = data->loaded();
@@ -372,7 +384,7 @@ void CoreSettingsDialog::updateSaveEnabled()
     const bool ready = m_settingsApplied && m_data->connection()->isConnected();
     m_saveButton->setEnabled(ready);
     m_saveButton->setToolTip(ready ? QStringLiteral("Сохраняет поля вкладок «SSH» и «Сеть и ресурсы». Кнопки вкладок "
-                                                    "«Состояние», «Хранение данных» и «Recovery» действуют сразу.")
+                                                    "«Состояние», «Хранение данных», «Ключ TLS» и «Recovery» действуют сразу.")
                                    : QStringLiteral("Сохранение доступно после подключения к ядру: настройки ещё не получены."));
 }
 

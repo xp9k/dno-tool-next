@@ -12,10 +12,8 @@ class QSpinBox;
 namespace dno {
 
 class CoreConnection;
-class TlsKeyBox;
 
-// Вкладка «Recovery» настроек ядра: папки образов, которые видит консоль DNO Recovery, приём её подключений и ключ
-// TLS, которым ядро подтверждает себя Recovery и экранам хостов.
+// Вкладка «Recovery» настроек ядра: папки образов, которые видит консоль DNO Recovery, и приём её подключений.
 class RecoveryTab : public QWidget
 {
     Q_OBJECT
@@ -40,7 +38,6 @@ private:
     QCheckBox *m_listen = nullptr;
     QSpinBox *m_port = nullptr;
     QLabel *m_listenState = nullptr;
-    TlsKeyBox *m_tlsKey = nullptr;
     QLabel *m_status = nullptr;
 };
 

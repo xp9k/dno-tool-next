@@ -1,6 +1,5 @@
 #include "ui/settings/recoverytab.h"
 #include "ui/common/hintlabel.h"
-#include "ui/settings/tlskeybox.h"
 
 #include "core/coreconnection.h"
 
@@ -110,10 +109,6 @@ RecoveryTab::RecoveryTab(CoreConnection *connection, QWidget *parent) : QWidget(
         "установкой.")));
     layout->addWidget(listen);
 
-    m_tlsKey = new TlsKeyBox(connection);
-    connect(m_tlsKey, &TlsKeyBox::status, this, &RecoveryTab::showStatus);
-    layout->addWidget(m_tlsKey);
-
     layout->addStretch(1);
     scroll->setWidget(content);
     // Фон вкладки, а не окна: у страницы вкладок в темах он свой.
@@ -139,7 +134,6 @@ RecoveryTab::RecoveryTab(CoreConnection *connection, QWidget *parent) : QWidget(
 
 void RecoveryTab::reload()
 {
-    m_tlsKey->reload();
     m_connection->get(QStringLiteral("/settings"), this, [this](const ApiResult &result) {
         if (!result.ok)
             return;

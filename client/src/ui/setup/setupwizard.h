@@ -34,6 +34,7 @@ class CoreConnection;
 class CoreData;
 class DeviceTreeView;
 class SshKeysWidget;
+class TlsKeyBox;
 class VeyonConfigWidget;
 class VncConfigWidget;
 class WizardInstallPage;
@@ -207,6 +208,22 @@ private:
     SshKeysWidget *m_keys;
 };
 
+// Шаг «Ключ TLS»: ключ, которым ядро подтверждает себя kmsvnc, DNO Recovery и установщику ISO. Есть всегда:
+// выбрать ключ надо до шага «Установка», kmsvnc получает его при установке. Смена применяется сразу.
+class WizardTlsPage : public WizardPage
+{
+    Q_OBJECT
+
+public:
+    WizardTlsPage(CoreConnection *connection, QWidget *parent = nullptr);
+    void onEnter(WizardContext &ctx) override;
+    QString summaryHtml(const WizardContext &ctx) const override;
+    TlsKeyBox *keyBox() const { return m_box; }
+
+private:
+    TlsKeyBox *m_box;
+};
+
 class WizardVeyonPage : public WizardPage
 {
     Q_OBJECT
@@ -326,6 +343,7 @@ public:
     WizardHostsPage *hostsPage() const { return m_hosts; }
     WizardCommandsPage *commandsPage() const { return m_commands; }
     WizardSshPage *sshPage() const { return m_ssh; }
+    WizardTlsPage *tlsPage() const { return m_tls; }
     WizardVeyonPage *veyonPage() const { return m_veyon; }
     WizardVncPage *vncPage() const { return m_vnc; }
     WizardPreparePage *preparePage() const { return m_prepare; }
@@ -414,6 +432,7 @@ private:
     WizardHostsPage *m_hosts = nullptr;
     WizardCommandsPage *m_commands = nullptr;
     WizardSshPage *m_ssh = nullptr;
+    WizardTlsPage *m_tls = nullptr;
     WizardVeyonPage *m_veyon = nullptr;
     WizardVncPage *m_vnc = nullptr;
     WizardPreparePage *m_prepare = nullptr;

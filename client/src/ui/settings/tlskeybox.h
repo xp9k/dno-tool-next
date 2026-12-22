@@ -10,9 +10,10 @@ namespace dno {
 
 class CoreConnection;
 
-// Группа «Ключ TLS ядра» вкладки «Recovery»: каким ключом ядро подтверждает себя kmsvnc, DNO Recovery и установщику
-// ISO (встроенный или свой), его отпечаток, создание, импорт, экспорт, возврат встроенного и профиль recovery.conf
-// для флешки. Ключ ведёт ядро (/tls-key), в окне его содержимого нет; менять его могут только с правами машины.
+// Группа «Ключ TLS ядра» (вкладка «Ключ TLS» настроек ядра и шаг мастера настройки): каким ключом ядро подтверждает
+// себя kmsvnc, DNO Recovery и установщику ISO (встроенный или свой), его отпечаток, создание, импорт, экспорт,
+// возврат встроенного и профиль recovery.conf для флешки. Ключ ведёт ядро (/tls-key), в окне его содержимого нет;
+// менять его могут только с правами машины.
 class TlsKeyBox : public QGroupBox
 {
     Q_OBJECT
@@ -23,6 +24,11 @@ public:
     void reload();
     // Состояние из ответа GET /tls-key.
     void showInfo(const QJsonObject &info);
+    // Какой ключ действует, одной строкой (сводка мастера).
+    QString summary() const;
+    // Итог последнего действия под кнопками; при новом показе окна он уже не нужен.
+    QLabel *statusLabel() const { return m_status; }
+    void clearStatus() { showStatus(QString(), false); }
     // Записать действующий ключ в файл PEM под паролем и сделать действующим ключ из файла.
     void exportTo(const QString &path, const QString &password);
     void importText(const QString &content, const QString &password);
@@ -41,6 +47,7 @@ private:
     void chooseExport();
     void chooseProfile();
     void updateButtons();
+    void showStatus(const QString &text, bool error);
 
     CoreConnection *m_connection;
     QLabel *m_state = nullptr;
@@ -50,6 +57,7 @@ private:
     QPushButton *m_export = nullptr;
     QPushButton *m_reset = nullptr;
     QPushButton *m_profile = nullptr;
+    QLabel *m_status = nullptr;
     bool m_loaded = false;
     bool m_custom = false;
     bool m_broken = false;

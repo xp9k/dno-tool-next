@@ -123,7 +123,8 @@ if ($Dialogs) {
     $shots["-core-state"] = "core:0"
     $shots["-core-storage"] = "core:1"
     $shots["-core-keys"] = "core:3"
-    $shots["-core-servers"] = "core:5"
+    $shots["-core-tls"] = "core:4"
+    $shots["-core-servers"] = "core:6"
     $shots["-credentials"] = "credentials"
     $shots["-device"] = "device:Ученик 02"
     $shots["-deviceinfo"] = "deviceinfo:Ученик 02"
@@ -203,7 +204,7 @@ if ($Dialogs) {
 }
 
 # Окно клиента вместо окна dno-tool (у dno-tool вкладки SSH и «Общие» в одном окне «Настройки»).
-$clientSpec = @{ "-config-ssh" = "core:2"; "-config-general" = "core:4"; "-config-display" = "config:0"; "-config-appearance" = "config:1" }
+$clientSpec = @{ "-config-ssh" = "core:2"; "-config-general" = "core:5"; "-config-display" = "config:0"; "-config-appearance" = "config:1" }
 
 # Окно «Обмен файлами»: хост «Локальный» - тестовый SSH/SFTP-сервер на 54151 (учётные данные root),
 # локальная панель - каталог local профиля; файлы и даты одинаковы для обеих программ.

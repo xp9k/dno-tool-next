@@ -15,6 +15,7 @@
 #include "ui/setup/setupwizardremote.h"
 #include "ui/hosts/sshkeysdialog.h"
 #include "ui/settings/migrationdialog.h"
+#include "ui/settings/tlskeybox.h"
 #include "ui/settings/veyonsettings.h"
 #include "ui/settings/vncsettings.h"
 
@@ -188,6 +189,8 @@ QList<WizardStep> wizardSteps()
         {QStringLiteral("commands"), QStringLiteral("Команды"), QStringLiteral("Загрузка команд"), QStringLiteral("menu_commands"), {}, {}},
         {QStringLiteral("local_ssh"), QStringLiteral("SSH-ключи"), QStringLiteral("Локальная машина: SSH-ключи"),
          QStringLiteral("key_exists"), QStringLiteral("local"), QStringLiteral("ssh")},
+        {QStringLiteral("local_tls"), QStringLiteral("Ключ TLS"), QStringLiteral("Локальная машина: ключ TLS ядра"),
+         QStringLiteral("shield"), QStringLiteral("local"), {}},
         {QStringLiteral("local_veyon"), QStringLiteral("Veyon"), QStringLiteral("Локальная машина: Veyon"),
          QStringLiteral("menu_veyon"), QStringLiteral("local"), QStringLiteral("veyon")},
         {QStringLiteral("local_vnc"), QStringLiteral("VNC-параметры"), QStringLiteral("Локальная машина: VNC"),
@@ -790,6 +793,36 @@ QString WizardSshPage::summaryHtml(const WizardContext &ctx) const
     return QStringLiteral("SSH: ключи отсутствуют");
 }
 
+// --- Ключ TLS -----------------------------------------------------------------------------------
+
+WizardTlsPage::WizardTlsPage(CoreConnection *connection, QWidget *parent) : WizardPage(parent)
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(12, 12, 12, 12);
+    layout->setSpacing(8);
+    layout->addWidget(wizardHint(QStringLiteral(
+        "• Встроенный ключ одинаков у всех копий этой сборки: любая из них сможет управлять вашими компьютерами. "
+        "Свой ключ это исключает.\n"
+        "• Если программа стоит на нескольких рабочих местах, создайте ключ на одном, сохраните его кнопкой «Экспорт…» "
+        "и импортируйте на остальных.\n"
+        "• Выберите ключ до шага «Установка»: kmsvnc получает его при установке. Ключ меняется сразу, «Отмена» "
+        "мастера прежний не вернёт.")));
+    m_box = new TlsKeyBox(connection, this);
+    layout->addWidget(m_box);
+    layout->addStretch(1);
+}
+
+void WizardTlsPage::onEnter(WizardContext &)
+{
+    m_box->clearStatus();
+    m_box->reload();
+}
+
+QString WizardTlsPage::summaryHtml(const WizardContext &) const
+{
+    return escapeHtml(m_box->summary());
+}
+
 // --- Veyon ------------------------------------------------------------------------------------
 
 WizardVeyonPage::WizardVeyonPage(CoreConnection *connection, QWidget *parent) : WizardPage(parent), m_connection(connection)
@@ -1175,6 +1208,7 @@ void SetupWizardDialog::buildUi()
     m_hosts = new WizardHostsPage(m_connection, m_draft);
     m_commands = new WizardCommandsPage(m_connection);
     m_ssh = new WizardSshPage(m_connection);
+    m_tls = new WizardTlsPage(m_connection);
     m_veyon = new WizardVeyonPage(m_connection);
     m_vnc = new WizardVncPage;
     m_migration = new WizardMigrationPage(m_connection);
@@ -1189,6 +1223,7 @@ void SetupWizardDialog::buildUi()
     m_pages.insert(QStringLiteral("hosts"), m_hosts);
     m_pages.insert(QStringLiteral("commands"), m_commands);
     m_pages.insert(QStringLiteral("local_ssh"), m_ssh);
+    m_pages.insert(QStringLiteral("local_tls"), m_tls);
     m_pages.insert(QStringLiteral("local_veyon"), m_veyon);
     m_pages.insert(QStringLiteral("local_vnc"), m_vnc);
     m_prepare = new WizardPreparePage(m_connection, m_draft);
@@ -1622,6 +1657,7 @@ void SetupWizardDialog::updateSummary()
                 .arg(mode, m_hosts->summaryHtml(m_ctx), m_commands->summaryHtml(m_ctx));
     html += m_ctx.services.value(QStringLiteral("ssh")) ? QStringLiteral("<p><b>SSH-ключи:</b> %1</p>").arg(m_ssh->summaryHtml(m_ctx))
                                                         : QStringLiteral("<p><b>SSH-ключи:</b> не выбран</p>");
+    html += QStringLiteral("<p><b>Ключ TLS:</b> %1</p>").arg(m_tls->summaryHtml(m_ctx));
     html += m_ctx.services.value(QStringLiteral("veyon")) ? QStringLiteral("<p><b>Veyon:</b> %1</p>").arg(m_veyon->summaryHtml(m_ctx))
                                                           : QStringLiteral("<p><b>Veyon:</b> не выбран</p>");
     html += m_ctx.services.value(QStringLiteral("vnc")) ? QStringLiteral("<p><b>VNC:</b> %1</p>").arg(m_vnc->summaryHtml(m_ctx))

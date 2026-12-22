@@ -128,7 +128,7 @@ Pop-Location
 $shots = [ordered]@{
     "main" = ""; "thumbnails" = "thumbnails:120"
     "wizard-intro" = "wizard:intro"; "wizard-hosts" = "wizard:hosts"; "wizard-commands" = "wizard:commands"
-    "wizard-ssh" = "wizard:local_ssh"; "wizard-veyon" = "wizard:local_veyon"; "wizard-vnc" = "wizard:local_vnc"
+    "wizard-ssh" = "wizard:local_ssh"; "wizard-tls" = "wizard:local_tls"; "wizard-veyon" = "wizard:local_veyon"; "wizard-vnc" = "wizard:local_vnc"
     "wizard-prepare" = "wizard:remote_prepare"; "wizard-packages" = "wizard:remote_packages"
     "wizard-remote" = "wizard:remote"; "wizard-summary" = "wizard:summary"
     "device" = "device:Ученик 02"; "iprange" = "iprange"; "credentials" = "credentials"
@@ -156,8 +156,8 @@ $shots = [ordered]@{
     "webserver" = "webserver:0"; "webtls" = "webserver:1"; "webldap" = "webserver:2"; "webadvanced" = "webserver:3"
     "nodes" = "nodes"
     "config-display" = "config:0"; "config-appearance" = "config:1"
-    "core-state" = "core:0"; "core-storage" = "core:1"; "core-ssh" = "core:2"; "core-keys" = "core:3"
-    "core-resources" = "core:4"; "core-servers" = "core:5"
+    "core-state" = "core:0"; "core-storage" = "core:1"; "core-ssh" = "core:2"; "core-keys" = "core:3"; "core-tls" = "core:4"
+    "core-resources" = "core:5"; "core-servers" = "core:6"
     "about" = "about"
 }
 

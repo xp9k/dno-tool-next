@@ -118,6 +118,12 @@ TlsKeyBox::TlsKeyBox(CoreConnection *connection, QWidget *parent)
     m_profile = button(QStringLiteral("Профиль для USB…"), "tlsKeyProfile",
                        QStringLiteral("Файл recovery.conf с открытым ключом этого ядра для флешки DNO Recovery"));
     layout->addLayout(buttons);
+    m_status = new QLabel;
+    m_status->setWordWrap(true);
+    m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_status->hide();
+    layout->addWidget(m_status);
+    connect(this, &TlsKeyBox::status, this, &TlsKeyBox::showStatus);
 
     connect(m_generate, &QPushButton::clicked, this, [this] {
         const QString title = QStringLiteral("Новый ключ TLS");
@@ -139,7 +145,20 @@ TlsKeyBox::TlsKeyBox(CoreConnection *connection, QWidget *parent)
             reload();
     });
     connect(connection, &CoreConnection::resyncRequired, this, &TlsKeyBox::reload);
+    // Окно могли открыть до подключения к ядру: состояние читается, когда связь появилась.
+    connect(connection, &CoreConnection::stateChanged, this, [this] {
+        if (m_connection->isConnected())
+            reload();
+    });
     updateButtons();
+    reload();
+}
+
+void TlsKeyBox::showStatus(const QString &text, bool error)
+{
+    m_status->setStyleSheet(error ? QStringLiteral("color: #d9534f;") : QString());
+    m_status->setText(text);
+    m_status->setVisible(!text.isEmpty());
 }
 
 QString TlsKeyBox::changeWarning(bool custom)
@@ -186,6 +205,17 @@ void TlsKeyBox::showInfo(const QJsonObject &info)
     m_state->setStyleSheet(m_broken ? QStringLiteral("color: #d9534f;") : QString());
     m_fingerprint->setText(info.value(QStringLiteral("fingerprint")).toString());
     updateButtons();
+}
+
+QString TlsKeyBox::summary() const
+{
+    if (!m_loaded)
+        return QStringLiteral("состояние не получено");
+    if (m_broken)
+        return m_state->text();
+    // Начала отпечатка хватает, чтобы сверить ключи двух программ на глаз.
+    return QStringLiteral("%1, отпечаток %2…")
+        .arg(m_custom ? QStringLiteral("свой") : QStringLiteral("встроенный"), m_fingerprint->text().left(16));
 }
 
 void TlsKeyBox::updateButtons()
