@@ -349,6 +349,12 @@ class SettingsStore:
             except StorageError:
                 return {}
 
+    def section(self, name: str) -> dict[str, Any]:
+        """Раздел документа (копия; нет или не объект - пустой); нечитаемый файл - StorageError."""
+        with self._lock:
+            value = self._effective(self._read()).get(name)
+        return value if isinstance(value, dict) else {}
+
     def raw_document(self) -> dict[str, Any]:
         """Документ настроек как есть; недоступная база - ошибка (возврат после сбоя мастера)."""
         if self._db.error:

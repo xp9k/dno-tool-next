@@ -2,7 +2,9 @@
 
 Архив `.dnodata` - zip (формат FORMAT, другие форматы не читаются):
 - `manifest.json`: версия формата, версия программы, время, состав, есть ли секреты, соль;
-- `settings.json` - параметры разделов (раздел -> объект);
+- `settings.json` - параметры разделов (раздел -> объект); раздел `tls` - действующий ключ TLS ядра
+  (core/tls_key.py), в том числе встроенный: у другой сборки он может быть своим. Он есть только в архиве с
+  паролем от владельца машинных параметров, без него импорт ключ не меняет;
 - `credentials.json` - учётные данные {scope: {default_iid, items: [{iid, name, login, secret}]}},
   `cameras.json` - камеры (список {iid, address, cabinet, name, rtsp_host, credential_iid?},
   core/cameras/tables.py), `nodes.json` - записи нод (core/nodes/tables.py), `web_users.json` -
@@ -36,12 +38,12 @@ import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import re
 
 from core import secrets
-from core.errors import Conflict, Invalid, StorageError
+from core.errors import Conflict, CoreError, Invalid, StorageError
 from core.cameras import tables as camera_tables
 from core.commands import task_tables
 from core.nodes import tables as node_tables
@@ -50,18 +52,25 @@ from core.storage.db import Database, _split_sql
 from core.storage.secret_fields import (
     CORE_SSH_KEY,
     NODE_RECORD_SECRET,
+    TLS_PRIVATE_KEY,
+    TLS_SECTION,
     host_data_purpose,
+    replaced_sections,
     rewrap_credentials,
     rewrap_rows,
     rewrap_settings,
     rewrap_tool_value,
     strip_rows,
     strip_settings,
+    tls_key_stored,
     tool_purpose,
 )
 from core.web import tables as web_tables
 from core.agents import tables as agent_tables
 from protocol import paths
+
+if TYPE_CHECKING:
+    from core.tls_key import TlsKey
 
 log = logging.getLogger(__name__)
 
@@ -213,7 +222,10 @@ def write_snapshot(db: Database, snap: Snapshot, sections: set[str] | None = Non
             from core.storage.credentials import SCOPES, CredentialStore
 
             current = db.read_settings()
-            db.write_settings(snap.settings, [key for key in current if key not in snap.settings])
+            settings, deleted = replaced_sections(current, snap.settings)
+            db.write_settings(settings, deleted)
+            if tls_key_stored(current) and not tls_key_stored(settings):
+                report.append("Ключ TLS ядра: в исходных данных своего ключа нет, оставлен ключ этого хранилища")
             report.append(f"Настройки: разделов {len(snap.settings)}")
             # Учётные данные - раньше хостов: хосты ссылаются на них.
             credentials = CredentialStore(db)
@@ -328,8 +340,9 @@ def has_user_data(db: Database) -> bool:
     return host_tables.has_hosts(db) or task_tables.has_tasks(db)
 
 
-def copy_storage(source_db: Database, target_base: Path, *, replace: bool) -> list[str]:
-    """Скопировать все данные в другое хранилище (секреты - ключом цели)."""
+def copy_storage(source_db: Database, target_base: Path, *, replace: bool, tls_key: bool = True) -> list[str]:
+    """Скопировать все данные в другое хранилище (секреты - ключом цели). tls_key=False - раздел ключа TLS ядра
+    источника не действует (данные пользователя службы) и не переносится."""
     from core.storage.location import protect_system_dir
 
     target_db = Database(paths.database_file(target_base))
@@ -341,6 +354,8 @@ def copy_storage(source_db: Database, target_base: Path, *, replace: bool) -> li
         target_box = secrets.load_box(paths.secret_key_file(target_base))
         report: list[str] = []
         snap = rewrap_snapshot(take_snapshot(source_db), source_db.box, target_box, report)
+        if not tls_key:
+            snap.settings.pop(TLS_SECTION, None)
         report = write_snapshot(target_db, snap) + report
     finally:
         target_db.close()
@@ -352,15 +367,20 @@ def copy_storage(source_db: Database, target_base: Path, *, replace: bool) -> li
 # --- Архив --------------------------------------------------------------------------
 
 def export_archive(db: Database, *, sections: list[str] | None = None, password: str = "",
-                   version: str = "") -> bytes:
-    """Архив .dnodata с выбранными разделами; секреты - только с паролем экспорта."""
+                   version: str = "", tls_key: str = "") -> bytes:
+    """Архив .dnodata с выбранными разделами; секреты - только с паролем экспорта. tls_key - действующий ключ
+    TLS ядра (TlsKey.export_raw): раздел `tls` базы сам по себе в архив не попадает."""
     chosen = [name for name in (sections or SECTIONS) if name in SECTIONS]
     if not chosen:
         raise Invalid("Не выбрано ни одного раздела")
     report: list[str] = []
     salt = secrets.new_salt()
     target = secrets.export_box(password, salt) if password else None
-    snap = rewrap_snapshot(take_snapshot(db), db.box if target else None, target, report)
+    source = take_snapshot(db)
+    source.settings.pop(TLS_SECTION, None)
+    snap = rewrap_snapshot(source, db.box if target else None, target, report)
+    if target is not None and tls_key:
+        snap.settings[TLS_SECTION] = {"private_key": secrets.protect(tls_key, TLS_PRIVATE_KEY, target)}
     manifest = {"format": FORMAT, "version": version, "created_at": time.time(), "sections": chosen,
                 "secrets": bool(password), "salt": base64.b64encode(salt).decode("ascii") if password else "",
                 "warnings": report}
@@ -438,14 +458,17 @@ def read_archive(content: bytes, password: str = "",
 
 
 def import_archive(db: Database, content: bytes, *, password: str = "", modes: dict[str, str] | None = None,
-                   resolution: dict[str, str] | None = None) -> list[str]:
-    """Импорт архива: разделы по режимам (как у переноса), данные инструментов - заменой."""
+                   resolution: dict[str, str] | None = None, tls_key: "TlsKey | None" = None) -> list[str]:
+    """Импорт архива: разделы по режимам (как у переноса), данные инструментов - заменой. tls_key - ключ TLS
+    ядра, который меняет импорт; None - у запроса нет прав на параметры машины, ключ архива пропускается."""
     from core.migration import KIND_FILES, SourceData, apply
 
     manifest, snap, warnings = read_archive(content, password, db.box)
     modes = dict(modes or {name: "replace" for name in SECTIONS})
     data = SourceData(KIND_FILES, "архив")
     in_archive = "settings" in manifest.get("sections", [])
+    stored_key = tls_key_stored(snap.settings) if in_archive else ""
+    snap.settings.pop(TLS_SECTION, None)
     data.settings = snap.settings if in_archive else None
     data.credentials = snap.credentials if in_archive else None
     # Камер (нод, пользователей, списков) в архиве нет - их нет и в источнике: замена
@@ -459,10 +482,40 @@ def import_archive(db: Database, content: bytes, *, password: str = "", modes: d
     data.commands = snap.commands
     data.toolbar = snap.toolbar
     tools_mode = modes.pop("tools", "skip")
+    # Ключ проверяется до записи: отказ (на хостах идёт работа с DNO Recovery) не оставляет половину импорта.
+    new_key = _imported_tls_key(db, stored_key, modes.get("settings", "skip"), tls_key)
     report = apply(db, data, modes, resolution=resolution)
+    if modes.get("settings", "skip") != "skip" and in_archive:
+        report.append(_import_tls_key(stored_key, new_key, tls_key))
     if tools_mode != "skip" and snap.tools:
         report += write_snapshot(db, Snapshot(tools=snap.tools), {"tools"})
     return report + warnings
+
+
+def _imported_tls_key(db: Database, stored: str, mode: str, tls_key: "TlsKey | None") -> str:
+    """Ключ TLS архива (base64), который надо сделать действующим; пусто - ключ ядра остаётся прежним."""
+    if not stored or tls_key is None or mode == "skip" or (mode == "missing" and db.read_settings()):
+        return ""
+    if mode == "merge" and tls_key.info()["custom"]:
+        return ""
+    raw = secrets.reveal(stored, TLS_PRIVATE_KEY, db.box)
+    tls_key.check_raw(raw)
+    return raw
+
+
+def _import_tls_key(stored: str, raw: str, tls_key: "TlsKey | None") -> str:
+    """Записать ключ TLS архива после остальных данных; вернуть строку отчёта."""
+    if not stored:
+        return "Ключ TLS ядра: в архиве его нет, оставлен прежний"
+    if tls_key is None:
+        return "Ключ TLS ядра: пропущен, его меняет только администратор"
+    if not raw:
+        return "Ключ TLS ядра: уже есть, не изменён"
+    try:
+        changed = tls_key.import_raw(raw)
+    except CoreError as error:
+        return f"Ключ TLS ядра не импортирован: {error.message}"
+    return "Ключ TLS ядра: перенесён из архива" if changed else "Ключ TLS ядра: совпадает с ключом архива"
 
 
 def archive_summary(content: bytes) -> dict[str, Any]:

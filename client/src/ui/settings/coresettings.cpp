@@ -103,7 +103,7 @@ CoreSettingsDialog::CoreSettingsDialog(CoreData *data, QWidget *parent) : QDialo
 {
     setSizeGripEnabled(true);
     setWindowTitle(QStringLiteral("Настройки ядра"));
-    resize(700, 540);
+    resize(700, 620);
     auto *mainLayout = new QVBoxLayout(this);
     m_banner = new QFrame;
     m_banner->setObjectName(QStringLiteral("coreBanner"));

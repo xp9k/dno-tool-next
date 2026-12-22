@@ -551,6 +551,18 @@ class StorageImport(StrictModel):
     resolution: dict[str, str] | None = None
 
 
+class TlsKeyImport(StrictModel):
+    """Ключ TLS ядра из файла PEM (PKCS8, Ed25519); password - если файл защищён паролем."""
+
+    content: str = Field(min_length=1, max_length=16 * 1024)
+    password: str = Field(default="", max_length=1024)
+
+
+class TlsKeyExport(StrictModel):
+    # Файл ключа без пароля не отдаётся.
+    password: str = Field(min_length=1, max_length=1024)
+
+
 class SshKeyName(StrictModel):
     name: str = Field(min_length=1, max_length=200)
 

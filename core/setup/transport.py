@@ -12,7 +12,8 @@ def probe_rfb_banner(host, port, abort, iid=""):
     """Verify operator-side reachability without input or framebuffer requests.
 
     С iid экран хоста проверяется так же, как его открывает ядро: TLS с ключом ядра, затем без TLS
-    (kmsvnc со входом только по TLS на простое подключение не отвечает)."""
+    (kmsvnc со входом только по TLS на простое подключение не отвечает). Прежняя отметка «без TLS» забывается:
+    мастер мог только что поставить сервер с TLS."""
     connection = None
     try:
         if abort.is_set():
@@ -20,6 +21,7 @@ def probe_rfb_banner(host, port, abort, iid=""):
         if iid:
             from core.hosts import screen
 
+            screen.forget_plain(host, port)
             connection, banner, _tls = screen.connect(host, port, iid, 3.0)
             return banner in (b"RFB 003.003\n", b"RFB 003.007\n", b"RFB 003.008\n")
         connection = socket.create_connection((host, port), timeout=3)

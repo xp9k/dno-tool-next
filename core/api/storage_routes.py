@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import FastAPI, Request
 
 from core.errors import Invalid
+from core.storage.secret_fields import tls_key_stored
 from core.storage.tooldata import public_value
 from protocol import API_PREFIX
 from protocol.models import CLIENT_ID_HEADER, MigrationRun, MigrationScan, StorageExport, StorageImport, StorageMode, ToolDataPatch
@@ -40,14 +41,16 @@ def register_storage_routes(app: FastAPI, runtime: "CoreRuntime", auth: list) ->
         return runtime.set_storage_mode(body.kind, body.transfer, _owner(request), client_id)
 
     @app.post(f"{API_PREFIX}/storage/export", dependencies=auth)
-    def storage_export(body: StorageExport) -> dict:
+    def storage_export(body: StorageExport, request: Request) -> dict:
         import base64
         import time
 
         from core.storage.transfer import ARCHIVE_SUFFIX, export_archive
 
+        # Ключ TLS ядра - секрет машины: в архив пользователя службы он не попадает.
+        rights = request.app.state.principal.machine_rights
         content = export_archive(runtime.db, sections=body.sections or None, password=body.password,
-                                 version=runtime.version)
+                                 version=runtime.version, tls_key=runtime.tls_key.export_raw() if rights else "")
         name = time.strftime("dno-tool-data-%Y%m%d-%H%M") + ARCHIVE_SUFFIX
         return {"content_base64": base64.b64encode(content).decode("ascii"), "name": name}
 
@@ -58,11 +61,12 @@ def register_storage_routes(app: FastAPI, runtime: "CoreRuntime", auth: list) ->
         return archive_summary(_decode(body.content_base64))
 
     @app.post(f"{API_PREFIX}/storage/import", dependencies=auth)
-    def storage_import(body: StorageImport) -> dict:
+    def storage_import(body: StorageImport, request: Request) -> dict:
         from core.storage.transfer import import_archive
 
         report = import_archive(runtime.db, _decode(body.content_base64), password=body.password,
-                                modes=body.modes or None, resolution=body.resolution)
+                                modes=body.modes or None, resolution=body.resolution,
+                                tls_key=runtime.tls_key if request.app.state.principal.machine_rights else None)
         runtime.reload_all_data()
         return {"report": report}
 
@@ -162,6 +166,9 @@ def register_storage_routes(app: FastAPI, runtime: "CoreRuntime", auth: list) ->
         if _is_current_database(runtime, data):
             raise Invalid("Источник - текущая база этой копии программы: переносить из неё нечего. "
                           "Укажите каталог dno-tool или базу другой копии.")
+        if not runtime.tenant and tls_key_stored(data.settings) and body.modes.get("settings", "skip") != "skip":
+            # Вместе с настройками переносится ключ TLS ядра: не посреди работы с DNO Recovery.
+            runtime.tls_key.guard()
         report = apply(runtime.db, data, dict(body.modes), resolution=body.resolution)
         report.extend(f"{name}: {error}" for name, error in data.errors.items())
         runtime.reload_all_data()

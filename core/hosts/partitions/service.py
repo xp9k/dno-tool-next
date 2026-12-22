@@ -60,8 +60,8 @@ from typing import Any, Callable
 
 from core.commands.device import Device
 from core.context import CtxThread
-from core import session_user
-from core.setup import recovery_image, recovery_keys
+from core import session_user, tls_key
+from core.setup import recovery_image
 from protocol.recovery import INSTALLER_DESKTOP, ISO_PERCENT, SCREEN_SOURCE, RecoveryTarget
 from core.errors import Busy, Invalid, NotFound
 from core.hosts.clone.remote import WINDOW, Aborted, CloneConnection, ConnectSettings, RemoteError
@@ -389,6 +389,17 @@ class PartitionService:
         if self.jobs is None:
             return {"items": []}
         return {"items": self.jobs.items(iid, active)}
+
+    def tls_key_hosts(self) -> list[str]:
+        """Хосты, связь с которыми держится сейчас на ключе TLS ядра: сеанс, задание и запись DNO Recovery,
+        установка системы с экраном. Смена ключа оборвала бы повторное подключение посреди операции."""
+        iids = [item["iid"] for item in self.agents.items() if item["method"] == "recovery"]
+        iids += [job["iid"] for job in self.job_items(active=True)["items"] if job.get("state") in JOB_ACTIVE]
+        with self._lock:
+            iids += [run.iid for run in self._runs.values() if run.finished is None
+                     and (run.action == "install" or run.action.startswith("recovery_"))
+                     and run.action != "recovery_status"]
+        return list(dict.fromkeys(iids))
 
     def job_log(self, job_id: str, since: int = 0) -> dict[str, Any]:
         if self.jobs is None or self.jobs.get(job_id, steps=False) is None:
@@ -1295,7 +1306,7 @@ class PartitionService:
         try:
             if connection:
                 params = dict(action="boot", peer=peer, port=link.request["port"],
-                              public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password(),
+                              public_key_cert=tls_key.public_certificate(), password=self._recovery_password(),
                               screen_port=self._screen_port(run.iid))
                 reply = connection.run_script(["recovery", _encode(params)], timeout=120)
                 session.boot_before = link.boot_before = str(reply.get("boot_id") or "")
@@ -1511,7 +1522,7 @@ class PartitionService:
         """Адрес ядра для Recovery и параметры проверки DNO Recovery на хосте (recovery status)."""
         peer = self._recovery_address(self._core_address(connection))
         params: dict[str, Any] = dict(action="status", op=uuid.uuid4().hex, peer=peer, port=self._recovery_port(),
-                                      public_key_cert=recovery_keys.public_certificate(),
+                                      public_key_cert=tls_key.public_certificate(),
                                       password=self._recovery_password(), sha256=recovery_image.SHA256,
                                       screen_port=self._screen_port(iid))
         try:
@@ -2063,7 +2074,7 @@ class PartitionService:
             return
         if action in ("install", "status"):
             params.update(peer=self._recovery_address(self._core_address(connection)), port=self._recovery_port(),
-                          public_key_cert=recovery_keys.public_certificate(), password=self._recovery_password(),
+                          public_key_cert=tls_key.public_certificate(), password=self._recovery_password(),
                           screen_port=self._screen_port(run.iid))
         if action == "install":
             reply = self._put_recovery_image(run, connection, params, run.body.get("path"), run.body.get("esp_partuuid"),

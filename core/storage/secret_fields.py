@@ -33,6 +33,9 @@ LDAP_BIND_PASSWORD = "web.ldap.bind_password"
 # Сервер агентов хостов: ключ TLS и секрет ключа ручной установки (раздел agents).
 AGENT_PRIVATE_KEY = "agents.private_key"
 AGENT_ENROLL_SECRET = "agents.enroll_secret"
+# Свой ключ TLS ядра (раздел tls, поле private_key; core/tls_key.py).
+TLS_SECTION = "tls"
+TLS_PRIVATE_KEY = "tls.private_key"
 # Общий пароль VNC хостов (раздел vnc, поле password).
 VNC_PASSWORD = "vnc.password"
 # Секрет в данных инструмента: значение {"$secret": "<защищённое значение>"}.
@@ -69,6 +72,25 @@ def secret_fields(document: dict[str, Any]) -> Iterator[tuple[dict, str, str]]:
     vnc = document.get("vnc")
     if isinstance(vnc, dict):
         yield vnc, "password", VNC_PASSWORD
+    tls = document.get(TLS_SECTION)
+    if isinstance(tls, dict):
+        yield tls, "private_key", TLS_PRIVATE_KEY
+
+
+def tls_key_stored(document: Any) -> str:
+    """Свой ключ TLS ядра в документе настроек, как хранится (нет - пусто)."""
+    section = document.get(TLS_SECTION) if isinstance(document, dict) else None
+    stored = section.get("private_key") if isinstance(section, dict) else None
+    return stored if isinstance(stored, str) else ""
+
+
+def replaced_sections(current: dict[str, Any], incoming: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """(записать, удалить) при замене настроек целиком. Свой ключ TLS ядра без замены не удаляется: в источнике
+    его нет (архив без паролей, другое хранилище), а потерянный ключ не восстановить и хосты им настроены."""
+    write = dict(incoming)
+    if not tls_key_stored(write):
+        write.pop(TLS_SECTION, None)
+    return write, [key for key in current if key not in write and key != TLS_SECTION]
 
 
 def reveal_vnc_password(document: Any, box: Any = None) -> str:

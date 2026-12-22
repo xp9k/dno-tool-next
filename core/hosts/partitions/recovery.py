@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from core.hosts.clone.remote import RemoteError
 
+from core import tls_key
 from core.nodes.transport import load_node_tls
 from core.setup import recovery_image, recovery_keys
 
@@ -39,7 +40,7 @@ def _tls_context(direct: bool = False) -> ssl.SSLContext:
     if direct:
         config.ssl.check_hostname = False
     config.load = lambda: config.ssl.load_cert_chain(config.ssl_certfile, config.ssl_keyfile)
-    context = load_node_tls(config, recovery_keys.private_key())
+    context = load_node_tls(config, tls_key.private_key())
     context.load_verify_locations(cadata=base64.b64decode(recovery_image.AGENT_CERT_DER, validate=True))
     context.verify_mode = ssl.CERT_REQUIRED
     # Сертификаты закреплены, срок не проверяется (X509_V_FLAG_NO_CHECK_TIME): так же делает Recovery,

@@ -33,10 +33,12 @@ from core.security import new_token, write_private_file
 from core.services.status import StatusService
 from core import context, logging_setup, secrets, session_user
 from core.context import CtxThread
-from core.errors import Invalid
+from core.errors import Busy, Invalid, NotFound
+from core.hosts import screen
 from core.settings import CoreSettings, settings_from_document
 from core.storage.db import Database
 from core.storage.hosts import HostStore
+from core.storage.secret_fields import TLS_SECTION
 from core.storage.settings import SettingsStore
 from core.scanner.service import ScanService
 from core.hosts.control import HostControlService
@@ -165,6 +167,15 @@ class CoreRuntime:
         self.store = HostStore(self.db, on_change=self._hosts_changed)
         self.settings_store = SettingsStore(self.db, on_change=self._settings_changed,
                                             machine=system.settings_store if self.tenant and system else None)
+        # Ключ TLS ядра (экраны хостов, DNO Recovery): один на машину, у runtime пользователя - ключ службы.
+        from core.tls_key import STATE as TLS_KEY_STATE, TlsKey
+
+        if self.tenant:
+            self.tls_key = self.machine.tls_key
+        else:
+            self.tls_key = TlsKey(self.settings_store)
+            self.tls_key.guard = self._check_tls_key_change
+        self.ctx.state(TLS_KEY_STATE, lambda: self.tls_key)
         if not self.tenant:
             self._apply_log_settings()
         # Учётные данные (логин и секрет) хостов и камер: свои таблицы, ссылки хостов - внешний ключ.
@@ -719,7 +730,7 @@ class CoreRuntime:
         if kind == self.storage_kind and target == self.base:
             return {"kind": kind, "changed": False, "report": []}
         if copy in ("copy", "replace"):
-            report = transfer.copy_storage(self.db, target, replace=copy == "replace")
+            report = transfer.copy_storage(self.db, target, replace=copy == "replace", tls_key=not self.tenant)
             if kind == location.USER:
                 # Ядро от root записало данные в профиль пользователя: они принадлежат ему.
                 session_user.chown_tree(target, owner)
@@ -761,7 +772,6 @@ class CoreRuntime:
 
     def set_default_key(self, name: str) -> dict:
         """Выбрать ключ по умолчанию текущего источника ключей."""
-        from core.errors import NotFound
         from core.services import ssh_keys
 
         name = ssh_keys._safe_name(name)  # noqa: SLF001
@@ -827,15 +837,36 @@ class CoreRuntime:
         """Хост для клонирования: из списка или хост ручного сеанса Recovery (восстановление с его консоли)."""
         return self.partitions.manual_host(iid) or self.store.get(iid)
 
-    def _accept_recovery(self, status: dict, peer: str, sock, reader) -> None:
-        """Recovery подключился к слушателю: если этот хост ждёт оператор (системный runtime или пользователь
-        службы) - соединение его сеансу; Recovery задания или хост списка, узнанный по признакам машины, -
-        сеанс у этого хоста; иначе ручной сеанс системного runtime (консоль хоста ведёт сама)."""
+    def _all_runtimes(self) -> "list[CoreRuntime]":
+        """Этот runtime и открытые runtime пользователей службы."""
         runtimes = [self]
         if self.tenants is not None:
             from core.service.tenants import READY
 
             runtimes += [t.runtime for t in self.tenants.tenants() if t.state == READY and t.runtime is not None]
+        return runtimes
+
+    def _check_tls_key_change(self) -> None:
+        """Ключ TLS ядра не меняется, пока он нужен идущей работе с хостом (у любого пользователя службы)."""
+        names: list[str] = []
+        for runtime in self._all_runtimes():
+            with context.bind(runtime.ctx):
+                for iid in runtime.partitions.tls_key_hosts():
+                    try:
+                        name = str(runtime._clone_host(iid).get("name") or iid)
+                    except NotFound:
+                        name = iid
+                    names.append(name)
+        if names:
+            shown = ", ".join(names[:5]) + (f" и ещё {len(names) - 5}" if len(names) > 5 else "")
+            raise Busy("Ключ TLS ядра сейчас изменить нельзя: на хостах открыт DNO Recovery, идёт его задание или "
+                       f"установка системы ({shown}). Завершите работу с ними и повторите.")
+
+    def _accept_recovery(self, status: dict, peer: str, sock, reader) -> None:
+        """Recovery подключился к слушателю: если этот хост ждёт оператор (системный runtime или пользователь
+        службы) - соединение его сеансу; Recovery задания или хост списка, узнанный по признакам машины, -
+        сеанс у этого хоста; иначе ручной сеанс системного runtime (консоль хоста ведёт сама)."""
+        runtimes = self._all_runtimes()
         for runtime in runtimes:
             with context.bind(runtime.ctx):
                 if runtime.partitions.claim_recovery(status, peer, sock, reader):
@@ -873,8 +904,14 @@ class CoreRuntime:
         self.hub.publish(EventType.SETTINGS_CHANGED, details)
         if not self.tenant:
             self._apply_log_settings()
-            if "recovery" in (details.get("keys") or []) and os.environ.get(NO_RECOVERY_LISTENER_ENV, "") != "1":
-                self.recovery_listener.apply_settings()
+            keys = details.get("keys") or []
+            if TLS_SECTION in keys:
+                # Экраны, настроенные на этот ключ раньше, снова принимают TLS: отметки «без TLS» устарели.
+                screen.forget_plain()
+            if {"recovery", TLS_SECTION} & set(keys) and os.environ.get(NO_RECOVERY_LISTENER_ENV, "") != "1":
+                # Потоки приёма принадлежат этому runtime, даже если ключ меняет администратор у данных пользователя.
+                with context.bind(self.ctx):
+                    self.recovery_listener.apply_settings()
         if not self.tenant and self._machine_listeners:
             # Параметры машины изменены: пользовательские runtime применяют их у себя.
             for listener in list(self._machine_listeners):

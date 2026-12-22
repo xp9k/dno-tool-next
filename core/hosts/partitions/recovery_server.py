@@ -2,8 +2,8 @@
 
 Recovery, загруженный на хосте вручную (меню UEFI, флешка), сам подключается к ядру по адресу из профиля
 (recovery.conf, раздел [core]) и повторяет попытки, пока ядро не ответит. Ядро слушает `recovery.listen_port`
-(по умолчанию 8810, машинный раздел `[recovery]`), обе стороны проверяют друг друга по TLS 1.3 (ключи сборки
-Recovery), первая команда - `agent-status`. Дальше соединение получает:
+(по умолчанию 8810, машинный раздел `[recovery]`), обе стороны проверяют друг друга по TLS 1.3 (ключ TLS ядра
+и ключ среды Recovery), первая команда - `agent-status`. Дальше соединение получает:
 - сеанс оператора, который ждёт этот хост на общем порту («Обратное подключение», его повтор после обрыва);
 - иначе - ручной сеанс (`PartitionService.accept_manual`): хост с консоли пользуется ядром как хранилищем
   образов и ISO (восстановление, установка системы), списка хостов ядра он не касается.
@@ -85,6 +85,8 @@ class RecoveryListener:
         # Порты других серверов ядра (веб, ноды, агенты): их нельзя предлагать.
         self.avoid_ports: Callable[[], set[int]] = set
         self.context_factory: Callable[[], ssl.SSLContext] | None = None
+        # Отпечаток ключа TLS ядра, с которым запущен приём: другой ключ - перезапуск.
+        self._key = ""
 
     def config(self) -> ListenerConfig:
         return load_config(self._settings())
@@ -117,6 +119,16 @@ class RecoveryListener:
 
         return _tls_context(direct=False)
 
+    def _key_fingerprint(self) -> str:
+        from core import tls_key
+
+        if self.context_factory is not None:
+            return ""
+        try:
+            return tls_key.current().fingerprint()
+        except tls_key.TlsKeyError:
+            return ""
+
     def start(self) -> bool:
         with self._lock:
             if self.running:
@@ -127,6 +139,7 @@ class RecoveryListener:
                 self._changed()
                 return False
             try:
+                self._key = self._key_fingerprint()
                 context = self._context()
             except Exception as error:  # noqa: BLE001 - нет ключей Recovery в сборке
                 self._error = f"Нет ключей DNO Recovery: {error}"
@@ -174,9 +187,9 @@ class RecoveryListener:
         return self.start()
 
     def apply_settings(self) -> None:
-        """Смена раздела [recovery]: порт или включение изменились - слушатель перезапускается."""
+        """Смена раздела [recovery] или ключа TLS ядра: слушатель перезапускается, если они изменились."""
         cfg = self.config()
-        if cfg.enabled and self.running and cfg.port == self._port:
+        if cfg.enabled and self.running and cfg.port == self._port and self._key_fingerprint() == self._key:
             return
         if not cfg.enabled and not self.running:
             if self._error or self._conflict:

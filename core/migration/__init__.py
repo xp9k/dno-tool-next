@@ -37,8 +37,8 @@ from core import secrets
 from core.errors import Invalid, StorageError
 from core.migration.legacy_secrets import convert_credentials, convert_settings, rename_host_fields
 from core.storage.db import Database
-from core.storage.secret_fields import (CORE_SSH_KEY, NODE_RECORD_SECRET, rewrap_credentials, rewrap_rows,
-                                        rewrap_settings)
+from core.storage.secret_fields import (CORE_SSH_KEY, NODE_RECORD_SECRET, replaced_sections, rewrap_credentials,
+                                        rewrap_rows, rewrap_settings)
 from protocol import paths
 
 log = logging.getLogger(__name__)
@@ -452,8 +452,7 @@ def apply(db: Database, data: SourceData, modes: dict[str, str], *, resolution: 
         if settings_mode != "skip" and data.settings is not None:
             current = db.read_settings()
             if settings_mode == "replace":
-                write = dict(data.settings)
-                deleted = [key for key in current if key not in write]
+                write, deleted = replaced_sections(current, data.settings)
             elif settings_mode == "missing" and current:
                 write, deleted = {}, []
                 report.append("Настройки: уже есть, не изменены")

@@ -7,8 +7,9 @@
 подключается заново без TLS (пароль VNC вводит окно); такой сервер запоминается на PLAIN_TTL, чтобы не
 пробовать TLS при каждом подключении.
 
-Ключ экрана хоста выводится из ключа ядра для Recovery и iid: ядро ничего не хранит, ключ одного хоста не
-открывает другие. Его предъявляют kmsvnc (файл от мастера настройки) и установщик ISO (initramfs);
+Ключ экрана хоста выводится из ключа TLS ядра (core/tls_key.py) и iid: ядро ничего не хранит, ключ одного хоста
+не открывает другие. После смены ключа ядра экраны, настроенные прежним, ядро не принимают: сервер с паролем
+VNC открывается без TLS, остальные - после повторной настройки хоста. Ключ экрана предъявляют kmsvnc (файл от мастера настройки) и установщик ISO (initramfs);
 консоль Recovery предъявляет сертификат Recovery.
 """
 
@@ -29,6 +30,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import NameOID
 
+from core.errors import CoreError
 from protocol.recovery import CONSOLE_DESKTOP, INSTALLER_DESKTOP
 
 # Сервер без TLS помнится столько секунд (потом TLS пробуется снова: kmsvnc могли обновить).
@@ -56,10 +58,10 @@ def vnc_port(host: dict[str, Any], document: dict[str, Any]) -> int:
 
 
 def host_key(iid: str) -> Ed25519PrivateKey:
-    """Ключ экрана хоста (kmsvnc и установщик ISO): из ключа ядра для Recovery и iid."""
-    from core.setup import recovery_keys
+    """Ключ экрана хоста (kmsvnc и установщик ISO): из ключа TLS ядра и iid."""
+    from core import tls_key
 
-    seed = hmac.new(recovery_keys.private_key().private_bytes_raw(), b"dno-install-screen\0" + iid.encode("utf-8"),
+    seed = hmac.new(tls_key.private_key().private_bytes_raw(), b"dno-install-screen\0" + iid.encode("utf-8"),
                     hashlib.sha256).digest()
     return Ed25519PrivateKey.from_private_bytes(seed)
 
@@ -90,17 +92,17 @@ def _key_pem(iid: str) -> str:
 
 def installer_files(iid: str) -> dict[str, str]:
     """Ключи экрана для initramfs установщика (install-boot): PEM ключа и сертификата хоста и сертификат ядра."""
-    from core.setup import recovery_keys
+    from core import tls_key
 
-    return {"key": _key_pem(iid), "core": recovery_keys.public_certificate()}
+    return {"key": _key_pem(iid), "core": tls_key.public_certificate()}
 
 
 def kmsvnc_files(iid: str) -> dict[str, str]:
     """Файлы kmsvnc хоста: ключ и сертификат экрана (KMSVNC_KEY) и сертификат ядра (KMSVNC_TRUST), PEM."""
+    from core import tls_key
     from core.nodes.transport import node_certificate
-    from core.setup import recovery_keys
 
-    core = node_certificate(recovery_keys.private_key()).public_bytes(serialization.Encoding.PEM).decode("ascii")
+    core = node_certificate(tls_key.private_key()).public_bytes(serialization.Encoding.PEM).decode("ascii")
     return {KMSVNC_KEY: _key_pem(iid), KMSVNC_TRUST: core}
 
 
@@ -117,14 +119,15 @@ def context(iid: str = "") -> ssl.SSLContext:
 def error_text(error: BaseException) -> str:
     """Причина для журнала запуска и окна повторного подключения."""
     if isinstance(error, ssl.SSLError):
-        return "Ошибка TLS: экран хоста не принял ключ ядра или предъявил чужой сертификат"
+        return ("Ошибка TLS: экран хоста настроен на другой ключ ядра. Настройте хост заново: VNC - мастером "
+                "настройки, DNO Recovery - массовой установкой")
     if isinstance(error, ConnectionRefusedError):
         return "Хост отклонил подключение к экрану"
     if isinstance(error, TimeoutError | socket.timeout):
         return "Нет ответа от экрана хоста"
     if isinstance(error, ConnectionResetError | EOFError | asyncio.IncompleteReadError):
         return "Хост закрыл подключение к экрану"
-    if isinstance(error, ScreenRefused):
+    if isinstance(error, ScreenRefused | CoreError):
         return str(error)
     return f"Ошибка подключения к экрану ({getattr(error, 'errno', None) or error})"
 
@@ -149,6 +152,15 @@ def _remember(address: str, port: int, plain: bool) -> None:
             _plain[(address, port)] = time.monotonic() + PLAIN_TTL
         else:
             _plain.pop((address, port), None)
+
+
+def forget_plain(address: str = "", port: int = 0) -> None:
+    """Пробовать TLS сразу: на хосте обновлён сервер экрана или сменился ключ ядра (без адреса - у всех)."""
+    with _plain_lock:
+        if address:
+            _plain.pop((address, port), None)
+        else:
+            _plain.clear()
 
 
 def _retry_plain(error: BaseException) -> bool:

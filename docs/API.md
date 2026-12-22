@@ -37,8 +37,8 @@
 
 Правила, которые действуют для токена пользователя (`machine_rights: false`):
 - Данные (хосты, задачи, учётные данные, камеры, ключи SSH, списки окон), секреты и `config.conf` - свои, ключ секретов - свой (`core/secret.key` каталога пользователя). Файлы создаются от имени пользователя, `X-Client-Uid` игнорируется (личность задаёт ОС, а не заголовок).
-- Параметры машины читаются из системного `config.conf` и меняются только администратором: `network.thread_count`, `network.scanner_thread_count`, `network.topology_threads`, `network.topology_trace_threads`, разделы `execution`, `web`, `nodes`, `core`, `log` целиком, `thumbnails.thread_count`, `thumbnails.resources`, `thumbnails.vnc`, `thumbnails.veyon` (остальные ключи `thumbnails` - выбор пользователя), `camera.ping_workers`, `camera.max_simultaneous`, а также любой раздел, которого нет в таблице (`veyon` и др.). Раздел `vnc` (общие порт и пароль VNC) принадлежит пользователю. Список и правила - `core/storage/machine.py`. Запись машинного параметра отвечает 403 `forbidden`; значение, равное действующему (клиент вернул то, что получил), отбрасывается молча, поэтому разделы целиком (`PUT /cameras/settings`) не ломаются.
-- Веб, ноды и служба принадлежат системному runtime. 403 на: запись `/web*`, `/nodes*` (кроме `PUT /nodes/visibility`), `/agents*`, `/daemon*` (маршрутов записи сейчас нет), `PUT /storage/mode`, `POST /system/shutdown`, `POST /veyon/admin`, `POST /veyon/diagnostics`, `POST /monitor/veyon-restart`, а также на чтение `GET /nodes/access-key`, `GET /agents/enroll-key`, `GET /agents/script`, `GET /agents/package`. `PUT /thumbnails/settings` смешанный: 403 только на машинные ключи. Чтение `GET /web`, `GET /nodes` показывает состояние службы без секретов; `GET /nodes/hosts` пуст (хосты нод в пользовательских данных не показываются). Правило по префиксу (`core/api/policy.py`): новый маршрут записи в `/web`, `/nodes`, `/daemon` защищён сразу.
+- Параметры машины читаются из системного `config.conf` и меняются только администратором: `network.thread_count`, `network.scanner_thread_count`, `network.topology_threads`, `network.topology_trace_threads`, разделы `execution`, `web`, `nodes`, `core`, `log`, `tls` целиком, `thumbnails.thread_count`, `thumbnails.resources`, `thumbnails.vnc`, `thumbnails.veyon` (остальные ключи `thumbnails` - выбор пользователя), `camera.ping_workers`, `camera.max_simultaneous`, а также любой раздел, которого нет в таблице (`veyon` и др.). Раздел `vnc` (общие порт и пароль VNC) принадлежит пользователю. Список и правила - `core/storage/machine.py`. Запись машинного параметра отвечает 403 `forbidden`; значение, равное действующему (клиент вернул то, что получил), отбрасывается молча, поэтому разделы целиком (`PUT /cameras/settings`) не ломаются.
+- Веб, ноды и служба принадлежат системному runtime. 403 на: запись `/web*`, `/nodes*` (кроме `PUT /nodes/visibility`), `/agents*`, `/tls-key*`, `/daemon*` (маршрутов записи сейчас нет), `PUT /storage/mode`, `POST /system/shutdown`, `POST /veyon/admin`, `POST /veyon/diagnostics`, `POST /monitor/veyon-restart`, а также на чтение `GET /nodes/access-key`, `GET /agents/enroll-key`, `GET /agents/script`, `GET /agents/package`. `PUT /thumbnails/settings` смешанный: 403 только на машинные ключи. Чтение `GET /web`, `GET /nodes` показывает состояние службы без секретов; `GET /nodes/hosts` пуст (хосты нод в пользовательских данных не показываются). Правило по префиксу (`core/api/policy.py`): новый маршрут записи в `/web`, `/nodes`, `/daemon` защищён сразу.
 - `GET /storage`: `can_use_system` `false`.
 - `GET /monitor` показывает пулы только этого runtime.
 - Runtime выгружается через `core.tenant_idle_seconds` (по умолчанию 60 с) без клиентов и без работы (запись камер, задание); новое обращение к брокеру открывает его заново с новым токеном. Каталог данных, который держит другое ядро (программа без службы), даёт `data_locked`.
@@ -345,6 +345,21 @@ ext2, xfs: копии с жёсткими ссылками на прошлый �
 При потере связи установленный сеанс переходит в `state=waiting`. Чтение разметки и изменения блокируются до автоматического возврата в `ready`: ядро повторяет прямое подключение и принимает набор Recovery. Новый вход заменяет только потерянное соединение. Одновременные запросы анализа редакторов ожидают один ответ Recovery.
 
 Ошибки входных параметров дают 422, занятый хост даёт 409. Ошибки после приёма запуска приходят в `partitions.finished.error`. Правила размещения, сборки и сетевого доступа описаны в [Recovery](RECOVERY.md).
+
+### Ключ TLS ядра
+
+Одним ключом Ed25519 ядро подтверждает себя экрану хоста (kmsvnc, установщик ISO) и DNO Recovery; из него же и iid выводится ключ экрана каждого хоста (`core/hosts/screen.py`). По умолчанию действует встроенный ключ сборки, свой ключ - поле `private_key` машинного раздела `[tls]` файла `config.conf` (защищён `core.secrets`). Действует только один ключ: хосты, настроенные прежним, ядро не принимают до повторной настройки. Ключ, который не раскрывается, - ошибка в `error`, а не возврат к встроенному. Самого ключа в ответах нет, кроме файла экспорта.
+
+| Метод и путь | Тело | Ответ |
+|---|---|---|
+| `GET /tls-key` | | `{custom, fingerprint, builtin_fingerprint, error}`; отпечаток - SHA-256 сертификата ядра (DER) |
+| `POST /tls-key/generate` | | то же; новый случайный ключ |
+| `POST /tls-key/import` | `TlsKeyImport`: `content` (PEM PKCS8, Ed25519), `password` (если файл защищён) | то же; другой тип ключа, неверный пароль - 422; встроенный ключ в файле - ядро возвращается к нему |
+| `POST /tls-key/export` | `TlsKeyExport`: `password` (обязателен) | `{name, content}` - действующий ключ в PEM под паролем |
+| `POST /tls-key/reset` | | как `GET`; снова встроенный ключ |
+| `GET /tls-key/recovery-conf` | | `{name, content, address}` - профиль `recovery.conf` для флешки с сертификатом действующего ключа и портом приёма; `address` заполнен, только если у машины один адрес IPv4 |
+
+Все `POST` требуют прав на параметры машины (403). Смена ключа - событие `settings.changed` с `keys: ["tls"]` и перезапуск приёма подключений Recovery; пока на хостах открыт DNO Recovery, идёт его задание или установка системы - 409 с именами хостов.
 
 ## Редактор разделов
 
@@ -801,9 +816,9 @@ REST ноды: `GET /api/node/hosts` ({revision, tree}), `POST /api/node/hosts` 
 |---|---|---|
 | `GET /storage` | | `kind` (user/system), `path`, `database`, `size`, `has_data`, `error`, `user_dir`, `system_dir`, `portable` (переносная сборка Windows: выбора нет, `PUT /storage/mode` - 422), `can_use_system`, `choice` |
 | `PUT /storage/mode` | `StorageMode`: `kind`, `transfer` (none, copy, replace) | `{kind, changed, report}`; при смене - событие `storage.mode_changed` и завершение ядра программы (служба не останавливается, runtime пользователя выгружается); `transfer: copy` в хранилище с данными - 409; «пользовательские» данные ядра от root - профиль клиента (`X-Client-Uid`), не `/root` |
-| `POST /storage/export` | `StorageExport`: `sections` (`settings`, `hosts`, `commands`, `tools`; пусто - все), `password` (пусто - без секретов) | `{content_base64, name}` - архив `.dnodata` формата 1 (ниже) |
+| `POST /storage/export` | `StorageExport`: `sections` (`settings`, `hosts`, `commands`, `tools`; пусто - все), `password` (пусто - без секретов) | `{content_base64, name}` - архив `.dnodata` формата 1 (ниже); ключ TLS ядра - только с паролем и правами на параметры машины |
 | `POST /storage/import/preview` | `StorageImport` (`content_base64`) | `{manifest, files}` |
-| `POST /storage/import` | `StorageImport`: `content_base64`, `password`, `modes` (по разделам, `tools` - replace/skip), `resolution` | `{report}`; другой формат архива или неверный пароль экспорта - 422; поля хостов и задач вне схемы, ссылки на отсутствующие учётные данные и кнопки без задачи отбрасываются с записью в `report`; затем событие `storage.reloaded` |
+| `POST /storage/import` | `StorageImport`: `content_base64`, `password`, `modes` (по разделам, `tools` - replace/skip), `resolution` | `{report}`; другой формат архива или неверный пароль экспорта - 422; поля хостов и задач вне схемы, ссылки на отсутствующие учётные данные и кнопки без задачи отбрасываются с записью в `report`; ключ TLS ядра из архива становится действующим (без прав на параметры машины пропускается, а если его нельзя сменить сейчас - 409 до записи данных), судьба ключа - строкой в `report`; затем событие `storage.reloaded` |
 | `GET /storage/tools` | | `{namespaces}` |
 | `GET /storage/tools/{имя}?prefix=` | | `{namespace, items}` |
 | `PATCH /storage/tools/{имя}` | `ToolDataPatch`: `set` (объект), `delete` (ключи) | `{namespace, items}` |
@@ -820,12 +835,12 @@ REST ноды: `GET /api/node/hosts` ({revision, tree}), `POST /api/node/hosts` 
 
 Архив `.dnodata` (`core/storage/transfer.py`, `FORMAT = 1`, другие форматы не читаются) - zip:
 - `manifest.json`: `format`, `version`, `created_at`, `sections`, `secrets` (есть ли секреты), `salt`, `warnings`;
-- раздел `settings`: `settings.json` (параметры: раздел - объект), `credentials.json` (`{scope: {default_iid, items: [{iid, name, login, secret}]}}`), `cameras.json` (`[{iid, address, cabinet, name, rtsp_host, credential_iid?}]`), `nodes.json` (`[{iid, name, host, port, pubkey, secret, autoconnect}]`), `web_users.json` (`[{username, password_hash}]`), `lists.json` (`{pinger_hosts: [{host, checked, color}], scanner_ports: [{port, enabled}], topology_names: [{address, name}]}`), `ssh_keys.json` (`[{name, type, private_key, public_key, comment, is_default, created_at}]`, только в архиве с паролем);
+- раздел `settings`: `settings.json` (параметры: раздел - объект; раздел `tls` - действующий ключ TLS ядра, в том числе встроенный, только в архиве с паролем), `credentials.json` (`{scope: {default_iid, items: [{iid, name, login, secret}]}}`), `cameras.json` (`[{iid, address, cabinet, name, rtsp_host, credential_iid?}]`), `nodes.json` (`[{iid, name, host, port, pubkey, secret, autoconnect}]`), `web_users.json` (`[{username, password_hash}]`), `lists.json` (`{pinger_hosts: [{host, checked, color}], scanner_ports: [{port, enabled}], topology_names: [{address, name}]}`), `ssh_keys.json` (`[{name, type, private_key, public_key, comment, is_default, created_at}]`, только в архиве с паролем);
 - раздел `hosts`: `hosts.json` (дерево, хост - поля схемы, в том числе `credential_iid`);
 - раздел `commands`: `commands.json` (дерево задач), `toolbar.json` (`[{iid, name, buttons: [{iid, name, task_iid, icon}], icon_size, show_name}]`);
 - раздел `tools`: `tools/<имя>.json` (`kv`, `hosts`: iid - ключ - значение, `version`, `schema`, `rows`).
 
-Без пароля экспорта секреты вырезаются (хэши паролей веба тоже, `ssh_keys.json` в архив не входит); с паролем они перешифровываются ключом из пароля, при импорте - ключом целевого хранилища. Импорт раздела `settings` заменяет и таблицы этого раздела (камеры, ноды, пользователи, списки; чего нет в архиве - очищается), ключи SSH ядра без `ssh_keys.json` не меняются. Учётные данные пишутся раньше хостов и камер, задачи - раньше панелей.
+Без пароля экспорта секреты вырезаются (хэши паролей веба тоже, `ssh_keys.json` в архив не входит); с паролем они перешифровываются ключом из пароля, при импорте - ключом целевого хранилища. Импорт раздела `settings` заменяет и таблицы этого раздела (камеры, ноды, пользователи, списки; чего нет в архиве - очищается), ключи SSH ядра без `ssh_keys.json` и ключ TLS ядра без раздела `tls` не меняются. Учётные данные пишутся раньше хостов и камер, задачи - раньше панелей.
 
 Секреты в значениях данных инструментов: запись `{"$secret": "<текст>"}` сохраняет текст защищённым, `{"$secret": true}` оставляет прежний секрет; ответы отдают вместо секрета `{"$secret": true}` (есть) или `{"$secret": false}`.
 

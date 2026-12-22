@@ -25,7 +25,8 @@ USER_SECTIONS = frozenset({"ssh", "vnc"})
 # Агенты хостов (agents): сервер на порту машины и отчёты в данные службы.
 # Хранилище образов (images): папка на компьютере ядра, её читает консоль DNO Recovery любого хоста.
 # Приём подключений DNO Recovery (recovery): порт машины.
-MACHINE_SECTIONS = frozenset({"web", "nodes", "agents", "core", "execution", "log", "images", "recovery"})
+# Ключ TLS ядра (tls): им представляется один на машину приём Recovery и настроены экраны хостов.
+MACHINE_SECTIONS = frozenset({"web", "nodes", "agents", "core", "execution", "log", "images", "recovery", "tls"})
 # Разделы с частью машинных ключей: остальные ключи принадлежат пользователю.
 MACHINE_KEYS: dict[str, frozenset[str]] = {
     "network": frozenset({"thread_count", "scanner_thread_count", "topology_threads", "topology_trace_threads"}),

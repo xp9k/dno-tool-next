@@ -66,13 +66,26 @@ QString reportText(const QJsonObject &object)
     return lines.join(QLatin1Char('\n'));
 }
 
+// Вопрос перед импортом; withTlsKey - в архиве может быть другой ключ TLS ядра, и он станет действующим.
+QString importWarning(bool withTlsKey)
+{
+    QString text = QStringLiteral("Хосты, задачи и настройки будут заменены содержимым архива.");
+    if (withTlsKey)
+        text += QStringLiteral("\n\nКлюч TLS ядра тоже берётся из архива. Если он отличается от нынешнего, хосты, настроенные на "
+                               "нынешний ключ, нужно будет настроить заново: kmsvnc - мастером настройки, DNO Recovery - "
+                               "массовой установкой.\n\n");
+    else
+        text += QLatin1Char(' ');
+    return text + QStringLiteral("Продолжить?");
+}
+
 // Пароль экспорта: пусто - без паролей.
 bool askExportPassword(QWidget *parent, QString *password)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(QStringLiteral("Экспорт данных"));
     auto *layout = new QVBoxLayout(&dialog);
-    auto *withSecrets = new QCheckBox(QStringLiteral("Включить пароли (учётные данные, ноды, LDAP, ключи SSH)"));
+    auto *withSecrets = new QCheckBox(QStringLiteral("Включить пароли и ключи (учётные данные, ноды, LDAP, ключи SSH, ключ TLS ядра)"));
     auto *form = new QFormLayout;
     auto *first = new QLineEdit;
     auto *second = new QLineEdit;
@@ -375,7 +388,7 @@ void StorageTab::chooseImport()
                                       return;
                               }
                               if (QMessageBox::question(this, QStringLiteral("Импорт данных"),
-                                                        QStringLiteral("Хосты, задачи и настройки будут заменены содержимым архива. Продолжить?"))
+                                                        importWarning(secrets && m_connection->canManageMachine()))
                                   != QMessageBox::Yes)
                                   return;
                               importFrom(path, password);

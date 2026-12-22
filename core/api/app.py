@@ -357,6 +357,10 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
 
     register_agent_routes(app, runtime, auth)
 
+    from core.api.tls_routes import register_tls_routes
+
+    register_tls_routes(app, runtime, auth)
+
     from core.api.daemon_routes import register_daemon_routes
 
     register_daemon_routes(app, runtime, auth)

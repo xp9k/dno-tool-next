@@ -1,5 +1,6 @@
 #include "ui/settings/recoverytab.h"
 #include "ui/common/hintlabel.h"
+#include "ui/settings/tlskeybox.h"
 
 #include "core/coreconnection.h"
 
@@ -12,6 +13,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -28,7 +30,15 @@ constexpr int DefaultPort = 8810;
 RecoveryTab::RecoveryTab(CoreConnection *connection, QWidget *parent) : QWidget(parent), m_connection(connection)
 {
     const bool editable = connection->canManageMachine();
-    auto *layout = new QVBoxLayout(this);
+    // Группы не сжимаются под высоту окна (крупный шрифт, маленький экран), а прокручиваются; строка итога - под ними.
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *content = new QWidget;
+    auto *layout = new QVBoxLayout(content);
 
     auto *images = new QGroupBox(QStringLiteral("Хранилище образов"));
     auto *imagesLayout = new QVBoxLayout(images);
@@ -68,18 +78,28 @@ RecoveryTab::RecoveryTab(CoreConnection *connection, QWidget *parent) : QWidget(
 
     auto *listen = new QGroupBox(QStringLiteral("Подключения DNO Recovery"));
     auto *listenLayout = new QVBoxLayout(listen);
-    auto *form = new QFormLayout;
+    auto *listenRow = new QHBoxLayout;
     m_listen = new QCheckBox(QStringLiteral("Принимать подключения"));
     m_listen->setObjectName(QStringLiteral("recoveryListen"));
     m_listen->setEnabled(editable);
-    form->addRow(m_listen);
+    listenRow->addWidget(m_listen);
+    listenRow->addSpacing(16);
     m_port = new QSpinBox;
     m_port->setObjectName(QStringLiteral("recoveryPort"));
     m_port->setRange(1, 65535);
     m_port->setValue(DefaultPort);
     m_port->setEnabled(editable);
     m_port->setMaximumWidth(120);
-    form->addRow(QStringLiteral("Порт:"), m_port);
+    auto *portLabel = new QLabel(QStringLiteral("Порт:"));
+    portLabel->setBuddy(m_port);
+    listenRow->addWidget(portLabel);
+    listenRow->addWidget(m_port);
+    listenRow->addStretch(1);
+    auto *saveListenerButton = new QPushButton(QStringLiteral("Сохранить приём"));
+    saveListenerButton->setEnabled(editable);
+    listenRow->addWidget(saveListenerButton);
+    listenLayout->addLayout(listenRow);
+    auto *form = new QFormLayout;
     m_listenState = new QLabel;
     m_listenState->setWordWrap(true);
     form->addRow(QStringLiteral("Состояние:"), m_listenState);
@@ -88,18 +108,24 @@ RecoveryTab::RecoveryTab(CoreConnection *connection, QWidget *parent) : QWidget(
         "Recovery, загруженный на хосте вручную, сам подключается к ядру по адресу и порту из своего профиля и "
         "берёт образы из хранилища. Порт должен совпадать с портом профиля: после смены обновите профиль массовой "
         "установкой.")));
-    auto *saveListenerButton = new QPushButton(QStringLiteral("Сохранить приём"));
-    saveListenerButton->setEnabled(editable);
-    auto *listenButtons = new QHBoxLayout;
-    listenButtons->addStretch(1);
-    listenButtons->addWidget(saveListenerButton);
-    listenLayout->addLayout(listenButtons);
     layout->addWidget(listen);
+
+    m_tlsKey = new TlsKeyBox(connection);
+    connect(m_tlsKey, &TlsKeyBox::status, this, &RecoveryTab::showStatus);
+    layout->addWidget(m_tlsKey);
+
+    layout->addStretch(1);
+    scroll->setWidget(content);
+    // Фон вкладки, а не окна: у страницы вкладок в темах он свой.
+    scroll->viewport()->setAutoFillBackground(false);
+    content->setAutoFillBackground(false);
+    outer->addWidget(scroll, 1);
 
     m_status = new QLabel;
     m_status->setWordWrap(true);
-    layout->addWidget(m_status);
-    layout->addStretch(1);
+    m_status->setContentsMargins(12, 0, 12, 8);
+    m_status->hide();
+    outer->addWidget(m_status);
 
     connect(saveFoldersButton, &QPushButton::clicked, this, &RecoveryTab::saveFolders);
     connect(saveListenerButton, &QPushButton::clicked, this, &RecoveryTab::saveListener);
@@ -113,6 +139,7 @@ RecoveryTab::RecoveryTab(CoreConnection *connection, QWidget *parent) : QWidget(
 
 void RecoveryTab::reload()
 {
+    m_tlsKey->reload();
     m_connection->get(QStringLiteral("/settings"), this, [this](const ApiResult &result) {
         if (!result.ok)
             return;
@@ -201,6 +228,7 @@ void RecoveryTab::showStatus(const QString &text, bool error)
 {
     m_status->setStyleSheet(error ? QStringLiteral("color: #d9534f;") : QString());
     m_status->setText(text);
+    m_status->setVisible(!text.isEmpty());
 }
 
 } // namespace dno
