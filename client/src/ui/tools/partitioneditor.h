@@ -57,6 +57,7 @@ namespace dno {
 class CoreConnection;
 class DeviceTreeView;
 class HintLabel;
+class RecoveryLogsDialog;
 
 class PartitionEditorDialog : public QDialog
 {
@@ -154,8 +155,8 @@ public:
     // Последнее задание хоста (GET /partitions/jobs, событие partitions.job); lines - новые строки журнала.
     QJsonObject jobOf(const QString &iid) const { return m_jobs.value(iid); }
     void applyJob(const QJsonObject &job, const QStringList &lines = {}, bool replaced = false);
-    // Окно журналов: задания хоста (журналы ядра) и журналы сеансов DNO Recovery на разделе EFI хоста.
-    QDialog *openRecoveryLogs();
+    // Окно журналов и копий DNO Recovery выбранного хоста: просмотр и удаление.
+    RecoveryLogsDialog *openRecoveryLogs();
     QAction *recoveryLogsAction() const { return m_logsAction; }
     QPushButton *agentLeaveButton() const { return m_agentLeave; }
     QAction *screenAction() const { return m_screenAction; }

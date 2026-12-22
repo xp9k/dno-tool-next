@@ -13,7 +13,7 @@ for size in 16 20x10 24x12 32x16; do
 done
 mkdir -p "$d/core/hosts/partitions"
 cp core/hosts/clone/remote_clone.py recovery/app/*.py recovery/rootfs/{init,dhcp,live-init} "$d/"
-cp core/hosts/partitions/{model,efi}.py "$d/core/hosts/partitions/"
+cp core/hosts/partitions/{model,efi,grub}.py "$d/core/hosts/partitions/"
 ln -sf /usr/sbin/modprobe "$d/sbin/modprobe"
 chmod +x "$d/init" "$d/dhcp"
 cp "$r"/usr/lib/x86_64-linux-gnu/lib{ssl.so.3,crypto.so.3,ncursesw.so.6,tinfo.so.6} "$d/usr/lib/x86_64-linux-gnu/"

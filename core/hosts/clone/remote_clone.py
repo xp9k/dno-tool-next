@@ -7640,11 +7640,473 @@ def install_cleanup(params):
     return {"removed": install_drop(op)}
 
 
+# --- Меню GRUB установленной системы (DNO Recovery) ---------------------------------------------
+# Здесь только чтение и запись файлов: разбор и новые тексты - core/hosts/partitions/grub.py.
+
+GRUB_DIRS = ("boot/grub2", "boot/grub")
+GRUB_BACKUP_DIR = "dno-backup"
+GRUB_BACKUPS = 5
+GRUB_BACKUP_RE = re.compile(r"^(\d{4,})-\d{8}-\d{6}$")
+GRUB_FILE_MAX = 4 * MIB
+GRUB_ROOT_FS = ("ext2", "ext3", "ext4", "xfs", "btrfs")
+GRUB_LOCKED_FS = {"LVM2_member": "LVM", "crypto_LUKS": "LUKS", "linux_raid_member": "RAID"}
+GRUB_ENV_MARK = b"# GRUB Environment Block\n"
+GRUB_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+# Программы системы работают в её корне и в своём пространстве точек подключения: всё, что здесь подключено,
+# исчезает вместе с процессом, а подключения самого Recovery не меняются. Окружение программы передаётся отдельно:
+# Python без языка системы сам дописывает в своё LC_CTYPE=C.UTF-8, и перевод названий в МОС 12 пропадал.
+GRUB_CHROOT_SOURCE = '''
+import json, os, subprocess, sys
+root, steps, command, env = json.loads(sys.argv[1])
+os.unshare(os.CLONE_NEWNS)
+subprocess.run(["mount", "--make-rprivate", "/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open("/proc/self/mountinfo") as handle:
+    if any(" shared:" in line for line in handle):
+        sys.exit("mount: --make-rprivate")
+for step in steps:
+    if step[0] == "mkdir":
+        os.makedirs(step[1], exist_ok=True)
+    else:
+        subprocess.run(["mount"] + step, check=True, stdout=subprocess.DEVNULL)
+os.chroot(root)
+os.chdir("/")
+os.execvpe(command[0], command, env)
+'''
+
+
+def in_root(root, path):
+    """Настоящий путь файла внутри корня системы: ссылки, в том числе абсолютные, разбираются так, как их видит
+    сама система, и не выводят за её корень."""
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    done = []
+    links = 0
+    while parts:
+        part = parts.pop(0)
+        if part == "..":
+            done = done[:-1]
+            continue
+        current = posixpath.join(root, *(done + [part]))
+        if os.path.islink(current):
+            links += 1
+            if links > 40:
+                raise OpError("Слишком много ссылок: %s" % path)
+            target = os.readlink(current)
+            if target.startswith("/"):
+                done = []
+            parts = [p for p in target.split("/") if p not in ("", ".")] + parts
+            continue
+        done.append(part)
+    return posixpath.join(root, *done)
+
+
+class GrubSystem:
+    """Корень системы root ({uuid, fstype, subvol}) с её /boot, подключённый на время. write - для записи;
+    extra - ещё точки fstab, только для чтения (в них программы grub2-mkconfig)."""
+
+    def __init__(self, root, write=False, extra=()):
+        self.root, self.write, self.extra = root or {}, write, tuple(extra)
+        self.fstab = SystemFstab(write=write, root=self.root)
+        self.points = []
+
+    def __enter__(self):
+        if agent_config() is None or not self.root.get("uuid"):
+            raise OpError("Меню GRUB правится только в DNO Recovery для выбранной системы")
+        path = self.fstab.__enter__()
+        if not path:
+            raise OpError("Корень системы не подключился: %s" % self.fstab.error)
+        top = posixpath.dirname(posixpath.dirname(path))
+        try:
+            entries = parse_fstab(read_text(in_root(top, "etc/fstab")))
+            for point in ("/boot",) + self.extra:
+                self.attach(top, entries, point)
+        except BaseException:
+            self.__exit__()
+            raise
+        return top
+
+    def attach(self, top, entries, point):
+        """Без своего /boot правка ушла бы в пустой каталог корня, поэтому сбой подключения - отказ."""
+        entry = next((e for e in entries if e["file"].rstrip("/") == point), None)
+        if entry is None:
+            return
+        device = resolve_spec(entry["spec"])
+        if not device:
+            raise OpError("Не найден раздел %s из /etc/fstab (%s)" % (point, entry["spec"]))
+        options = ["rw" if self.write and point == "/boot" else "ro"]
+        options += [o for o in entry["options"].split(",") if o.startswith(("subvol=", "subvolid="))]
+        target = in_root(top, point)
+        run(["mount", "-o", ",".join(options), device, target], timeout=120)
+        self.points.append(target)
+
+    def __exit__(self, *exc):
+        while self.points:
+            target = self.points.pop()
+            if run(["umount", target], timeout=120, check=False).returncode != 0:
+                run(["umount", "-l", target], timeout=60, check=False)
+        self.fstab.__exit__(*exc)
+
+
+def grub_systems():
+    """Установленные системы, корень которых читается: {systems: [{uuid, fstype, subvol, device, name, own, reason}],
+    skipped: разделы LVM, LUKS и RAID}. Поиск ничего не пишет на диски, даже журнал ФС."""
+    own = (agent_config() or {}).get("root") or {}
+    nodes = [n for n in lsblk_nodes() if n["type"] == "part"]
+    systems, skipped = [], []
+    scratch = posixpath.join(RUN_DIR, "grub-%d" % os.getpid())
+    for node in nodes:
+        fstype, uuid = node["fstype"], node["uuid"]
+        if fstype in GRUB_LOCKED_FS:
+            skipped.append("%s (%s)" % (node["path"], GRUB_LOCKED_FS[fstype]))
+        if fstype not in GRUB_ROOT_FS or not uuid or device_busy(node["path"]):
+            continue
+        mine = str(own.get("uuid") or "").lower() == uuid.lower()
+        names = [""]
+        if fstype == "btrfs":
+            # Подтом корня: из настроек Recovery, по умолчанию или с обычным именем.
+            names = ([own["subvol"].strip("/")] if mine and own.get("subvol") else []) + ["", "root", "@"]
+        seen = set()
+        for name in names:
+            options = ro_mount_options(fstype) + (",subvol=" + name if name else "")
+            try:
+                with TempMount(node["path"], scratch, options, fstype) as top:
+                    mount = next((m for m in parse_mountinfo(read_text("/proc/self/mountinfo"))
+                                  if m["target"] == scratch), None)
+                    subvol = mount["root"].strip("/") if mount and fstype == "btrfs" else ""
+                    release = read_text(in_root(top, "etc/os-release"))
+                    if subvol in seen or not release or not os.path.isfile(in_root(top, "etc/fstab")):
+                        continue
+                    seen.add(subvol)
+                    title = re.search(r"^PRETTY_NAME=[\"']?([^\"'\n]+)", release, re.M)
+                    hostname = read_text(in_root(top, "etc/hostname")).strip()
+            except OpError:
+                continue
+            twins = [n["path"] for n in nodes if n["uuid"] == uuid]
+            systems.append({
+                "uuid": uuid.lower(), "fstype": fstype, "subvol": subvol, "device": node["path"],
+                "name": (title.group(1) if title else "Linux") + (" (%s)" % hostname if hostname else ""),
+                "own": mine and subvol == str(own.get("subvol") or "").strip("/"),
+                "reason": "Один UUID у разделов %s: непонятно, какой из них менять" % ", ".join(twins)
+                if len(twins) > 1 else ""})
+    systems.sort(key=lambda s: not s["own"])
+    return {"systems": systems, "skipped": skipped}
+
+
+def grub_bytes(path):
+    """Содержимое файла настроек; None - файла нет."""
+    try:
+        if os.path.getsize(path) > GRUB_FILE_MAX:
+            raise OpError("Слишком большой файл %s" % posixpath.basename(path))
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def grub_paths(top):
+    """Каталог настроек GRUB и пути файлов, которые правит консоль."""
+    folder = next((d for d in GRUB_DIRS if os.path.isfile(in_root(top, d + "/grub.cfg"))), None) or \
+        next((d for d in GRUB_DIRS if os.path.isdir(in_root(top, d))), None)
+    if folder is None:
+        raise OpError("В системе нет настроек GRUB (/boot/grub2)")
+    return in_root(top, folder), {"cfg": in_root(top, folder + "/grub.cfg"), "env": in_root(top, folder + "/grubenv"),
+                                  "defaults": in_root(top, "etc/default/grub")}
+
+
+def grub_files(paths):
+    result = {}
+    for name, path in paths.items():
+        data = grub_bytes(path)
+        result[name] = None if data is None else data.decode("utf-8", "surrogateescape")
+    return result
+
+
+def grub_program(top, name):
+    """Программа GRUB системы (grub2-mkconfig или grub-mkconfig): путь внутри её корня или пусто."""
+    for prefix in ("grub2-", "grub-"):
+        for folder in GRUB_PATH.split(":"):
+            if os.path.isfile(in_root(top, posixpath.join(folder, prefix + name))):
+                return posixpath.join(folder, prefix + name)
+    return ""
+
+
+def grub_copies(folder, partial=False):
+    """Копии прежних настроек, новые первыми: [{id, time, title, size}]. partial - вместе с неполными (сбой
+    питания посреди записи): вернуть такую нельзя, только удалить."""
+    base = posixpath.join(folder, GRUB_BACKUP_DIR)
+    try:
+        names = [n for n in os.listdir(base) if GRUB_BACKUP_RE.match(n)]
+    except OSError:
+        return []
+    result = []
+    for name in sorted(names, key=lambda n: int(n.split("-")[0]), reverse=True):
+        path = posixpath.join(base, name)
+        about = read_json(posixpath.join(path, "info.json"))
+        if not about and not partial:
+            continue
+        try:
+            size = sum(os.path.getsize(posixpath.join(path, n)) for n in os.listdir(path))
+        except OSError:
+            size = 0
+        stamp = name.split("-", 1)[1]
+        about = about or {"time": "%s-%s-%s %s:%s" % (stamp[:4], stamp[4:6], stamp[6:8], stamp[9:11], stamp[11:13]),
+                          "title": "Неполная копия"}
+        result.append({"id": name, "time": str(about.get("time") or ""), "title": str(about.get("title") or ""),
+                       "size": size})
+    return result
+
+
+def grub_drop(folder, ids, removed):
+    """Удалить копии по номерам, удалённые дописываются в removed. Копии уже нет - не ошибка."""
+    if not all(GRUB_BACKUP_RE.match(str(name)) for name in ids):
+        raise OpError("Неверный номер копии")
+    base = posixpath.join(folder, GRUB_BACKUP_DIR)
+    for name in ids:
+        path = posixpath.join(base, name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+            removed.append(name)
+    if os.path.isdir(base) and not os.listdir(base):
+        os.rmdir(base)
+    os.sync()
+
+
+def grub_esp_menu(top):
+    """Полное меню на разделе EFI вместо файла, который только открывает /boot: правка /boot не подействовала бы."""
+    entry = next((e for e in parse_fstab(read_text(in_root(top, "etc/fstab")))
+                  if e["file"].rstrip("/") in ("/boot/efi", "/efi")), None)
+    device = resolve_spec(entry["spec"]) if entry else ""
+    if not device:
+        return ""
+    try:
+        with TempMount(device, posixpath.join(RUN_DIR, "grub-esp-%d" % os.getpid()), "ro", "vfat") as esp:
+            base = posixpath.join(esp, "EFI")
+            for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+                if re.search(r"^\s*menuentry\s", read_text(posixpath.join(base, name, "grub.cfg")), re.M):
+                    return "EFI/%s/grub.cfg" % name
+    except OpError:
+        pass
+    return ""
+
+
+def grub_read(root):
+    """Настройки GRUB системы root: тексты файлов и всё, что нужно для проверки новых."""
+    with GrubSystem(root) as top:
+        folder, paths = grub_paths(top)
+        fstype, source = mount_info(folder)
+        writable = grub_writable(fstype, source)
+        place = fstype if fstype in ("btrfs", "zfs") else "LVM или RAID"
+        return {"root": root, "files": grub_files(paths), "boot": sorted(os.listdir(in_root(top, "boot"))),
+                "env_writable": writable, "env_reason": "" if writable else
+                "Настройки GRUB на %s: GRUB не сбросит отметку, и пункт загружался бы каждый раз" % place,
+                "mkconfig": grub_program(top, "mkconfig"), "copies": grub_copies(folder), "esp_menu": grub_esp_menu(top)}
+
+
+def grub_chroot(top, command, steps=(), env=None, stdin=b"", timeout=120):
+    """Программа системы в её корне: (код, вывод, сообщения). По тайм-ауту завершаются и её дочерние процессы."""
+    if not hasattr(os, "unshare"):
+        raise OpError("Запуск программ системы доступен только в DNO Recovery")
+    env = dict(env or {"LC_ALL": "C"}, PATH=GRUB_PATH, HOME="/root", TERM="linux")
+    process = subprocess.Popen(
+        [sys.executable or "/usr/bin/python3", "-I", "-c", GRUB_CHROOT_SOURCE,
+         json.dumps([top, list(steps), command, env])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, start_new_session=True, env={"PATH": GRUB_PATH, "LC_ALL": "C"})
+    try:
+        out, err = process.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise OpError("%s не завершился за %d с" % (command[0], timeout))
+    return process.returncode, out, err.decode("utf-8", "replace")
+
+
+def grub_locale(top):
+    """Язык системы: генератор МОС пишет его в параметры ядра (lang=) и в названия пунктов."""
+    env = {}
+    for line in read_text(in_root(top, "etc/locale.conf")).splitlines():
+        match = re.match(r"^\s*(LANG|LANGUAGE|LC_[A-Z]+)=[\"']?([A-Za-z0-9_.@:-]+)[\"']?\s*$", line)
+        if match:
+            env[match.group(1)] = match.group(2)
+    return env
+
+
+def grub_swaps(top):
+    """Подкачка системы в виде swapon --show=PRIO,NAME,TYPE. Генератор МОС берёт из него resume=, а в Recovery
+    подкачка выключена. Включать её нельзя: swapon стирает образ гибернации."""
+    lines, free = [], -2
+    for entry in parse_fstab(read_text(in_root(top, "etc/fstab"))):
+        if entry["vfstype"] != "swap":
+            continue
+        match = re.search(r"(?:^|,)pri=(\d+)", entry["options"])
+        level = int(match.group(1)) if match else free
+        if not match:
+            free -= 1
+        device = resolve_spec(entry["spec"])
+        if device:
+            lines.append("%d %s partition" % (level, device))
+        elif device is None and os.path.isfile(in_root(top, entry["spec"])):
+            lines.append("%d %s file" % (level, entry["spec"]))
+    return lines
+
+
+def grub_generate(root):
+    """Новое меню от grub2-mkconfig самой системы. Корень и /boot подключены только для чтения: на диск ничего
+    не пишется, пока меню не проверено и не подтверждено. Ответ - {text, log}."""
+    with GrubSystem(root, extra=("/usr", "/var")) as top:
+        tool = grub_program(top, "mkconfig")
+        if not tool:
+            raise OpError("В системе нет grub2-mkconfig")
+        shim = posixpath.join(RUN_DIR, "grub-swapon-%d" % os.getpid())
+        steps = [["-t", "tmpfs", "tmpfs", in_root(top, "run")], ["-t", "tmpfs", "tmpfs", in_root(top, "tmp")],
+                 ["--rbind", "/dev", in_root(top, "dev")], ["-t", "proc", "proc", in_root(top, "proc")],
+                 ["--rbind", "/sys", in_root(top, "sys")]]
+        # os-prober подключает другие системы в /var/lib/os-prober.
+        if os.path.isdir(in_root(top, "var/lib")):
+            steps += [["-t", "tmpfs", "tmpfs", in_root(top, "var/lib")],
+                      ["mkdir", posixpath.join(in_root(top, "var/lib"), "os-prober")]]
+        if os.path.isdir("/run/udev"):
+            point = posixpath.join(in_root(top, "run"), "udev")
+            steps += [["mkdir", point], ["--bind", "/run/udev", point]]
+        swapon = in_root(top, "sbin/swapon")
+        os.makedirs(RUN_DIR, 0o700, exist_ok=True)
+        try:
+            if os.path.isfile(swapon):
+                with open(shim, "w", encoding="utf-8") as handle:
+                    handle.write("#!/bin/sh\ncat <<'EOF'\n%sEOF\n" % "".join(s + "\n" for s in grub_swaps(top)))
+                os.chmod(shim, 0o755)
+                steps.append(["--bind", shim, swapon])
+            code, out, err = grub_chroot(top, [tool], steps, grub_locale(top), timeout=900)
+        finally:
+            if os.path.exists(shim):
+                os.unlink(shim)
+        log = [line for line in err.splitlines() if line.strip()]
+        if code != 0:
+            raise OpError("%s: %s" % (posixpath.basename(tool), " ".join(log[-3:]) or "код %d" % code))
+        return {"text": out.decode("utf-8", "surrogateescape"), "log": log}
+
+
+def grub_put(path, data):
+    """Заменить файл целиком: сбой питания оставляет прежний или новый, но не половину. Права, владелец и
+    метка SELinux - прежние."""
+    tmp = path + ".dno-new"
+    try:
+        with open(tmp, "wb") as handle:
+            os.chmod(tmp, 0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.path.exists(path):
+            old = os.stat(path)
+            os.chown(tmp, old.st_uid, old.st_gid)
+            shutil.copystat(path, tmp)
+            os.utime(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def grub_backup(folder, old, title):
+    """Копия прежних файлов в <каталог GRUB>/dno-backup: вернуть их можно и после перезагрузки."""
+    base = posixpath.join(folder, GRUB_BACKUP_DIR)
+    os.makedirs(base, 0o700, exist_ok=True)
+    numbers = [int(n.split("-")[0]) for n in os.listdir(base) if GRUB_BACKUP_RE.match(n)]
+    path = posixpath.join(base, "%04d-%s" % (max(numbers or [0]) + 1, time.strftime("%Y%m%d-%H%M%S")))
+    os.mkdir(path, 0o700)
+    for name, data in old.items():
+        if data is not None:
+            grub_put(posixpath.join(path, name), data)
+    about = {"title": title, "time": time.strftime("%Y-%m-%d %H:%M"),
+             "files": sorted(name for name in old if old[name] is not None)}
+    grub_put(posixpath.join(path, "info.json"), json.dumps(about, ensure_ascii=False).encode("utf-8"))
+    return path
+
+
+def grub_copy(root, copy):
+    """Тексты файлов копии: {cfg, env, defaults}, None - файла тогда не было."""
+    if not GRUB_BACKUP_RE.match(str(copy)):
+        raise OpError("Неверный номер копии")
+    with GrubSystem(root) as top:
+        path = posixpath.join(grub_paths(top)[0], GRUB_BACKUP_DIR, copy)
+        about = read_json(posixpath.join(path, "info.json"))
+        if not about:
+            raise OpError("Копия настроек GRUB не читается")
+        result = grub_files({name: posixpath.join(path, name) for name in ("cfg", "env", "defaults")})
+        if sorted(name for name in result if result[name] is not None) != about.get("files"):
+            raise OpError("Копия настроек GRUB неполная")
+        return result
+
+
+def no_hibernation():
+    """Отказ перед записью на диск установленной системы, если она в гибернации."""
+    if any(n["fstype"] == "swsuspend" for n in lsblk_nodes()):
+        raise OpError("Система в гибернации: запись на её диск испортит данные. Загрузите её и выключите обычным "
+                      "образом")
+
+
+def grub_write(root, files, seen, title):
+    """Записать настройки GRUB: files - {cfg, env, defaults} (текст или None - файла не должно быть), seen - тексты,
+    по которым составлен план. Прежние файлы остаются копией; сбой записи возвращает их на место."""
+    new = {name: None if text is None else text.encode("utf-8", "surrogateescape") for name, text in files.items()}
+    if not new or not set(new) <= {"cfg", "env", "defaults"}:
+        raise OpError("Нет изменений настроек GRUB")
+    if new.get("env") is not None and (len(new["env"]) < 1024 or not new["env"].startswith(GRUB_ENV_MARK)):
+        raise OpError("Неверный блок окружения GRUB")
+    no_hibernation()
+    with GrubSystem(root, write=True) as top:
+        folder, paths = grub_paths(top)
+        if grub_files(paths) != seen:
+            raise OpError("Настройки GRUB изменились: перечитайте их")
+        checker = grub_program(top, "script-check")
+        if new.get("cfg") is not None and checker:
+            code, _out, err = grub_chroot(top, [checker], stdin=new["cfg"])
+            if code != 0:
+                raise OpError("В новом grub.cfg ошибка: %s" % " ".join(err.split("\n")[:3]))
+        old = {name: grub_bytes(path) for name, path in paths.items()}
+        need = sum(len(data) for data in list(old.values()) + list(new.values()) if data) + MIB
+        if shutil.disk_usage(folder).free < need:
+            raise OpError("В /boot мало места: нужно %d КиБ" % (need // 1024))
+        copy = grub_backup(folder, old, title)
+        os.sync()
+        done = []
+        try:
+            for name in ("defaults", "cfg", "env"):
+                if name not in new or new[name] == old[name]:
+                    continue
+                done.append(name)
+                if new[name] is None:
+                    os.unlink(paths[name])
+                else:
+                    grub_put(paths[name], new[name])
+            os.sync()
+            if any(grub_bytes(paths[name]) != new[name] for name in done):
+                raise OpError("Записанные настройки GRUB не совпали с новыми")
+        except BaseException as error:
+            try:
+                for name in reversed(done):
+                    if old[name] is not None:
+                        grub_put(paths[name], old[name])
+                    elif os.path.exists(paths[name]):
+                        os.unlink(paths[name])
+                os.sync()
+            except OSError as failed:
+                # Копия остаётся: прежние файлы только в ней.
+                raise OpError("%s. Прежние настройки GRUB не вернулись (%s), они в папке %s системы"
+                              % (error, failed, copy[len(top):]))
+            shutil.rmtree(copy, ignore_errors=True)
+            raise
+        for item in grub_copies(folder)[GRUB_BACKUPS:]:
+            shutil.rmtree(posixpath.join(folder, GRUB_BACKUP_DIR, item["id"]), ignore_errors=True)
+        return {"copy": posixpath.basename(copy), "files": done}
+
+
 # --- Точка входа ------------------------------------------------------------------------------
 
 
 RECOVERY_EFI = r"\EFI\DNO\recovery.efi"
 RECOVERY_LABEL = "DNO Recovery"
+# Владелец папки EFI/DNO в recovery.json: чужую папку с тем же именем программа не трогает.
+RECOVERY_OWNER = "DNO Recovery 1"
 
 
 def recovery_uki(header):
@@ -7961,9 +8423,8 @@ def recovery_boot_entry(op, esp, entries):
     return "DNO Recovery в меню загрузки UEFI, Boot" + ref
 
 
-def recovery(params):
-    """Управление только собственным каталогом на смонтированном системном ESP."""
-    action = params["action"]
+def recovery_esp():
+    """Единственный подключённый системный ESP: (ответ efi_inspect, раздел, точка подключения)."""
     info = efi_inspect()
     if not info["writable"] or info["arch"] != "x86_64":
         raise OpError(info["reason"] or info["write_reason"] or "Требуется UEFI x86-64")
@@ -7976,6 +8437,15 @@ def recovery(params):
         raise OpError("На %s нужна ФС FAT, обнаружена %s" % (esp["device"], esp["fstype"] or "неизвестная ФС"))
     if os.stat(top).st_dev != os.stat(esp["device"]).st_rdev:
         raise OpError("Точка подключения ESP изменилась, повторите проверку")
+    return info, esp, top
+
+
+def recovery(params):
+    """Управление только собственным каталогом на смонтированном системном ESP."""
+    action = params["action"]
+    if action in ("kept", "clean"):
+        return recovery_storage(params)
+    info, esp, top = recovery_esp()
     folder = posixpath.join(top, "EFI/DNO")
     target = posixpath.join(folder, "recovery.efi")
     manifest = posixpath.join(folder, "recovery.json")
@@ -7983,7 +8453,7 @@ def recovery(params):
     entries = [e for e in info["entries"] if e["device"] == esp["device"] and e["label"] == RECOVERY_LABEL
                and e["file"].lower() == RECOVERY_EFI.lower()]
     meta = read_json(manifest) or {}
-    owned = meta.get("owner") == "DNO Recovery 1"
+    owned = meta.get("owner") == RECOVERY_OWNER
     secure = efi_var("SecureBoot")
     conflict = len(entries) > 1 or (not owned and (os.path.exists(folder) or entries))
     conflict_text = "Чужая папка EFI/DNO или неоднозначная запись UEFI"
@@ -8047,7 +8517,7 @@ def recovery(params):
         cfg, note = recovery_config(params)
         if not owned:
             os.makedirs(folder)
-            meta = {"owner": "DNO Recovery 1"}
+            meta = {"owner": RECOVERY_OWNER}
             write_json(manifest, meta)
         staged = config + ".new"
         write_recovery_conf(staged, cfg)
@@ -8138,18 +8608,24 @@ def read_tail(path, limit=None):
     return "... начало журнала не показано: файл %s, показан конец ...\n" % size_text + data.decode("utf-8", "replace")
 
 
+def recovery_log_items(folder):
+    """Журналы сеансов на разделе EFI, новые первыми: [{name, size, mtime}]."""
+    logs = posixpath.join(folder, RECOVERY_LOGS)
+    names = sorted((n for n in os.listdir(logs) if n.endswith(".log")), reverse=True) if os.path.isdir(logs) else []
+    return [{"name": n, "size": os.path.getsize(posixpath.join(logs, n)),
+             "mtime": int(os.path.getmtime(posixpath.join(logs, n)))} for n in names]
+
+
 def recovery_job_files(action, folder, params):
     """Итог задания, его уборка и журналы сеансов Recovery на разделе EFI."""
     if action == "logs":
-        logs = posixpath.join(folder, RECOVERY_LOGS)
-        names = sorted((n for n in os.listdir(logs) if n.endswith(".log")), reverse=True) if os.path.isdir(logs) else []
+        items = recovery_log_items(folder)
         name = str(params.get("name") or "")
         if name:
-            if name not in names:
+            if name not in [item["name"] for item in items]:
                 raise OpError("Нет журнала %s" % name)
-            return {"name": name, "text": read_tail(posixpath.join(logs, name))}
-        return {"items": [{"name": n, "size": os.path.getsize(posixpath.join(logs, n)),
-                           "mtime": int(os.path.getmtime(posixpath.join(logs, n)))} for n in names]}
+            return {"name": name, "text": read_tail(posixpath.join(folder, RECOVERY_LOGS, name))}
+        return {"items": items}
     job = str(params.get("job") or "")
     if not re.match(r"^[0-9A-Za-z_-]{1,64}$", job):
         raise OpError("Неверный номер задания")
@@ -8176,6 +8652,121 @@ def recovery_job_files(action, folder, params):
     return {"job": job, "files": sorted(found), "pending": "job.json" in found, "running": "job.running.json" in found,
             "expired": "job.expired.json" in found, "result": found.get("job.result.json"),
             "log": found.get("job.log", "")}
+
+
+# Очистка: журналы прошлых сеансов, предыдущая версия Recovery и копии настроек GRUB. Файлы задания (JOB_FILES)
+# сюда не входят: это его состояние, их убирает ядро, когда забрало итог.
+
+
+def recovery_previous(folder):
+    """Файлы предыдущей версии Recovery (образ и настройки), которые есть на разделе EFI."""
+    paths = [posixpath.join(folder, name + ".previous") for name in ("recovery.efi", RECOVERY_CONF)]
+    return [path for path in paths if os.path.isfile(path)]
+
+
+def recovery_kept(folder):
+    """Что Recovery хранит на разделе EFI: {logs, previous: {id, size} или None}. Номер предыдущей версии меняется
+    вместе с ней: удаляется только та, которую видел пользователь."""
+    meta = read_json(posixpath.join(folder, "recovery.json")) or {}
+    size = sum(os.path.getsize(path) for path in recovery_previous(folder))
+    return {"logs": recovery_log_items(folder), "previous": {
+        "id": "%s-%d" % (str(meta.get("previous") or "")[:16], size), "size": size} if size else None}
+
+
+def recovery_drop(folder, logs, previous, current, removed):
+    """Удалить журналы сеансов по именам и предыдущую версию по номеру; удалённое - в removed. Чего уже нет -
+    не ошибка. current - журнал идущего сеанса: в него ещё пишет Recovery."""
+    kept = recovery_kept(folder)
+    if current and current in logs:
+        raise OpError("Журнал этого сеанса Recovery ещё пишется, удалить его нельзя")
+    if previous and kept["previous"]:
+        if kept["previous"]["id"] != previous:
+            raise OpError("Предыдущая версия Recovery сменилась: перечитайте список")
+        # Сначала отметка: после сбоя питания откат не возьмёт версию, удалённую наполовину.
+        manifest = posixpath.join(folder, "recovery.json")
+        meta = read_json(manifest) or {}
+        if "previous" in meta:
+            meta.pop("previous")
+            write_json(manifest, meta)
+            os.sync()
+        for path in recovery_previous(folder):
+            os.unlink(path)
+        removed["previous"] = True
+    for item in kept["logs"]:
+        if item["name"] in logs:
+            os.unlink(posixpath.join(folder, RECOVERY_LOGS, item["name"]))
+            removed["logs"].append(item["name"])
+    os.sync()
+
+
+def storage_reply(params, esp, systems, current=""):
+    """Список (action kept) или удаление выбранного и новый список (clean) - общая часть системы и Recovery.
+
+    esp(work, write) вызывает work(папка EFI/DNO), systems - [{system, name, open}], где open(work, write) вызывает
+    work(каталог GRUB). Раздел EFI и системы независимы: сбой одного (esp_reason, grub_reason, errors) не мешает
+    остальным, и removed называет только то, что удалено на самом деле."""
+    failures = (OpError, OSError, ValueError)
+    reply = {"logs": [], "previous": None, "grub": [], "esp_reason": "", "grub_reason": ""}
+    if params["action"] == "clean":
+        removed, errors = {"logs": [], "previous": False, "grub": []}, []
+        logs, previous = list(params.get("logs") or []), str(params.get("previous") or "")
+        if logs or previous:
+            try:
+                esp(lambda folder: recovery_drop(folder, logs, previous, current, removed), True)
+            except failures as error:
+                errors.append(str(error))
+        groups = {}
+        for item in params.get("grub") or []:
+            groups.setdefault(item["system"], []).append(item["id"])
+        for key, ids in groups.items():
+            place = next((item for item in systems if item["system"] == key), None)
+            done = []
+            try:
+                if place is None:
+                    raise OpError("Система с копиями настроек GRUB не найдена: перечитайте список")
+                place["open"](lambda folder, ids=ids, done=done: grub_drop(folder, ids, done), True)
+            except failures as error:
+                errors.append(str(error))
+            removed["grub"] += [{"system": key, "id": name} for name in done]
+        reply.update(removed=removed, errors=errors)
+    try:
+        reply.update(esp(recovery_kept, False))
+    except failures as error:
+        reply["esp_reason"] = str(error)
+    for place in systems:
+        try:
+            copies = place["open"](lambda folder: grub_copies(folder, partial=True), False)
+            reply["grub"] += [dict(copy, system=place["system"], name=place["name"]) for copy in copies]
+        except failures as error:
+            reply["grub_reason"] = str(error)
+    return reply
+
+
+def recovery_storage(params):
+    """Хранимое Recovery на хосте в системе. Копии GRUB видны и там, где Recovery на разделе EFI не установлен
+    (настройки меняли с флешки)."""
+    folder, reason = "", ""
+    try:
+        folder = posixpath.join(recovery_esp()[2], "EFI/DNO")
+        if (read_json(posixpath.join(folder, "recovery.json")) or {}).get("owner") != RECOVERY_OWNER:
+            folder, reason = "", "Recovery не установлен"
+    except OpError as error:
+        reason = str(error)
+
+    def esp(work, _write):
+        if not folder:
+            raise OpError(reason)
+        return work(folder)
+
+    systems = [{"system": "", "name": "", "open": lambda work, _write: work(grub_paths("/")[0])}]
+    if params["action"] != "clean":
+        return storage_reply(params, esp, systems)
+    # Замок хоста: в это время не начнутся клонирование, правка разделов и операция снимков.
+    lease(params["op"], 300)
+    try:
+        return storage_reply(params, esp, systems)
+    finally:
+        unlease(params["op"])
 
 
 def recovery_boot(action, params, info, folder, config, manifest, target, entries, meta, secure):

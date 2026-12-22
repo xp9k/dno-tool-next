@@ -16,9 +16,11 @@ import diagnostics
 import job_runner
 import journal
 from boot_menu import BootMenu
+from cleanup_menu import CleanupMenu
+from grub_menu import GrubMenu
 from image_menu import ImageMenu
 from disk_menu import DiskMenu
-from console import (Back, TOOLS, TOOL_DISKS, TOOL_EFI, TOOL_IMAGES, TOOL_INSTALL, TOOL_JOURNAL, TOOL_NETWORK, network_info,
+from console import (Back, TOOLS, TOOL_CLEANUP, TOOL_DISKS, TOOL_EFI, TOOL_IMAGES, TOOL_INSTALL, TOOL_JOURNAL, TOOL_NETWORK, network_info,
                      TOOL_POWEROFF, TOOL_SMART)
 from profile_efi import start_session_log
 import remote_clone as host
@@ -29,7 +31,7 @@ CONSOLE_ERRORS = Path("/run/recovery.log")
 CONSOLE_STARTED = Path("/run/dno-console-started")
 # Экран консоли для ядра (agent.activity) по пункту меню.
 ACTIVITY = {TOOL_INSTALL: "install", TOOL_IMAGES: "images", TOOL_DISKS: "disks", TOOL_EFI: "efi",
-            TOOL_SMART: "smart", TOOL_JOURNAL: "menu", TOOL_NETWORK: "network"}
+            TOOL_SMART: "smart", TOOL_JOURNAL: "menu", TOOL_CLEANUP: "cleanup", TOOL_NETWORK: "network"}
 
 
 def note_restart() -> None:
@@ -62,7 +64,7 @@ def serial(text: str) -> None:
         pass
 
 
-class Menu(BootMenu, ImageMenu, DiskMenu):
+class Menu(BootMenu, CleanupMenu, GrubMenu, ImageMenu, DiskMenu):
     def __init__(self, screen: Any) -> None:
         super().__init__(screen)
         self.worker: threading.Thread | None = None
@@ -329,6 +331,9 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                     # Запросы к ядру выполняет поток агента под тем же замком: держать его нельзя.
                     self.images()
                     continue
+                if i == TOOL_CLEANUP:
+                    self.cleanup()
+                    continue
                 if i == TOOL_INSTALL:
                     where = self.choose("Установка МОС", ["С сервера (по сети)",
                                                           "С DVD, USB или файла ISO на этом компьютере"])
@@ -338,9 +343,16 @@ class Menu(BootMenu, ImageMenu, DiskMenu):
                         # Запросы к ядру выполняет поток агента под тем же замком: держать его нельзя.
                         self.install_network()
                         continue
+                boot = self.firmware
+                if i == TOOL_EFI:
+                    where = self.choose("Что настроить", ["Записи загрузки UEFI (меню прошивки)",
+                                                          "Меню GRUB установленной системы"])
+                    if where < 0:
+                        continue
+                    boot = (self.firmware, self.grub)[where]
                 with agent.lock:
                     if i in (TOOL_DISKS, TOOL_EFI, TOOL_NETWORK):
-                        {TOOL_DISKS: self.disks, TOOL_EFI: self.firmware, TOOL_NETWORK: self.configure}[i]()
+                        {TOOL_DISKS: self.disks, TOOL_EFI: boot, TOOL_NETWORK: self.configure}[i]()
                     elif i == TOOL_INSTALL:
                         import live
                         device, file = self.iso_source()

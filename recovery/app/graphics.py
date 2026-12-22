@@ -109,11 +109,15 @@ class Canvas:
                 line(1, i, 3, i)
                 line(6, i, 15, i)
         elif number == 6:
+            line(1, 4, 15, 4)
+            line(6, 4, 6, 1, 10, 1, 10, 4)
+            line(3, 4, 4, 15, 12, 15, 13, 4)
+        elif number == 7:
             line(2, 12, 2, 9, 14, 9, 14, 12)
             line(8, 4, 8, 9)
             for a, b in ((8, 2), (2, 14), (14, 14)):
                 d.rectangle(points(a - 2, b - 2, a + 2, b + 2), outline=color, width=stroke)
-        elif number == 7:
+        elif number == 8:
             d.arc(points(1, 1, 15, 15), 185, 512, color, stroke)
             line(0, 1, 1, 7, 6, 5)
         else:
@@ -155,7 +159,7 @@ class Canvas:
             if i in SEPARATED:
                 line = top - self.group_gap // 2
                 d.line((x + w, line, middle - 3 * w, line), t.line)
-            self.text(x + 2 * w, cy, str(i + 1), t.selected if i == index else t.muted, self.font, 2 * w)
+            self.text(x + 2 * w, cy, str((i + 1) % 10), t.selected if i == index else t.muted, self.font, 2 * w)
             self.icon(i, x + 5 * w, cy, t.selected if i == index else t.muted)
             self.text(x + 8 * w, cy, name, color, self.bold if i == index else self.sans, middle - x - 11 * w)
         items = [

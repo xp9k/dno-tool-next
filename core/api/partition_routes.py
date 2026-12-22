@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 
 from core.errors import Conflict, Invalid
 from protocol import API_PREFIX
-from protocol.recovery import RecoveryRequest
+from protocol.recovery import RecoveryCleanRequest, RecoveryJobsCleanRequest, RecoveryRequest
 from protocol.models import CLIENT_ID_HEADER
 
 
@@ -68,9 +68,21 @@ def register_partition_routes(app: FastAPI, runtime, auth: list, owner=lambda re
     def partitions_job_ack(job_id: str) -> dict:
         return {"job": runtime.partitions.job_ack(job_id)}
 
+    @app.post(f"{API_PREFIX}/partitions/jobs/clean", dependencies=auth)
+    def partitions_jobs_clean(body: RecoveryJobsCleanRequest) -> dict:
+        return runtime.partitions.jobs_clean(body.iid, body.ids, body.confirm)
+
     @app.get(f"{API_PREFIX}/partitions/recovery-logs/{{iid}}", dependencies=auth)
     def partitions_recovery_logs(iid: str, name: str = "") -> dict:
         return runtime.partitions.recovery_logs(iid, name)
+
+    @app.get(f"{API_PREFIX}/partitions/recovery-storage/{{iid}}", dependencies=auth)
+    def partitions_recovery_storage(iid: str) -> dict:
+        return runtime.partitions.recovery_storage(iid)
+
+    @app.post(f"{API_PREFIX}/partitions/recovery-storage/{{iid}}", dependencies=auth)
+    def partitions_recovery_clean(iid: str, body: RecoveryCleanRequest) -> dict:
+        return runtime.partitions.recovery_clean(iid, body.model_dump())
 
     @app.post(f"{API_PREFIX}/partitions/runs/{{run_id}}/cancel", dependencies=auth)
     def partitions_cancel(run_id: str, request: Request) -> dict:

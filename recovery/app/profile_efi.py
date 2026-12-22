@@ -267,7 +267,7 @@ def flush_session_log(cfg: dict[str, Any]) -> None:
 
 
 def read_logs(cfg: dict[str, Any], name: str = "") -> dict[str, Any]:
-    """Журналы сеансов на ESP: список или один файл (конец до LOG_READ_MAX, как при чтении из системы)."""
+    """Журналы сеансов на ESP: список (current - файл этого сеанса) или один файл (конец до LOG_READ_MAX)."""
     flush_session_log(cfg)
 
     def read(folder: Path) -> dict[str, Any]:
@@ -277,8 +277,7 @@ def read_logs(cfg: dict[str, Any], name: str = "") -> dict[str, Any]:
             if path.parent != logs or not path.is_file():
                 raise ValueError("Журнал не найден")
             return {"name": name, "text": host.read_tail(str(path), LOG_READ_MAX)}
-        items = [{"name": p.name, "size": p.stat().st_size, "mtime": int(p.stat().st_mtime)}
-                 for p in sorted(logs.glob("*.log"), reverse=True)] if logs.is_dir() else []
-        return {"items": items}
+        return {"items": [dict(item, current=item["name"] == session_log["name"])
+                          for item in host.recovery_log_items(str(folder))]}
 
     return esp_access(cfg, read, write=False)

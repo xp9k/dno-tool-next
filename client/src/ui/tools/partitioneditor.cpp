@@ -13,6 +13,7 @@
 #include "ui/tools/clonemodel.h"
 #include "ui/tools/clonewizard.h"
 #include "ui/tools/efiboot.h"
+#include "ui/tools/recoverylogs.h"
 #include "ui/tools/restoreimage.h"
 
 #include <QAction>
@@ -25,7 +26,6 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QDialogButtonBox>
-#include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -516,11 +516,11 @@ QWidget *PartitionEditorDialog::buildRight()
     auto *fromFile = recoveryItem(recovery::Install, QStringLiteral("Установить другой образ EFI из файла…"), "menu_folder");
     fromFile->setProperty("chooseEfi", true);
     auto *direct = recoveryItem(recovery::Connect, QStringLiteral("Подключиться по IP"), "info_connected");
-    // Не команда Recovery (data -1): окно журналов заданий и сеансов.
-    m_logsAction = new QAction(icons::icon(QStringLiteral("menu_file")), QStringLiteral("Журналы DNO Recovery на хосте…"), this);
+    // Не команда Recovery (data -1): окно журналов и копий.
+    m_logsAction = new QAction(icons::icon(QStringLiteral("menu_file")), QStringLiteral("Журналы и копии DNO Recovery на хосте…"), this);
     m_logsAction->setProperty("dnoIconKey", QStringLiteral("menu_file"));
     m_logsAction->setData(-1);
-    m_logsAction->setToolTip(QStringLiteral("Журналы заданий DNO Recovery и сеансов Recovery на разделе EFI хоста"));
+    m_logsAction->setToolTip(QStringLiteral("Просмотр и удаление: журналы заданий и сеансов Recovery, его предыдущая версия, копии настроек GRUB"));
     direct->setToolTip(QStringLiteral("Подключиться к уже загруженному Recovery без перезагрузки хоста"));
     m_recoveryMenu = group(QStringLiteral("DNO Recovery"), "recovery",
           {direct,
@@ -2464,7 +2464,7 @@ void PartitionEditorDialog::applyJob(const QJsonObject &job, const QStringList &
     if (iid == m_iid) {
         // Журнал целиком с раздела EFI (после возврата хоста) повторил бы строки, пришедшие по ходу.
         if (replaced)
-            appendLog(QStringLiteral("Журнал задания прочитан с хоста: «DNO Recovery > Журналы DNO Recovery на хосте…»"));
+            appendLog(QStringLiteral("Журнал задания прочитан с хоста: «DNO Recovery > Журналы и копии DNO Recovery на хосте…»"));
         else
             for (const QString &line : lines)
                 appendLog(QStringLiteral("Recovery: ") + line);
@@ -2497,127 +2497,11 @@ void PartitionEditorDialog::acknowledgeJob(const QJsonObject &job)
                           [](const ApiResult &) {});
 }
 
-QDialog *PartitionEditorDialog::openRecoveryLogs()
+RecoveryLogsDialog *PartitionEditorDialog::openRecoveryLogs()
 {
     if (m_iid.isEmpty())
         return nullptr;
-    const QString iid = m_iid;
-    auto *dialog = new QDialog(this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(QStringLiteral("Журналы DNO Recovery - %1").arg(m_names.value(iid, iid)));
-    dialog->setObjectName(QStringLiteral("recoveryLogs"));
-    dialog->resize(980, 600);
-    auto *layout = new QVBoxLayout(dialog);
-    auto *hint = new HintLabel(QStringLiteral(
-        "Задания - журналы, которые хранит сервер. Сеансы - журналы DNO Recovery на разделе EFI хоста: их пишет каждый "
-        "запуск Recovery (вручную, оператором, заданием); читаются по SSH из системы или по связи с Recovery."));
-    hint->setWordWrap(true);
-    layout->addWidget(hint);
-    auto *split = new QSplitter(Qt::Horizontal);
-    auto *list = new QListWidget;
-    list->setObjectName(QStringLiteral("logList"));
-    auto *text = new QPlainTextEdit;
-    text->setObjectName(QStringLiteral("logText"));
-    text->setReadOnly(true);
-    // Длинные строки журнала переносятся по ширине окна: справа от списка их иначе не видно целиком.
-    text->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-    text->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
-    text->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    split->addWidget(list);
-    split->addWidget(text);
-    split->setStretchFactor(1, 1);
-    split->setSizes({300, 680});
-    layout->addWidget(split, 1);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
-    auto *refresh = buttons->addButton(QStringLiteral("Обновить"), QDialogButtonBox::ActionRole);
-    layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
-    constexpr int JobRole = Qt::UserRole + 1;
-    constexpr int FileRole = Qt::UserRole + 2;
-    // Запись задания целиком (шаги, ошибка): заголовок текста журнала.
-    constexpr int RecordRole = Qt::UserRole + 3;
-    // Номер заполнения: ответ прежнего «Обновить» в новый список не попадает.
-    const auto fill = [this, iid, list] {
-        const int generation = list->property("generation").toInt() + 1;
-        list->setProperty("generation", generation);
-        list->clear();
-        auto *jobsHead = new QListWidgetItem(QStringLiteral("Задания"));
-        jobsHead->setFlags(Qt::NoItemFlags);
-        list->addItem(jobsHead);
-        m_connection->request("GET", QStringLiteral("/partitions/jobs"), QJsonValue(), {{QStringLiteral("iid"), iid}}, list,
-                              [list, generation](const ApiResult &result) {
-                                  if (list->property("generation").toInt() != generation)
-                                      return;
-                                  int row = 1;
-                                  const QJsonArray items = result.object().value(QStringLiteral("items")).toArray();
-                                  if (!result.ok || items.isEmpty()) {
-                                      auto *none = new QListWidgetItem(result.ok ? QStringLiteral("  нет") : result.message);
-                                      none->setFlags(Qt::NoItemFlags);
-                                      list->insertItem(row, none);
-                                      return;
-                                  }
-                                  for (const QJsonValue &value : items) {
-                                      const QJsonObject job = value.toObject();
-                                      const QString when = QDateTime::fromSecsSinceEpoch(
-                                          qint64(job.value(QStringLiteral("created")).toDouble())).toString(QStringLiteral("dd.MM.yyyy HH:mm"));
-                                      auto *item = new QListWidgetItem(QStringLiteral("  %1: %2").arg(
-                                          when, recoverystate::jobStateText(job.value(QStringLiteral("state")).toString())));
-                                      item->setData(JobRole, job.value(QStringLiteral("id")).toString());
-                                      item->setData(RecordRole, QVariant(job));
-                                      item->setToolTip(recoverystate::stateText({}, job));
-                                      list->insertItem(row++, item);
-                                  }
-                              });
-        auto *sessionsHead = new QListWidgetItem(QStringLiteral("Сеансы на хосте"));
-        sessionsHead->setFlags(Qt::NoItemFlags);
-        list->addItem(sessionsHead);
-        m_connection->request("GET", QStringLiteral("/partitions/recovery-logs/%1").arg(iid), QJsonValue(), {}, list,
-                              [list, generation](const ApiResult &result) {
-                                  if (list->property("generation").toInt() != generation)
-                                      return;
-                                  const QJsonArray items = result.object().value(QStringLiteral("items")).toArray();
-                                  if (!result.ok || items.isEmpty()) {
-                                      auto *none = new QListWidgetItem(result.ok ? QStringLiteral("  нет") : QStringLiteral("  ") + result.message);
-                                      none->setFlags(Qt::NoItemFlags);
-                                      none->setToolTip(result.message);
-                                      list->addItem(none);
-                                      return;
-                                  }
-                                  for (const QJsonValue &value : items) {
-                                      const QJsonObject entry = value.toObject();
-                                      const QString name = entry.value(QStringLiteral("name")).toString();
-                                      auto *item = new QListWidgetItem(QStringLiteral("  %1 (%2 КиБ)").arg(
-                                          name).arg((entry.value(QStringLiteral("size")).toInteger() + 1023) / 1024));
-                                      item->setData(FileRole, name);
-                                      list->addItem(item);
-                                  }
-                              });
-    };
-    connect(refresh, &QPushButton::clicked, dialog, fill);
-    connect(list, &QListWidget::currentItemChanged, dialog, [this, iid, text](QListWidgetItem *item) {
-        if (!item)
-            return;
-        const QString job = item->data(JobRole).toString();
-        const QString name = item->data(FileRole).toString();
-        if (job.isEmpty() && name.isEmpty())
-            return;
-        text->setPlainText(QStringLiteral("Чтение…"));
-        if (!job.isEmpty()) {
-            const QJsonObject record = item->data(RecordRole).toJsonObject();
-            m_connection->request("GET", QStringLiteral("/partitions/jobs/%1/log").arg(job), QJsonValue(), {}, text,
-                                  [text, record](const ApiResult &result) {
-                                      const QJsonArray lines = result.object().value(QStringLiteral("lines")).toArray();
-                                      text->setPlainText(result.ok ? recoverystate::jobLogText(record, lines) : result.message);
-                                  });
-            return;
-        }
-        m_connection->request("GET", QStringLiteral("/partitions/recovery-logs/%1").arg(iid), QJsonValue(),
-                              {{QStringLiteral("name"), name}}, text, [text](const ApiResult &result) {
-                                  text->setPlainText(result.ok ? result.object().value(QStringLiteral("text")).toString()
-                                                               : result.message);
-                              });
-    });
-    fill();
+    auto *dialog = new RecoveryLogsDialog(m_connection, m_iid, m_names.value(m_iid, m_iid), this);
     dialog->show();
     return dialog;
 }

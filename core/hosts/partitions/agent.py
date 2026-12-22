@@ -53,7 +53,7 @@ class AgentSession:
     # у агента обслуживания пусто.
     boot: str = ""
     # Что делает Recovery по его ответу agent-status: menu, locked, disks, efi, images, install, smart,
-    # network, operator, job; leaving - уходит из Recovery (reboot, poweroff, iso).
+    # network, cleanup, operator, job; leaving - уходит из Recovery (reboot, poweroff, iso).
     activity: str = ""
     leaving: str = ""
     # Задание Recovery: {id, state, step, total, text, error}.

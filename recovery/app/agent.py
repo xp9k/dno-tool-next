@@ -55,8 +55,8 @@ last_contact = 0.0
 # Каждый ответ agent-status: перед уходом Recovery ждёт, чтобы ядро увидело leaving.
 polled = threading.Event()
 # Команды, которые не дают отметок шагов: им не нужна подмена step_mark (её держит задание).
-QUIET = ("agent-status", "job-log", "recovery-logs", "store-reply", "core-refuse", "inspect", "efi-inspect",
-         "lease", "unlease", "cleanup", "cancel")
+QUIET = ("agent-status", "job-log", "recovery-logs", "recovery-storage", "store-reply", "core-refuse", "inspect",
+         "efi-inspect", "lease", "unlease", "cleanup", "cancel")
 # Перезагрузку после shutdown выполняет один из каналов ядра.
 rebooting = threading.Lock()
 
@@ -207,7 +207,7 @@ def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
             console_screen = False
         # screen_port: экраны консоли и установщика на порту VNC хоста (профиль, параметр live).
         return dict(host.agent_status(), screen_tls=True, screen_shared_x=True, screen_port=True, image_stream=True,
-                    store=True,
+                    store=True, cleanup=True,
                     console_screen=console_screen,
                     request=request, console=console, install=True, manual=not automatic_boot, mode=mode,
                     activity=activity, leaving=leaving, job=job, identity=identity, jobs=1,
@@ -221,6 +221,10 @@ def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
 
         params = host.decode_arg(args[1]) if len(args) > 1 else {}
         return read_logs(profile, str(params.get("name") or ""))
+    if command == "recovery-storage":
+        from storage import storage
+
+        return storage(profile, host.decode_arg(args[1]))
     if command in ("inspect", "efi-inspect"):
         return {"inspect": host.inspect, "efi-inspect": host.efi_inspect}[command]()
     params = host.decode_arg(args[1])

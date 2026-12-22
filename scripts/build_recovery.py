@@ -29,6 +29,7 @@ SHARED = (
     "core/hosts/clone/remote_clone.py",
     "core/hosts/partitions/model.py",
     "core/hosts/partitions/efi.py",
+    "core/hosts/partitions/grub.py",
     "core/nodes/crypto.py",
     "core/nodes/transport.py",
 )

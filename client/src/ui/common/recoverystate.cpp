@@ -57,6 +57,8 @@ QString activityText(const QString &activity, const QString &leaving)
         return QStringLiteral("проверка дисков (SMART)");
     if (activity == QLatin1String("network"))
         return QStringLiteral("настройка сети");
+    if (activity == QLatin1String("cleanup"))
+        return QStringLiteral("очистка журналов и копий");
     return {};
 }
 

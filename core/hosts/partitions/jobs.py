@@ -245,6 +245,21 @@ class RecoveryJobs:
         self.update(job_id, acknowledged=1)
         return self.get(job_id)
 
+    def remove(self, iid: str, ids: list[str]) -> list[str]:
+        """Удалить записи законченных заданий хоста вместе с шагами и журналами; идущие и чужие остаются.
+        Непросмотренный итог сначала отмечается: по этому событию программы снимают отметку хоста."""
+        done = []
+        for job_id in dict.fromkeys(ids):
+            record = self.get(job_id, steps=False)
+            if record is not None and record["iid"] == iid and record["state"] in FINAL:
+                self.update(job_id, acknowledged=1)
+                done.append(job_id)
+        if done:
+            with self._lock:
+                self.storage.execute("DELETE FROM {t:jobs} WHERE id=?", [(job_id,) for job_id in done], many=True,
+                                     notify=False)
+        return done
+
     def _emit(self, job_id: str) -> dict[str, Any]:
         record = self.get(job_id) or {}
         if record:

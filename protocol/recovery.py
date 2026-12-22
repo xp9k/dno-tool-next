@@ -1,6 +1,6 @@
 """Команды установки и обслуживания DNO Recovery."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -53,6 +53,34 @@ class RecoveryRequest(BaseModel):
     path: str | None = None
     esp_partuuid: str | None = Field(default=None, min_length=1, max_length=64)
     boot_only: bool = False
+
+
+class RecoveryCopy(BaseModel):
+    """Копия настроек GRUB: система (пусто - хост в системе) и номер копии."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    system: str = Field(max_length=300)
+    id: str = Field(pattern=r"^\d{4,}-\d{8}-\d{6}$", max_length=64)
+
+
+class RecoveryCleanRequest(BaseModel):
+    """Что удалить на хосте (POST /partitions/recovery-storage/{iid}): называется каждый файл, который пользователь
+    видел в списке, поэтому появившееся позже не удаляется."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    logs: list[Annotated[str, Field(min_length=1, max_length=255)]] = Field(default=[], max_length=500)
+    previous: str = Field(default="", max_length=64)
+    grub: list[RecoveryCopy] = Field(default=[], max_length=500)
+    confirm: bool = False
+
+
+class RecoveryJobsCleanRequest(BaseModel):
+    """Удаление записей заданий хоста с их журналами на сервере (POST /partitions/jobs/clean)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    iid: str
+    ids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(min_length=1, max_length=500)
+    confirm: bool = False
 
 
 class RecoveryJobStep(BaseModel):

@@ -119,6 +119,8 @@ LABELS = {**{a: "DNO Recovery" for a in ACTIONS if a.startswith("recovery_")},
           "agent_leave": "Возврат в систему", "install_inspect": "Проверка хоста для установки",
           "install": "Установка системы", "install_cleanup": "Уборка пункта установщика",
           "recovery_job": "Задание DNO Recovery"}
+OLD_RECOVERY = ("DNO Recovery на хосте старой сборки и не умеет очистку: обновите его «Массовой установкой» или "
+                "загрузите на хосте систему")
 # Чтение на хосте: доступно и у Recovery, загруженного вручную (его ведёт консоль хоста).
 MANUAL_ALLOWED = ("inspect", "efi_inspect", "recovery_status")
 # Наблюдение за заданием: опрос Recovery (с), пока хост перезагружается или идёт задание.
@@ -417,27 +419,104 @@ class PartitionService:
             session.link.wake_watch.set()
         return record
 
+    def jobs_clean(self, iid: str, ids: list[str], confirm: bool) -> dict[str, Any]:
+        """Удалить записи законченных заданий хоста. Остаются идущие и задание, о котором ещё сообщает сеанс
+        Recovery (kept)."""
+        if not confirm:
+            raise Invalid("Удаление журналов заданий нужно подтвердить")
+        if self.jobs is None:
+            return {"removed": [], "kept": []}
+        session = self.agents.get(iid)
+        held = session.job.get("id") if session is not None else ""
+        removed = self.jobs.remove(iid, [job_id for job_id in ids if job_id != held])
+        return {"removed": removed, "kept": [job_id for job_id in dict.fromkeys(ids) if job_id not in removed
+                                             and self.jobs.get(job_id, steps=False) is not None]}
+
     def recovery_logs(self, iid: str, name: str = "") -> dict[str, Any]:
-        """Журналы сеансов DNO Recovery на разделе EFI хоста (EFI/DNO/logs): список или один файл. Хост в
-        системе - по SSH, в Recovery - по его каналу."""
+        """Журналы сеансов DNO Recovery на разделе EFI хоста (EFI/DNO/logs): список или один файл."""
         params = {"action": "logs", "op": uuid.uuid4().hex}
         if name:
             if not re.fullmatch(r"[0-9A-Za-z_.-]{1,80}\.log", name):
                 raise Invalid("Неверное имя журнала")
             params["name"] = name
+        return self._recovery_request(iid, "recovery-logs", params, 60)
+
+    def recovery_storage(self, iid: str) -> dict[str, Any]:
+        """Что DNO Recovery хранит на хосте: журналы сеансов, предыдущая версия, копии настроек GRUB. clean_reason -
+        почему удалить это сейчас нельзя (пусто - можно)."""
+        op = uuid.uuid4().hex
+        if not self._cleanup_known(iid):
+            logs = self._recovery_request(iid, "recovery-logs", {"action": "logs", "op": op}, 60)
+            return {"logs": logs["items"], "previous": None, "grub": [], "esp_reason": "", "grub_reason": "",
+                    "clean_reason": OLD_RECOVERY}
+        reply = self._recovery_request(iid, "recovery-storage", {"action": "kept", "op": op}, 120)
+        return dict(reply, clean_reason=self._clean_reason(iid))
+
+    def _clean_reason(self, iid: str) -> str:
         session = self.agents.get(iid)
-        if session is not None and session.method == "recovery" and session.link is not None \
-                and session.state == "ready" and not session.link.lock.locked():
-            return session.link.run_script(["recovery-logs", _encode(params)], timeout=30)
-        if session is not None:
-            raise Busy("Хост не в системе: журналы будут доступны, когда DNO Recovery на связи или хост в системе")
-        device = self._device(iid)
-        connection = CloneConnection(device, self._connect_settings(), threading.Event())
+        if session is not None and session.manual:
+            return "DNO Recovery загружен на хосте вручную: удалите ненужное в его консоли, пункт «Очистка»"
+        if self.jobs is not None and self.jobs.active(iid):
+            return "На хосте выполняется задание DNO Recovery: дождитесь его итога"
+        return ""
+
+    def recovery_clean(self, iid: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Удалить на хосте названное в запросе. Хост на это время занят, как при правке разметки."""
+        if body.get("confirm") is not True:
+            raise Invalid("Удаление файлов на хосте нужно подтвердить")
+        params = {"action": "clean", "op": uuid.uuid4().hex,
+                  **{key: body.get(key) for key in ("logs", "previous", "grub")}}
+        if not (params["logs"] or params["previous"] or params["grub"]):
+            raise Invalid("Не выбрано, что удалить")
+        if reason := self._clean_reason(iid):
+            raise Busy(reason)
+        with self._lock:
+            if iid in self._busy:
+                raise Busy("С разметкой хоста уже работает другой запуск")
+            if self._clone_busy(iid):
+                raise Busy("Хост занят клонированием разделов")
+            self._busy[iid] = params["op"]
         try:
-            connection.open()
-            return connection.run_script(["recovery", _encode(params)], timeout=60)
+            if not self._cleanup_known(iid):
+                raise Invalid(OLD_RECOVERY)
+            return self._recovery_request(iid, "recovery-storage", params, 180)
         finally:
-            connection.close()
+            with self._lock:
+                if self._busy.get(iid) == params["op"]:
+                    self._busy.pop(iid, None)
+
+    def _recovery_session(self, iid: str) -> AgentSession | None:
+        """Сеанс DNO Recovery на связи, через который доступны файлы хоста; None - хост в системе (SSH)."""
+        session = self.agents.get(iid)
+        if session is not None and (session.method != "recovery" or session.link is None or session.state != "ready"):
+            raise Busy("Хост не в системе: журналы и копии будут доступны, когда DNO Recovery на связи или хост в системе")
+        return session
+
+    def _cleanup_known(self, iid: str) -> bool:
+        """Recovery прежней сборки не знает команды recovery-storage; скрипт для системы ядро приносит своё."""
+        session = self._recovery_session(iid)
+        if session is None:
+            return True
+        try:
+            return bool(session.link.run_script(["agent-status"], timeout=10).get("cleanup"))
+        except RemoteError as error:
+            raise Invalid(str(error)) from None
+
+    def _recovery_request(self, iid: str, command: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """Файлы DNO Recovery на хосте: в Recovery на связи - команда command по его каналу, в системе - скрипт
+        хоста по SSH (действие - params["action"])."""
+        session = self._recovery_session(iid)
+        try:
+            if session is not None:
+                return session.link.run_script([command, _encode(params)], timeout=timeout)
+            connection = CloneConnection(self._device(iid), self._connect_settings(), threading.Event())
+            try:
+                connection.open()
+                return connection.run_script(["recovery", _encode(params)], timeout=timeout)
+            finally:
+                connection.close()
+        except RemoteError as error:
+            raise Invalid(str(error)) from None
 
     def agent_items(self) -> dict[str, Any]:
         listener = self.recovery_listener

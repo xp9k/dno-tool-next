@@ -20,9 +20,10 @@ TOOLS = (
     ("Образы и копирование", "Сохранить образ, восстановить разделы или скопировать их на другой диск."),
     ("Диски и разделы", "Просмотр разметки, проверка и изменение файловых систем."),
     ("Загрузка UEFI", "Порядок загрузки, создание, правка и удаление записей UEFI с обзором файлов ESP, "
-                      "следующая загрузка, восстановление записей по файлам EFI."),
+                      "следующая загрузка, восстановление записей по файлам EFI. Меню GRUB установленной системы."),
     ("Диагностика SMART", "Состояние накопителей, оборудование компьютера и проверка сети."),
     ("Журнал операций", "События текущего сеанса, этапы операций и ошибки. Новые записи сверху."),
+    ("Очистка", "Удалить журналы прошлых сеансов, копии настроек GRUB и предыдущую версию Recovery."),
     ("Настройки сети", "Выберите Ethernet и получите адрес по DHCP или задайте IPv4 вручную."),
     ("Перезагрузка", "Завершить Recovery и перезагрузить компьютер по настройкам UEFI."),
     ("Выключение", "Завершить Recovery и отключить питание компьютера."),
@@ -32,8 +33,9 @@ TICKER_HOLD = 2.0
 TICKER_STEP = 0.2
 TICKER_GAP = "   *   "
 # Номера пунктов TOOLS. Разделители рисуются перед пунктами из SEPARATED.
-TOOL_INSTALL, TOOL_IMAGES, TOOL_DISKS, TOOL_EFI, TOOL_SMART, TOOL_JOURNAL, TOOL_NETWORK, TOOL_REBOOT, TOOL_POWEROFF = range(9)
-SEPARATED = (3, 5, 7)
+(TOOL_INSTALL, TOOL_IMAGES, TOOL_DISKS, TOOL_EFI, TOOL_SMART, TOOL_JOURNAL, TOOL_CLEANUP, TOOL_NETWORK, TOOL_REBOOT,
+ TOOL_POWEROFF) = range(10)
+SEPARATED = (TOOL_EFI, TOOL_JOURNAL, TOOL_REBOOT)
 CLICK = 0x110000
 BACK_KEYS = (27, 8, 127, curses.KEY_BACKSPACE)
 
@@ -553,12 +555,13 @@ class Console:
                 index = min(len(options) - 1, max(0, index + (capacity if key == curses.KEY_NPAGE else -capacity)))
 
     def tree_checklist(self, title: str, groups: list[tuple[str, list[dict[str, Any]]]], section: str = "",
-                       total: Any = None, marked: set[tuple[int, int]] | None = None) -> set[tuple[int, int]] | None:
+                       total: Any = None, marked: set[tuple[int, int]] | None = None,
+                       empty: str = "Отметьте диск или раздел (Пробел)") -> set[tuple[int, int]] | None:
         """Дерево с отметками: заголовок группы (диск) и её строки (разделы).
 
         Строка - {text, enabled, reason}. Пробел на диске отмечает или снимает все его доступные разделы,
         на разделе - только его; Enter - дальше, Esc - None. Возвращает пары (номер группы, номер строки);
-        total(отмеченные) - подпись внизу, marked - отметки при показе."""
+        total(отмеченные) - подпись внизу, marked - отметки при показе, empty - пояснение, когда ничего не отмечено."""
         rows: list[tuple[int, int]] = []
         for g, (_, items) in enumerate(groups):
             rows.append((g, -1))
@@ -605,14 +608,15 @@ class Console:
             if key in (10, 13, curses.KEY_ENTER):
                 if marked:
                     return marked
-                error = "Отметьте диск или раздел (Пробел)"
+                error = empty
                 continue
             error = ""
             if key in (32, curses.KEY_IC):
                 usable = {(g, n) for n, item in enumerate(groups[g][1]) if item["enabled"]}
                 chosen = usable if i < 0 else usable & {(g, i)}
                 if not chosen:
-                    error = "Здесь нечего отметить"
+                    # У недоступной строки внизу остаётся её причина.
+                    error = "Здесь нечего отметить" if i < 0 else ""
                 elif chosen <= marked:
                     marked -= chosen
                 else:

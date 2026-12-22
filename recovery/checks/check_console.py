@@ -64,7 +64,7 @@ for w, h in ((60, 20), (72, 22), (80, 25), (106, 33), (160, 50)):
         if w >= 72:
             assert "192.168.1.1" in page and "Статический IPv4" in page
 
-for key, index in ((curses.KEY_F2, 6), (curses.KEY_F4, 5)):
+for key, index in ((curses.KEY_F2, 7), (curses.KEY_F4, 5)):
     assert console(80, 25, [key]).choose("Меню", list(TOOLS), True) == index
 
 for back in (8, 127, curses.KEY_BACKSPACE, rfb.SPECIAL[0xff08][0]):
@@ -144,8 +144,7 @@ menu.agent.channel_state(False)
 assert menu.agent.connected.is_set()
 menu.agent.channel_state(False)
 assert not menu.agent.connected.is_set()
-for key in (curses.KEY_F3, ord("0")):
-    assert console(80, 25, [key, curses.KEY_F4]).choose("Меню", list(TOOLS), True) == 5
+assert console(80, 25, [curses.KEY_F3, curses.KEY_F4]).choose("Меню", list(TOOLS), True) == 5
 
 # Обзор папок раздела: Enter - в папку, «..» - выше, Esc в корне - отмена.
 import tempfile
@@ -470,6 +469,171 @@ state["next"] = "0002"
 plan = boot_menu.efi.plan(info, state)
 assert [s["do"] for s in plan["steps"]] == ["delete", "order", "next"]
 assert "текущая" in boot_menu.entry_text(info, boot_menu.boot_state(info), boot_menu.boot_state(info)["entries"][0])
+
+# Меню GRUB: выбор в главном меню, правки копятся и записываются одним разом, пересборка и копии - с проверкой.
+from core.hosts.partitions import grub
+
+GRUB_UUID = "11111111-2222-3333-4444-555555555555"
+
+
+def grub_cfg(*versions):
+    entries = "".join("""menuentry 'Linux %s' $menuentry_id_option 'linux-%s' {
+\tsavedefault
+\tlinux /boot/vmlinuz-%s root=UUID=%s ro quiet
+\tinitrd /boot/initrd-%s.img
+}
+""" % (v, v, v, GRUB_UUID, v) for v in versions)
+    return """### BEGIN /etc/grub.d/00_header ###
+if [ "${next_entry}" ] ; then
+   set default="${next_entry}"
+else
+   set default="${saved_entry}"
+fi
+set timeout_style=menu
+set timeout=4
+### END /etc/grub.d/00_header ###
+### BEGIN /etc/grub.d/10_linux ###
+%s### END /etc/grub.d/10_linux ###
+""" % entries
+
+
+grub_root = dict(uuid=GRUB_UUID, fstype="ext4", subvol="", device="/dev/vda2", name="Linux (pc)", own=True, reason="")
+grub_info = dict(root=grub_root, boot=[n % v for v in ("1", "2", "3") for n in ("vmlinuz-%s", "initrd-%s.img")],
+                 env_writable=True, env_reason="", mkconfig="/usr/sbin/grub2-mkconfig", esp_menu="",
+                 copies=[dict(id="0001-20260101-000000", time="2026-01-01 00:00", title="Изменение настроек")],
+                 files=dict(cfg=grub_cfg("2", "1"), env=None,
+                            defaults='GRUB_DEFAULT=saved\nGRUB_TIMEOUT=4\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'))
+
+
+def grub_console(keys, size=(80, 25), systems=(grub_root,), generated="", **extra):
+    """Меню GRUB с нажатиями keys; ответ - консоль и вызовы записи."""
+    value = dict(copy.deepcopy(grub_info), **extra)
+    ui = console(*size, keys)
+    with patch.object(menu.host, "grub_systems", return_value=dict(systems=list(systems), skipped=["/dev/vdb1 (LUKS)"])), \
+            patch.object(menu.host, "grub_read", side_effect=lambda root: copy.deepcopy(value)), \
+            patch.object(menu.host, "grub_generate", return_value=dict(text=generated, log=[])), \
+            patch.object(menu.host, "grub_copy", return_value=dict(value["files"], cfg=grub_cfg("1"))), \
+            patch.object(menu.host, "grub_write") as write:
+        ui.grub()
+    return ui, write
+
+
+for size in ((60, 20), (80, 25), (160, 50)):
+    ui, write = grub_console([10, D, 10,                            # пункт по умолчанию: второй
+                              D, D, 10, *"\x1515\n",                # время ожидания 15
+                              D, 10, D, 10, *"nomodeset\n", 27,     # параметр ядра
+                              D, D, 10, D, 10, 10,                  # применить, подтвердить, итог
+                              27], size)
+    (root, files, seen, title), _ = write.call_args
+    assert root["uuid"] == GRUB_UUID and seen == grub_info["files"] and set(files) == {"cfg", "env", "defaults"}
+    state = grub.state(dict(grub_info, files=files))
+    assert (state["default"], state["timeout"], state["params"]) == ("linux-1", 15, ["quiet", "nomodeset"])
+assert any("nomodeset" in line for line in menu.agent.journal)
+# Отказ в подтверждении и выход без применения ничего не пишут.
+ui, write = grub_console([D, 10, D, 10, D, D, D, D, 10, 10, 27, D, 10])
+write.assert_not_called()
+# Пересборка: то же меню, меню с новым ядром, меню без ядер, неприменённые изменения.
+rebuild = [D, D, D, D, D, D, 10]
+ui, write = grub_console([*rebuild, 10, 27], generated=grub_info["files"]["cfg"])
+write.assert_not_called()
+ui, write = grub_console([*rebuild, D, 10, 10, 27], generated=grub_cfg("3", "2"))
+assert write.call_args.args[1] == {"cfg": grub_cfg("3", "2")}
+ui, write = grub_console([*rebuild, 10, 27], generated="set timeout=4\n")
+write.assert_not_called()
+ui, write = grub_console([D, 10, D, 10, D, D, D, D, D, 10, 10, 27, D, 10], generated=grub_cfg("3"))
+write.assert_not_called()
+# Копия: выбор, отличия, запись только отличающихся файлов.
+ui, write = grub_console([*rebuild[:-1], D, 10, 10, D, 10, 10, 27])
+assert write.call_args.args[1] == {"cfg": grub_cfg("1")}
+# Загрузка один раз недоступна: причина, а не запись.
+ui, write = grub_console([D, D, D, D, 10, 10, 27], env_writable=False, env_reason="Настройки GRUB на btrfs")
+write.assert_not_called()
+# Систем нет, у системы двойник, выбор из двух.
+for systems, reason in (((), "LUKS"), ((dict(grub_root, reason="Один UUID"),), "Один UUID")):
+    try:
+        grub_console([], systems=systems)
+        raise AssertionError("меню GRUB открылось")
+    except ValueError as error:
+        assert reason in str(error)
+ui, write = grub_console([D, 10, 27], systems=(grub_root, dict(grub_root, name="Другая", device="/dev/vda3")))
+# Пункт главного меню сначала спрашивает, что настроить.
+for keys, name in (([ord("4"), 10, 10], "firmware"), ([ord("4"), 10, D, 10], "grub")):
+    ui = console(80, 25, keys)
+    with patch.object(menu.agent, "boot_request", return_value={}), patch.object(menu, "serial"), \
+            patch.object(menu.host, "lease_holder", return_value=""), \
+            patch.object(ui, name, side_effect=SystemExit) as opened:
+        try:
+            ui.run()
+        except SystemExit:
+            pass
+        opened.assert_called_once_with()
+
+# Очистка: отметки по группам, журнал этого сеанса не отмечается, без подтверждения ничего не удаляется.
+import cleanup_menu
+
+kept_info = dict(
+    logs=[dict(name="20261222-140500-manual.log", size=2048, mtime=0, current=True),
+          dict(name="20261221-090000-operator.log", size=4096, mtime=0, current=False),
+          dict(name="20261220-090000-job.log", size=1024, mtime=0, current=False)],
+    previous=dict(id="abc-65011712", size=62 << 20), esp_reason="", grub_reason="",
+    grub=[dict(system=GRUB_UUID, name="Linux (pc)", id="0002-20261221-101500", time="2026-12-21 10:15",
+               title="Пересборка меню", size=3000),
+          dict(system="other", name="Другая", id="0001-20261220-101500", time="2026-12-20 10:15",
+               title="Неполная копия", size=0)])
+
+
+def cleanup_console(keys, size=(80, 25), errors=(), **extra):
+    ui = console(*size, keys)
+    kept = dict(copy.deepcopy(kept_info), **extra)
+    with patch.object(cleanup_menu, "storage", side_effect=lambda cfg, params: dict(
+            copy.deepcopy(kept), **(dict(removed={}, errors=list(errors)) if params["action"] == "clean" else {}))) as call:
+        ui.cleanup()
+    assert not menu.agent.lock.locked()
+    return ui, [c.args[1] for c in call.call_args_list]
+
+
+for size in ((60, 20), (80, 25), (160, 50)):
+    # Все журналы разом (без идущего), предыдущая версия, копия второй системы, затем «Удалить».
+    ui, calls = cleanup_console([32, D, D, D, D, D, 32, D, D, D, D, 32, 10, D, 10, 10], size)
+    assert calls[0] == dict(action="kept") and calls[1] == dict(
+        action="clean", logs=["20261221-090000-operator.log", "20261220-090000-job.log"], previous="abc-65011712",
+        grub=[dict(system="other", id="0001-20261220-101500")]), calls
+    assert "Отмеченное удалено" in "\n".join(ui.screen.rows)
+# Отказ в подтверждении возвращает к тем же отметкам; Esc в списке - выход без удаления.
+ui, calls = cleanup_console([32, 10, 10, 27])
+assert len(calls) == 1 and "Отмечено: 2, 5 КиБ" in "\n".join(ui.screen.rows)
+# Журнал этого сеанса и пустой выбор.
+ui, calls = cleanup_console([D, 32, 27])
+assert len(calls) == 1 and "журнал этого сеанса ещё пишется" in "\n".join(ui.screen.rows)
+ui, calls = cleanup_console([10, 27])
+assert "Отметьте, что удалить" in "\n".join(ui.screen.rows)
+ui, calls = cleanup_console([32, 10, D, 10, 10], errors=["Раздел EFI только для чтения"])
+assert "удалено не всё" in "\n".join(ui.screen.rows) and "только для чтения" in "\n".join(ui.screen.rows)
+ui, calls = cleanup_console([10], logs=kept_info["logs"][:1], previous=None, grub=[], esp_reason="Раздел EFI неизвестен")
+assert "Удалять нечего" in "\n".join(ui.screen.rows) and "Раздел EFI неизвестен" in "\n".join(ui.screen.rows)
+assert cleanup_menu.log_title("свой файл.log") == "свой файл.log"
+# Диск занят: список не открывается. Пункт главного меню - седьмой.
+menu.agent.lock.acquire()
+try:
+    with patch.object(menu.agent, "lock") as busy:
+        busy.acquire.return_value = False
+        console(80, 25).cleanup()
+    raise AssertionError("очистка при занятом диске")
+except ValueError as error:
+    assert "Диск занят" in str(error)
+finally:
+    menu.agent.lock.release()
+ui = console(80, 25, [ord("7"), 10])
+with patch.object(menu.agent, "boot_request", return_value={}), patch.object(menu, "serial"), \
+        patch.object(menu.host, "lease_holder", return_value=""), \
+        patch.object(ui, "cleanup", side_effect=SystemExit) as opened:
+    try:
+        ui.run()
+    except SystemExit:
+        pass
+    opened.assert_called_once_with()
+    assert menu.agent.activity == "cleanup"
+menu.agent.activity = ""
 
 # Диски и разделы: увеличение раздела, границы размера берутся из модели, шаги - в окне подтверждения.
 GIB, MIB = 1 << 30, 1 << 20

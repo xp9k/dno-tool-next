@@ -176,6 +176,7 @@ add_library(dnoclient STATIC
     src/ui/tools/clonewizard.h src/ui/tools/clonewizard.cpp
     src/ui/tools/partitioneditor.h src/ui/tools/partitioneditor.cpp
     src/ui/tools/recoveryinstall.h src/ui/tools/recoveryinstall.cpp
+    src/ui/tools/recoverylogs.h src/ui/tools/recoverylogs.cpp
     src/ui/tools/restoreimage.h src/ui/tools/restoreimage.cpp
     src/ui/tools/efiboot.h src/ui/tools/efiboot.cpp
     src/ui/tools/disktools.h src/ui/tools/disktools.cpp
