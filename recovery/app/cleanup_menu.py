@@ -88,6 +88,8 @@ class CleanupMenu(Console):
         if not agent.lock.acquire(timeout=10):
             raise ValueError("Диск занят: дождитесь окончания операции")
         try:
+            if agent.departing():
+                raise ValueError(agent.departure())
             return storage(self.profile, params)
         finally:
             agent.lock.release()

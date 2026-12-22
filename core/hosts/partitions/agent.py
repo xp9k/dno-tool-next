@@ -9,8 +9,8 @@
 waiting (Recovery потерял связь, допускается повторное подключение),
 leaving (возврат в систему), off (сеанс закончен), failed. Событие partitions.agent получают все
 программы: {iid, state, phase, method, address, since, error, note, manual, boot, activity, leaving, job,
-matched, console_screen}. Для Recovery boot - вид загрузки (operator, manual, job), activity и leaving - что Recovery
-делает по своему ответу, job - ход задания.
+matched, console_screen, poweroff}. Для Recovery boot - вид загрузки (operator, manual, job), activity и
+leaving - что Recovery делает по своему ответу, job - ход задания.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ class AgentSession:
     # Вид загрузки Recovery: operator (вход оператора по BootNext), manual (меню UEFI, флешка), job (задание);
     # у агента обслуживания пусто.
     boot: str = ""
-    # Что делает Recovery по его ответу agent-status: menu, locked, disks, efi, images, install, smart,
+    # Что делает Recovery по его ответу agent-status: menu, locked, disks, efi, grub, images, install, smart,
     # network, cleanup, operator, job; leaving - уходит из Recovery (reboot, poweroff, iso).
     activity: str = ""
     leaving: str = ""
@@ -62,6 +62,8 @@ class AgentSession:
     matched: bool = False
     # Recovery принимает ядро на экран консоли (порт VNC хоста): окно VNC хоста в программе.
     console_screen: bool = False
+    # Recovery умеет выключение по команде (agent-poweroff).
+    poweroff: bool = False
     started: float = field(default_factory=time.time)
 
     def login(self) -> CredentialsResult:
@@ -72,7 +74,7 @@ class AgentSession:
                 "address": self.address, "since": self.since, "error": self.error, "note": self.note,
                 "manual": self.manual, "boot": self.boot, "activity": self.activity, "leaving": self.leaving,
                 "job": dict(self.job), "matched": self.matched,
-                "console_screen": self.console_screen}
+                "console_screen": self.console_screen, "poweroff": self.poweroff}
 
 
 def new_session(iid: str, op: str, method: str) -> AgentSession:

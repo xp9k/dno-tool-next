@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import ipaddress
 import json
@@ -14,14 +15,20 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import remote_clone as host
 from journal import journal, record, step_record
 from streams import STAGES, finish_image, image_stream, operation, transfer
 from profile_efi import boot_request, load_profile
 
+# Замок дисков: команды сервера и инструменты консоли по одному. Инструмент консоли держит его, пока открыт
+# (console_tool), но на диски пишет только между нажатиями клавиш: пока консоль ждёт клавишу (key_wait),
+# уйти из Recovery по команде сервера можно и с открытым инструментом (leave).
 lock = threading.Lock()
+console_state = threading.Lock()
+tool_open = False
+waiting_key = False
 # Запуск по запросу оператора (BootNext): ядро ведёт хост само. Иначе Recovery загружен вручную и
 # пользуется ядром как хранилищем образов по своей инициативе.
 automatic_boot = False
@@ -42,8 +49,8 @@ refused_at = 0.0
 replies: dict[str, dict[str, Any]] = {}
 answered = threading.Condition()
 # Что ядро видит в agent-status. mode - вид загрузки (manual, operator, job; после ошибки задания -
-# operator), activity - экран консоли (menu, locked, operator, job, install, images, disks, efi, smart,
-# network), leaving - Recovery уходит (reboot, poweroff, iso), identity - признаки машины для
+# operator), activity - экран консоли (menu, locked, operator, job, install, images, disks, efi, grub, smart,
+# network, cleanup), leaving - Recovery уходит (reboot, poweroff, iso), identity - признаки машины для
 # сопоставления с хостом списка, profile - профиль загрузки (файлы на ESP).
 mode = "manual"
 activity = "menu"
@@ -57,8 +64,96 @@ polled = threading.Event()
 # Команды, которые не дают отметок шагов: им не нужна подмена step_mark (её держит задание).
 QUIET = ("agent-status", "job-log", "recovery-logs", "recovery-storage", "store-reply", "core-refuse", "inspect",
          "efi-inspect", "lease", "unlease", "cleanup", "cancel")
-# Перезагрузку после shutdown выполняет один из каналов ядра.
+# Команды без замка дисков: состояние, ответы консоли и уход. Иначе открытый инструмент консоли выглядел бы для
+# сервера потерей связи, а перезагрузка ждала бы, пока его закроют.
+UNLOCKED = ("agent-status", "agent-leave", "agent-poweroff", "store-reply", "core-refuse", "job-log")
+# Снятие блокировки и уборка после операции ждут замок сколько нужно, остальным команда отказывает через TOOL_WAIT.
+PATIENT = ("unlease", "cleanup", "cancel")
+TOOL_WAIT = 5.0
+LEAVE_WAIT = 5.0
+DEPARTURE = {"reboot": "Перезагрузка по запросу сервера", "poweroff": "Выключение по запросу сервера"}
+# Перезагрузку после shutdown выполняет один из каналов ядра. stay - уйти не удалось, консоль работает дальше.
 rebooting = threading.Lock()
+stay = threading.Event()
+
+
+def departure() -> str:
+    """Что происходит после shutdown: строка журнала и экрана консоли."""
+    return DEPARTURE.get(leaving, "Перезагрузка: 30 минут без связи с сервером и без операций")
+
+
+def departing() -> bool:
+    """Recovery уходит (перезагрузка или выключение вот-вот): новых действий с дисками не начинать."""
+    return shutdown.is_set() and not stay.is_set()
+
+
+@contextlib.contextmanager
+def console_tool() -> Iterator[None]:
+    """Замок дисков на время инструмента консоли."""
+    global tool_open
+    with lock:
+        if departing():
+            raise ValueError(departure())
+        tool_open = True
+        try:
+            yield
+        finally:
+            tool_open = False
+
+
+@contextlib.contextmanager
+def key_wait() -> Iterator[None]:
+    """Консоль ждёт клавишу: на диски она сейчас ничего не пишет."""
+    global waiting_key
+    with console_state:
+        waiting_key = True
+    try:
+        yield
+    finally:
+        with console_state:
+            waiting_key = False
+
+
+@contextlib.contextmanager
+def command_lock(command: str, cancel: threading.Event) -> Iterator[bool]:
+    """Замок дисков на время команды сервера; False - канал закрыт или Recovery уходит, команда не нужна."""
+    if command in UNLOCKED:
+        yield not cancel.is_set()
+        return
+    deadline = time.monotonic() + TOOL_WAIT
+    while not lock.acquire(timeout=0.2):
+        if cancel.is_set() or departing():
+            yield False
+            return
+        if tool_open and command not in PATIENT and time.monotonic() > deadline:
+            raise ValueError("Диск занят: на консоли хоста открыт инструмент. Закройте его на экране хоста и повторите")
+    try:
+        yield not (cancel.is_set() or departing())
+    finally:
+        lock.release()
+
+
+def leave(kind: str) -> dict[str, Any]:
+    """Уход по команде сервера (reboot, poweroff) при любом виде загрузки и режиме консоли. Отказ только во время
+    записи: идёт операция (lease), команда сервера или действие консоли, а не её ожидание клавиши."""
+    global leaving
+    deadline = time.monotonic() + LEAVE_WAIT
+    while True:
+        if host.lease_holder():
+            raise ValueError("Диск занят: идёт операция с разделами. Дождитесь её окончания")
+        held = lock.acquire(blocking=False)
+        try:
+            with console_state:
+                if held or (tool_open and waiting_key):
+                    leaving = kind
+                    shutdown.set()
+                    return {"scheduled": True}
+        finally:
+            if held:
+                lock.release()
+        if time.monotonic() > deadline:
+            raise ValueError("Диск занят: на хосте идёт операция. Дождитесь её окончания и повторите")
+        time.sleep(0.1)
 
 
 def flush_log() -> None:
@@ -179,7 +274,7 @@ def interfaces() -> dict[str, str]:
 
 
 def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
-    global refusal, refused_at, leaving
+    global refusal, refused_at
     command = args[0]
     if command == "lease":
         return host.lease(args[1], int(args[2]))
@@ -187,12 +282,8 @@ def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
         return host.unlease(args[1])
     if command in ("cleanup", "cancel"):
         return {"cleanup": host.cleanup, "cancel": host.cancel}[command](args[1])
-    if command == "agent-leave":
-        if host.lease_holder():
-            raise ValueError("Диск занят")
-        leaving = "reboot"
-        shutdown.set()
-        return {"scheduled": True}
+    if command in ("agent-leave", "agent-poweroff"):
+        return leave("reboot" if command == "agent-leave" else "poweroff")
     if command == "agent-status":
         import job_runner
 
@@ -207,7 +298,7 @@ def execute(args: list[str], public_cert: str = "") -> dict[str, Any]:
             console_screen = False
         # screen_port: экраны консоли и установщика на порту VNC хоста (профиль, параметр live).
         return dict(host.agent_status(), screen_tls=True, screen_shared_x=True, screen_port=True, image_stream=True,
-                    store=True, cleanup=True,
+                    store=True, cleanup=True, poweroff=True,
                     console_screen=console_screen,
                     request=request, console=console, install=True, manual=not automatic_boot, mode=mode,
                     activity=activity, leaving=leaving, job=job, identity=identity, jobs=1,
@@ -415,6 +506,7 @@ def serve_channel(cfg: dict[str, Any], automatic: bool, cancel: threading.Event,
                                   "part-apply": "Изменение разделов", "efi-apply": "Изменение UEFI",
                                   "part-mount": "Подключение раздела", "part-unmount": "Отключение раздела",
                                   "live": "Запуск установщика", "agent-leave": "Перезагрузка",
+                                  "agent-poweroff": "Выключение",
                                   "prepare": "Подготовка разделов", "undo": "Возврат разделов",
                                   "receive": "Приём образа", "send": "Передача образа",
                                   "finalize": "Завершение операции"}.get(args[0])
@@ -433,8 +525,8 @@ def serve_channel(cfg: dict[str, Any], automatic: bool, cancel: threading.Event,
                                 pass
 
                         try:
-                            with lock:
-                                if cancel.is_set():
+                            with command_lock(args[0], cancel) as granted:
+                                if not granted:
                                     return
                                 if args[0] not in QUIET:
                                     host.step_mark = step
@@ -487,12 +579,15 @@ def serve_channel(cfg: dict[str, Any], automatic: bool, cancel: threading.Event,
                 break
             cancel.wait(delay)
     if shutdown.is_set() and rebooting.acquire(blocking=False):
-        record("Перезагрузка по запросу сервера" if leaving == "reboot" else
-               "Перезагрузка: 30 минут без связи с сервером и без операций")
+        record(departure())
         time.sleep(2)
         flush_log()
         os.sync()
-        subprocess.run(["reboot", "-f"], check=True)
+        try:
+            subprocess.run(["poweroff" if leaving == "poweroff" else "reboot", "-f"], check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            record(f"{departure()}: не выполнено: {error}")
+            stay.set()
 
 
 def start(cfg: dict[str, Any], automatic: bool = False, *, cancel: threading.Event) -> threading.Thread:

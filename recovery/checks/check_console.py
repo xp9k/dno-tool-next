@@ -8,8 +8,9 @@ from unittest.mock import patch
 import menu
 import boot_menu
 import disk_menu
+import grub_menu
 import image_menu
-from console import Back, TOOLS
+from console import Back, TOOL_CLEANUP, TOOL_GRUB, TOOL_JOURNAL, TOOL_KEYS, TOOL_NETWORK, TOOLS
 import screen as rfb
 from diagnostics import smart_summary
 
@@ -57,14 +58,14 @@ def console(width, height, keys=()):
 
 for w, h in ((60, 20), (72, 22), (80, 25), (106, 33), (160, 50)):
     for i, (name, _) in enumerate(TOOLS):
-        ui = console(w, h, [ord(str((i + 1) % 10)), 10])
+        ui = console(w, h, [ord(TOOL_KEYS[i]), 10])
         assert ui.choose("Меню", list(TOOLS), True) == i
         page = "\n".join(ui.screen.rows)
         assert name in page and "192.168.1.103" in page
         if w >= 72:
             assert "192.168.1.1" in page and "Статический IPv4" in page
 
-for key, index in ((curses.KEY_F2, 7), (curses.KEY_F4, 5)):
+for key, index in ((curses.KEY_F2, TOOL_NETWORK), (curses.KEY_F4, TOOL_JOURNAL)):
     assert console(80, 25, [key]).choose("Меню", list(TOOLS), True) == index
 
 for back in (8, 127, curses.KEY_BACKSPACE, rfb.SPECIAL[0xff08][0]):
@@ -144,7 +145,7 @@ menu.agent.channel_state(False)
 assert menu.agent.connected.is_set()
 menu.agent.channel_state(False)
 assert not menu.agent.connected.is_set()
-assert console(80, 25, [curses.KEY_F3, curses.KEY_F4]).choose("Меню", list(TOOLS), True) == 5
+assert console(80, 25, [curses.KEY_F3, curses.KEY_F4]).choose("Меню", list(TOOLS), True) == TOOL_JOURNAL
 
 # Обзор папок раздела: Enter - в папку, «..» - выше, Esc в корне - отмена.
 import tempfile
@@ -556,8 +557,9 @@ for systems, reason in (((), "LUKS"), ((dict(grub_root, reason="Один UUID"),
     except ValueError as error:
         assert reason in str(error)
 ui, write = grub_console([D, 10, 27], systems=(grub_root, dict(grub_root, name="Другая", device="/dev/vda3")))
-# Пункт главного меню сначала спрашивает, что настроить.
-for keys, name in (([ord("4"), 10, 10], "firmware"), ([ord("4"), 10, D, 10], "grub")):
+# Записи прошивки и меню GRUB - отдельные пункты главного меню.
+assert TOOLS[TOOL_GRUB][0] == grub_menu.SECTION
+for keys, name in (([ord("4"), 10], "firmware"), ([ord("5"), 10], "grub")):
     ui = console(80, 25, keys)
     with patch.object(menu.agent, "boot_request", return_value={}), patch.object(menu, "serial"), \
             patch.object(menu.host, "lease_holder", return_value=""), \
@@ -567,6 +569,104 @@ for keys, name in (([ord("4"), 10, 10], "firmware"), ([ord("4"), 10, D, 10], "gr
         except SystemExit:
             pass
         opened.assert_called_once_with()
+
+# Уход по команде сервера: консоль в меню, с открытым инструментом (замок дисков у неё) и в поле ввода. Во время
+# записи с консоли, операции сервера или чужого замка - отказ, а не перезагрузка потом.
+import threading
+import time
+
+agent = menu.agent
+
+
+class Held(Screen):
+    """Консоль стоит на вводе, пока не придёт клавиша (release)."""
+
+    def __init__(self):
+        super().__init__(80, 25)
+        self.waiting, self.release = threading.Event(), threading.Event()
+
+    def getch(self):
+        self.waiting.set()
+        assert self.release.wait(10)
+        return 10
+
+    def get_wch(self):
+        return chr(self.getch())
+
+
+def leaving(command, action, tool=True, writing=False, lease=""):
+    """Ответ агента на command, пока консоль выполняет action: (ответ или ошибка, ушёл ли, дошла ли клавиша)."""
+    ui = console(80, 25)
+    ui.screen = Held()
+    done = []
+
+    def run():
+        try:
+            if tool:
+                with agent.console_tool():
+                    if writing:
+                        ui.screen.waiting.set()
+                        ui.screen.release.wait(10)
+                    done.append(action(ui))
+            else:
+                done.append(action(ui))
+        except ValueError as error:
+            done.append(str(error))
+
+    worker = threading.Thread(target=run, daemon=True)
+    with patch.object(menu.host, "lease_holder", return_value=lease), patch.object(agent, "LEAVE_WAIT", 0.3):
+        worker.start()
+        assert ui.screen.waiting.wait(10)
+        try:
+            with agent.command_lock(command, threading.Event()) as granted:
+                assert granted
+                result = agent.execute([command])
+        except ValueError as error:
+            result = str(error)
+        gone = agent.shutdown.is_set()
+        ui.screen.release.set()
+        worker.join(0.5)
+        waits = worker.is_alive()
+        # Перезагрузка не удалась: консоль работает дальше.
+        agent.stay.set()
+        worker.join(10)
+        assert not worker.is_alive()
+    page = "\n".join(ui.screen.rows) if waits else ""
+    kind = agent.leaving
+    agent.shutdown.clear()
+    agent.stay.clear()
+    agent.leaving = ""
+    return result, gone, waits, kind, page
+
+
+for command, kind, text in (("agent-leave", "reboot", "Перезагрузка"), ("agent-poweroff", "poweroff", "Выключение")):
+    for action, tool in ((lambda ui: ui.choose("Меню", ["Пункт"]), True), (lambda ui: ui.choose("Меню", ["Пункт"]), False),
+                         (lambda ui: ui.dialog("Вопрос", ["x"], ("Нет", "Да")), True), (lambda ui: ui.ask("Имя"), True)):
+        result, gone, waits, left, page = leaving(command, action, tool)
+        assert result == {"scheduled": True} and gone and waits and left == kind, (command, result, gone, waits, left)
+        assert text + " по запросу сервера" in page, page
+    # Консоль пишет на диск, идёт операция с разделами.
+    for extra in (dict(writing=True), dict(lease="op")):
+        result, gone, waits, left, page = leaving(command, lambda ui: "готово", **extra) if "writing" in extra else \
+            leaving(command, lambda ui: ui.choose("Меню", ["Пункт"]), **extra)
+        assert "Диск занят" in str(result) and not gone and not waits and not left, (command, extra, result)
+# Замок дисков у команды сервера: уход отказывает, следующая команда ждёт.
+with agent.lock, patch.object(agent, "LEAVE_WAIT", 0.3), patch.object(menu.host, "lease_holder", return_value=""):
+    try:
+        agent.leave("reboot")
+        raise AssertionError("уход во время операции")
+    except ValueError as error:
+        assert "Диск занят" in str(error) and not agent.shutdown.is_set()
+# Открытый инструмент: состояние отвечает сразу, остальные команды отказывают с причиной, а не ждут закрытия.
+with agent.console_tool(), patch.object(agent, "TOOL_WAIT", 0.3):
+    with agent.command_lock("agent-status", threading.Event()) as granted:
+        assert granted
+    try:
+        with agent.command_lock("inspect", threading.Event()):
+            raise AssertionError("команда прошла мимо замка")
+    except ValueError as error:
+        assert "открыт инструмент" in str(error)
+assert not agent.lock.locked() and not agent.tool_open
 
 # Очистка: отметки по группам, журнал этого сеанса не отмечается, без подтверждения ничего не удаляется.
 import cleanup_menu
@@ -623,7 +723,7 @@ except ValueError as error:
     assert "Диск занят" in str(error)
 finally:
     menu.agent.lock.release()
-ui = console(80, 25, [ord("7"), 10])
+ui = console(80, 25, [ord(TOOL_KEYS[TOOL_CLEANUP]), 10])
 with patch.object(menu.agent, "boot_request", return_value={}), patch.object(menu, "serial"), \
         patch.object(menu.host, "lease_holder", return_value=""), \
         patch.object(ui, "cleanup", side_effect=SystemExit) as opened:

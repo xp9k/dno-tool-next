@@ -20,7 +20,9 @@ TOOLS = (
     ("Образы и копирование", "Сохранить образ, восстановить разделы или скопировать их на другой диск."),
     ("Диски и разделы", "Просмотр разметки, проверка и изменение файловых систем."),
     ("Загрузка UEFI", "Порядок загрузки, создание, правка и удаление записей UEFI с обзором файлов ESP, "
-                      "следующая загрузка, восстановление записей по файлам EFI. Меню GRUB установленной системы."),
+                      "следующая загрузка, восстановление записей по файлам EFI."),
+    ("Меню GRUB", "Меню загрузки установленной системы: пункт по умолчанию, время ожидания, параметры ядра, "
+                  "загрузка один раз, пересборка меню."),
     ("Диагностика SMART", "Состояние накопителей, оборудование компьютера и проверка сети."),
     ("Журнал операций", "События текущего сеанса, этапы операций и ошибки. Новые записи сверху."),
     ("Очистка", "Удалить журналы прошлых сеансов, копии настроек GRUB и предыдущую версию Recovery."),
@@ -33,8 +35,10 @@ TICKER_HOLD = 2.0
 TICKER_STEP = 0.2
 TICKER_GAP = "   *   "
 # Номера пунктов TOOLS. Разделители рисуются перед пунктами из SEPARATED.
-(TOOL_INSTALL, TOOL_IMAGES, TOOL_DISKS, TOOL_EFI, TOOL_SMART, TOOL_JOURNAL, TOOL_CLEANUP, TOOL_NETWORK, TOOL_REBOOT,
- TOOL_POWEROFF) = range(10)
+(TOOL_INSTALL, TOOL_IMAGES, TOOL_DISKS, TOOL_EFI, TOOL_GRUB, TOOL_SMART, TOOL_JOURNAL, TOOL_CLEANUP, TOOL_NETWORK,
+ TOOL_REBOOT, TOOL_POWEROFF) = range(11)
+# Клавиши пунктов: верхний ряд клавиатуры слева направо, после десятого («0») - «-».
+TOOL_KEYS = "1234567890-"
 SEPARATED = (TOOL_EFI, TOOL_JOURNAL, TOOL_REBOOT)
 CLICK = 0x110000
 BACK_KEYS = (27, 8, 127, curses.KEY_BACKSPACE)
@@ -180,6 +184,18 @@ class Console:
     def line(self, row: int, text: str) -> None:
         self.put(row, 2, text, self.warn)
 
+    def read_key(self, read: Any = None) -> Any:
+        """Клавиша (read - get_wch для ввода текста). Пока консоль её ждёт, сервер может перезагрузить или
+        выключить компьютер (agent.leave): тогда нажатие уже не выполняется, экран показывает, что происходит."""
+        with agent.key_wait():
+            key = (read or self.screen.getch)()
+        if agent.departing():
+            self.header("Завершение Recovery")
+            self.line(2, agent.departure())
+            self.screen.refresh()
+            agent.stay.wait()
+        return key
+
     def header(self, title: str) -> None:
         self.frame()
         self.screen.erase()
@@ -232,12 +248,14 @@ class Console:
             self.put(3, 2, ip or error, self.accent)
         capacity = max(1, self.h - y - 4)
         offset = 0 if wide else max(0, index - capacity + 1)
+        # На низком экране пункты идут без промежутков между группами: иначе последний не поместится.
+        gaps = wide and y + len(TOOLS) + len(SEPARATED) <= self.h - 4
         for i, (name, _) in enumerate(TOOLS):
-            row = y + i - offset + (sum(i >= s for s in SEPARATED) if wide else 0)
+            row = y + i - offset + (sum(i >= s for s in SEPARATED) if gaps else 0)
             if row < y or row >= self.h - 4:
                 continue
             width = (split if wide else self.w) - 4
-            label = f" {(i + 1) % 10}   {name}"
+            label = f" {TOOL_KEYS[i]}   {name}"
             self.put(row, 2, label.ljust(width), self.title if i == index else 0, width)
             self.hit(row, 2, width, i)
         self.put(self.h - 4, 1, "─" * (self.w - 2), self.accent)
@@ -265,7 +283,7 @@ class Console:
             canvas.theme = THEMES[n]
             self.header(f"Тема {n + 1} из {len(THEMES)}   {canvas.theme.name}")
             self.dashboard(index, preview_theme=True)
-            key = self.screen.getch()
+            key = self.read_key()
             if key in BACK_KEYS:
                 canvas.theme = original
                 return
@@ -329,7 +347,7 @@ class Console:
                 self.put(top + 1 + i, 2, line, 0, width)
             self.put(self.h - 2, 2, "Компьютером управляет оператор. Локальные инструменты - F9.", self.warn)
             self.put(self.h - 1, 0, "  F4  Журнал целиком    F9  Обычный режим    F10  Перезагрузка".ljust(self.w), self.bar)
-            key = self.screen.getch()
+            key = self.read_key()
             if key in (curses.KEY_F4, 10, 13, curses.KEY_ENTER):
                 return 0
             if key == curses.KEY_F9:
@@ -396,7 +414,7 @@ class Console:
             else:
                 keys = "  F4  Журнал целиком"
             self.put(self.h - 1, 0, keys.ljust(self.w), self.bar)
-            key = self.screen.getch()
+            key = self.read_key()
             if key in (curses.KEY_F4, 10, 13, curses.KEY_ENTER):
                 return 0
             if key == curses.KEY_F9 and job.get("state") == "failed":
@@ -443,7 +461,7 @@ class Console:
                          self.bright)
             self.put(self.h - 1, 0, "  ↑ ↓  Строка    PgUp / PgDn  Страница    Home / End    Esc/Backspace  Назад"
                      .ljust(self.w), self.bar)
-            key = self.screen.getch()
+            key = self.read_key()
             if key in BACK_KEYS or key in (10, 13, curses.KEY_ENTER, curses.KEY_F4):
                 return
             if key in (curses.KEY_UP, curses.KEY_DOWN):
@@ -488,7 +506,7 @@ class Console:
                 else:
                     self.put(start, 2, "Нет доступных записей. Нажмите Esc.", self.warn)
                 self.put(self.h - 1, 0, "  ↑ ↓  Выбор    Enter  Открыть    Esc/Backspace  Назад    PgUp / PgDn".ljust(self.w), self.bar)
-            key = self.screen.getch()
+            key = self.read_key()
             if key in BACK_KEYS and not main:
                 return -1
             if main and key == curses.KEY_F6 and hasattr(self.screen, "canvas"):
@@ -505,8 +523,8 @@ class Console:
                 if main:
                     self.selection = index
                 return index
-            if main and ord("0") <= key <= ord("9") and (key - ord("1")) % 10 < len(options):
-                index = (key - ord("1")) % 10
+            if main and 0 < key < 128 and chr(key) in TOOL_KEYS[:len(options)]:
+                index = TOOL_KEYS.index(chr(key))
             if options and key in (curses.KEY_UP, curses.KEY_DOWN):
                 index = (index + (1 if key == curses.KEY_DOWN else -1)) % len(options)
             if options and key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
@@ -536,7 +554,7 @@ class Console:
             count = sum(marks)
             self.put(self.h - 2, 2, error or f"Отмечено {count} из {len(options)}", self.warn if error else self.bright)
             self.put(self.h - 1, 0, "  Пробел  Отметить    Enter  Далее    Esc/Backspace  Назад".ljust(self.w), self.bar)
-            key = self.screen.getch()
+            key = self.read_key()
             if CLICK <= key < CLICK + len(options):
                 index, key = key - CLICK, 32
             if key in BACK_KEYS:
@@ -599,7 +617,7 @@ class Console:
                 note = total(marked) if total else f"Отмечено: {len(marked)}"
             self.put(self.h - 2, 2, note, self.warn if error or note.startswith("Недоступно") else self.bright)
             self.put(self.h - 1, 0, "  Пробел  Отметить    Enter  Далее    Esc/Backspace  Назад".ljust(self.w), self.bar)
-            key = self.screen.getch()
+            key = self.read_key()
             if CLICK <= key < CLICK + len(rows):
                 index, key = key - CLICK, 32
                 g, i = rows[index]
@@ -669,7 +687,7 @@ class Console:
                 self.hit(self.h - 3, x, len(label), i)
                 x += len(label) + 3
             self.put(self.h - 1, 0, "  ← →  Кнопка    Enter  Выбрать    Esc/Backspace  Назад".ljust(self.w), self.bar)
-            key = self.screen.getch()
+            key = self.read_key()
             if CLICK <= key < CLICK + len(buttons):
                 return key - CLICK
             if key in BACK_KEYS:
@@ -702,7 +720,7 @@ class Console:
             self.put(row + 2, 2, (shown[-width:] + "_").ljust(width + 1), self.title)
             self.put(row + 4, 2, error, self.warn)
             self.put(self.h - 1, 0, "  Enter  Продолжить    Esc  Отмена    Ctrl+U  Очистить".ljust(self.w), self.bar)
-            key = self.screen.get_wch()
+            key = self.read_key(self.screen.get_wch)
             if key == "\x1b":
                 raise Back
             if key in ("\n", "\r", curses.KEY_ENTER):

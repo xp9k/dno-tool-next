@@ -15,6 +15,7 @@
 - agent_enter - режим обслуживания (agent.py): проверка хоста, образ агента, вход (kexec или пункт
   GRUB), ожидание агента, затем анализ; дальше все действия с хостом идут через агент;
 - agent_leave - из агента в систему, ожидание системы, уборка следов входа, затем анализ;
+- agent_poweroff - выключение хоста, который сейчас в DNO Recovery: сеанс заканчивается сразу;
 - install_inspect - анализ разметки и проверка хоста для установки системы с образа ISO (сеть, GRUB);
 - install - установка системы (core/hosts/install): свежий анализ, раздел для образа (новый в свободном
   месте или перезаписываемый), образ ISO потоком с компьютера ядра со сверкой SHA-256, ядро и initrd
@@ -38,7 +39,8 @@
 - partitions.note {text} - итог этапа установки, сразу по его завершении (те же строки - в notes итога);
 - partitions.finished {action, ok, error, done, notes, stale, vnc?} - итог (последним).
 Без client_id и run_id: partitions.agent {iid, state, phase, method, address, since, error, note, manual, boot,
-activity, leaving, job, matched} - состояние режима обслуживания и DNO Recovery хоста (agent.py);
+activity, leaving, job, matched, console_screen, poweroff} - состояние режима обслуживания и DNO Recovery хоста
+(agent.py);
 partitions.job {job, lines, replace?} - задание DNO Recovery и новые строки его журнала (jobs.py).
 """
 
@@ -79,7 +81,7 @@ from core.hosts.partitions.jobs import ACTIVE as JOB_ACTIVE
 log = logging.getLogger(__name__)
 
 ACTIONS = ("inspect", "apply", "mount", "unmount", "efi_inspect", "efi_apply", "agent_enter", "agent_leave",
-           "install_inspect", "install", "install_cleanup", "recovery_status", "recovery_install",
+           "agent_poweroff", "install_inspect", "install", "install_cleanup", "recovery_status", "recovery_install",
            "recovery_remove", "recovery_rollback", "recovery_pair", "recovery_connect", "recovery_iso",
            "recovery_job")
 # Действия только для чтения: не занимают хост и прерываются вместе с окном.
@@ -116,13 +118,17 @@ LABELS = {**{a: "DNO Recovery" for a in ACTIONS if a.startswith("recovery_")},
           "inspect": "Анализ разметки", "apply": "Применение операций", "mount": "Подключение раздела",
           "unmount": "Отключение раздела", "efi_inspect": "Чтение записей загрузки EFI",
           "efi_apply": "Изменение записей загрузки EFI", "agent_enter": "Вход в режим обслуживания",
-          "agent_leave": "Возврат в систему", "install_inspect": "Проверка хоста для установки",
+          "agent_leave": "Возврат в систему", "agent_poweroff": "Выключение хоста",
+          "install_inspect": "Проверка хоста для установки",
           "install": "Установка системы", "install_cleanup": "Уборка пункта установщика",
           "recovery_job": "Задание DNO Recovery"}
 OLD_RECOVERY = ("DNO Recovery на хосте старой сборки и не умеет очистку: обновите его «Массовой установкой» или "
                 "загрузите на хосте систему")
-# Чтение на хосте: доступно и у Recovery, загруженного вручную (его ведёт консоль хоста).
-MANUAL_ALLOWED = ("inspect", "efi_inspect", "recovery_status")
+OLD_POWEROFF = ("DNO Recovery на хосте старой сборки и не умеет выключение по команде: обновите его «Массовой "
+                "установкой» или выключите компьютер с консоли Recovery")
+# Чтение на хосте, перезагрузка и выключение: доступны и у Recovery, загруженного вручную (диски ведёт
+# консоль хоста).
+MANUAL_ALLOWED = ("inspect", "efi_inspect", "recovery_status", "agent_leave", "agent_poweroff")
 # Наблюдение за заданием: опрос Recovery (с), пока хост перезагружается или идёт задание.
 JOB_POLL = 5.0
 # Через столько секунд без ответа Recovery и системы проверка системы по SSH идёт реже.
@@ -744,6 +750,14 @@ class PartitionService:
         elif action == "agent_leave":
             if self.agents.get(iid) is None:
                 raise Invalid("Хост не в режиме обслуживания")
+        elif action == "agent_poweroff":
+            if body.get("confirm") is not True:
+                raise Invalid("Выключение хоста нужно подтвердить")
+            session = self.agents.get(iid)
+            if session is None or session.link is None:
+                raise Invalid("Выключение по команде - только для хоста в DNO Recovery")
+            if session.state == "ready" and not session.poweroff:
+                raise Invalid(OLD_POWEROFF)
         if action in ("install", "install_cleanup") and (session := self.agents.get(iid)) is not None:
             # Установка через DNO Recovery идёт и из уже открытого сеанса Recovery.
             recovery = action == "install" and body.get("via") == "recovery"
@@ -964,6 +978,8 @@ class PartitionService:
                 self._agent_enter(run, connection, result)
             elif run.action == "agent_leave":
                 self._agent_leave(run, connection, result)
+            elif run.action == "agent_poweroff":
+                self._agent_poweroff(run, connection)
             elif run.action == "inspect":
                 self._inspect(run, connection)
             elif run.action == "apply":
@@ -1467,7 +1483,8 @@ class PartitionService:
         """Что Recovery сообщил о себе в agent-status: вид загрузки, занятие, уход, задание."""
         fields: dict[str, Any] = {"activity": str(status.get("activity") or "")[:32],
                                   "leaving": str(status.get("leaving") or "")[:16],
-                                  "console_screen": status.get("console_screen") is True}
+                                  "console_screen": status.get("console_screen") is True,
+                                  "poweroff": status.get("poweroff") is True}
         mode = status.get("mode")
         if mode in ("manual", "operator", "job"):
             fields["boot"] = mode
@@ -2304,6 +2321,10 @@ class PartitionService:
             self.agents.update(session, state="ready", phase="Не удалось подтвердить перезагрузку")
             raise
         connection.close()
+        if run.iid.startswith(MANUAL_PREFIX):
+            # Хоста нет в списке: входа по SSH нет, ждать систему негде.
+            self.agents.drop(session, phase="Хост перезагружается", note="Хост перезагружается")
+            return
         fresh = self._wait_host(run, session, agent=False)
         if fresh is None:
             message = "Хост не вернулся в систему за %d мин" % (AGENT_WINDOW // 60)
@@ -2311,6 +2332,21 @@ class PartitionService:
             raise RemoteError(message)
         self._agent_gone(session, fresh, "")
         self._inspect(run, fresh, "Анализ разметки")
+
+    def _agent_poweroff(self, run: _Run, connection: CloneConnection) -> None:
+        """Выключение хоста в DNO Recovery. Ждать после ответа нечего: сеанс заканчивается."""
+        session = self.agents.get(run.iid)
+        if session is None:
+            raise RemoteError("Сеанс DNO Recovery закончился")
+        self._state(run, "rebooting", "Выключение хоста")
+        self.agents.update(session, state="leaving", leaving="poweroff", phase="Выключение хоста")
+        try:
+            connection.run_script(["agent-poweroff"], timeout=60)
+        except RemoteError:
+            self.agents.update(session, state="ready", leaving="", phase="Не удалось подтвердить выключение")
+            raise
+        connection.close()
+        self.agents.drop(session, phase="Хост выключается", note="Хост выключается")
 
     def _wait_host(self, run: _Run, session: AgentSession, agent: bool) -> CloneConnection | None:
         """Ждать агента операции (agent) или систему после него; соединение или None (не дождались).
@@ -2322,6 +2358,10 @@ class PartitionService:
         # по MAC (таблица ARP ядра), а запись хоста получает новый адрес.
         listed = run.device
         while time.monotonic() < deadline:
+            current = self.agents.get(run.iid)
+            if not agent and current is not None and current is not session:
+                raise RemoteError("Хост снова загрузился в DNO Recovery, а не в систему: проверьте порядок "
+                                  "загрузки UEFI")
             connection = None
             answered = False
             try:

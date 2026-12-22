@@ -377,8 +377,7 @@ void RecoveryLogsDialog::showItem(QTreeWidgetItem *item)
                           QStringLiteral("Создана: %1").arg(copyTime(str(copy, "time")))};
         if (!str(copy, "name").isEmpty())
             lines << QStringLiteral("Система: %1").arg(str(copy, "name"));
-        lines << QString() << QStringLiteral("Вернуть их: консоль DNO Recovery на хосте, «Загрузка UEFI», "
-                                             "«Меню GRUB установленной системы».");
+        lines << QString() << QStringLiteral("Вернуть их: консоль DNO Recovery на хосте, пункт «Меню GRUB».");
         m_text->setPlainText(lines.join(QLatin1Char('\n')));
         return;
     }

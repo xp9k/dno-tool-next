@@ -15,7 +15,9 @@
 // конце разметка читается заново. «Сохранить в образ» сохраняет выбранный раздел или диск целиком.
 // «Режим обслуживания» перезапускает хост в среду из памяти (агент ядра, action agent_enter): диски там
 // не подключены, поэтому доступны все действия; плашка над панелью показывает режим и возвращает хост
-// в систему (agent_leave). Состояние режима - событие partitions.agent и GET /partitions/agents.
+// в систему (agent_leave) или выключает его (agent_poweroff, только DNO Recovery). Обе кнопки работают при любом
+// виде загрузки Recovery: диски ручного Recovery ведёт консоль хоста, питание - и программа. Состояние
+// режима - событие partitions.agent и GET /partitions/agents.
 // Поле «Выполнить» выбирает, где выполнить очередь: на работающей системе или заданием DNO Recovery
 // (action recovery_job: хост перезагружается в Recovery, выполняет очередь без связи с окном и
 // возвращается в систему; проверка очереди - preview с mode=recovery). Ход и итог задания - события
@@ -159,6 +161,7 @@ public:
     RecoveryLogsDialog *openRecoveryLogs();
     QAction *recoveryLogsAction() const { return m_logsAction; }
     QPushButton *agentLeaveButton() const { return m_agentLeave; }
+    QPushButton *agentPoweroffButton() const { return m_agentPoweroff; }
     QAction *screenAction() const { return m_screenAction; }
 
 signals:
@@ -207,6 +210,9 @@ private:
     void runRecovery(QAction *item);
     bool recoveryReady() const;
     void leaveAgent();
+    void poweroffAgent();
+    // Запуск agent_enter, agent_leave или agent_poweroff выбранного хоста.
+    void postAgent(QJsonObject body, const QString &status);
     void updateAgentBar();
     void loadJobs();
     void startRecoveryCheck();
@@ -267,6 +273,7 @@ private:
     QWidget *m_agentBar = nullptr;
     QLabel *m_agentText = nullptr;
     QPushButton *m_agentLeave = nullptr;
+    QPushButton *m_agentPoweroff = nullptr;
     QComboBox *m_mode = nullptr;
     QAction *m_logsAction = nullptr;
     QHash<QString, QJsonObject> m_jobs;

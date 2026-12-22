@@ -105,6 +105,19 @@ void collectNames(const QJsonArray &nodes, QHash<QString, QString> &names)
 
 const QString windowTitleText = QStringLiteral("Редактор разделов");
 
+// Дополнение вопроса о перезагрузке и выключении, когда с Recovery работают за самим компьютером: он загружен
+// вручную или его консоль переведена в обычный режим.
+QString consoleWarning(const QJsonObject &agent)
+{
+    const QString activity = str(agent, "activity");
+    if (!agent.value(QStringLiteral("manual")).toBool()
+        && (activity.isEmpty() || activity == QLatin1String("operator") || activity == QLatin1String("job")))
+        return {};
+    const QString text = recoverystate::activityText(activity);
+    return QStringLiteral("\n\nС DNO Recovery могут работать за самим компьютером%1. Несохранённые изменения там пропадут.")
+        .arg(text.isEmpty() ? QString() : QStringLiteral(" (сейчас там: %1)").arg(text));
+}
+
 // Окно размера и места раздела: свободно перед, размер, свободно после (МиБ); для нового раздела -
 // ещё ФС, метка, имя и тип.
 class PartitionSizeDialog : public QDialog
@@ -419,7 +432,8 @@ QWidget *PartitionEditorDialog::buildRight()
     m_refreshButton->setAutoRaise(true);
     m_refreshButton->setIconSize(QSize(16, 16));
     head->addWidget(m_refreshButton);
-    // «Экран хоста» - там же: на порту VNC хоста отвечает то, что сейчас на нём.
+    // «Экран хоста» - у правого края, над кнопками плашки Recovery: кнопка с подписью видна в любом состоянии
+    // хоста. На порту VNC хоста отвечает то, что сейчас на нём.
     m_screenAction = new QAction(icons::icon(QStringLiteral("menu_vnc")), QStringLiteral("Экран хоста"), this);
     m_screenAction->setProperty("dnoIconKey", QStringLiteral("menu_vnc"));
     m_screenAction->setToolTip(QStringLiteral("Экран хоста по VNC через ядро: система, консоль DNO Recovery "
@@ -428,10 +442,8 @@ QWidget *PartitionEditorDialog::buildRight()
     auto *screenButton = new QToolButton;
     screenButton->setObjectName(QStringLiteral("hostScreen"));
     screenButton->setDefaultAction(m_screenAction);
-    screenButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    screenButton->setAutoRaise(true);
+    screenButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     screenButton->setIconSize(QSize(16, 16));
-    head->addWidget(screenButton);
     head->addStretch(1);
     m_progress = new QProgressBar;
     m_progress->setRange(0, 0);
@@ -439,6 +451,7 @@ QWidget *PartitionEditorDialog::buildRight()
     m_progress->setTextVisible(false);
     m_progress->hide();
     head->addWidget(m_progress);
+    head->addWidget(screenButton);
     layout->addLayout(head);
 
     // Панель как у главного окна (значки 32x32, только значки: подписи - в подсказках).
@@ -555,7 +568,7 @@ QWidget *PartitionEditorDialog::buildRight()
     m_toolbar->addAction(makeAction(AgentAction, QStringLiteral("Режим обслуживания…"), "info_memory",
                                     QStringLiteral("Собрать временную среду на хосте и загрузить её через GRUB или kexec. "
                                                    "Установка DNO Recovery не требуется.")));
-    // Плашка режима обслуживания: хост работает из памяти, кнопка возвращает его в систему.
+    // Плашка режима обслуживания: хост работает из памяти, кнопки возвращают его в систему и выключают (Recovery).
     m_agentBar = new QFrame;
     static_cast<QFrame *>(m_agentBar)->setFrameShape(QFrame::StyledPanel);
     auto *agentLayout = new QHBoxLayout(m_agentBar);
@@ -567,6 +580,9 @@ QWidget *PartitionEditorDialog::buildRight()
     m_agentLeave = new QPushButton(QStringLiteral("Вернуться в систему"));
     agentLayout->addWidget(m_agentLeave);
     connect(m_agentLeave, &QPushButton::clicked, this, &PartitionEditorDialog::leaveAgent);
+    m_agentPoweroff = new QPushButton(QStringLiteral("Выключить"));
+    agentLayout->addWidget(m_agentPoweroff);
+    connect(m_agentPoweroff, &QPushButton::clicked, this, &PartitionEditorDialog::poweroffAgent);
     m_agentBar->hide();
     layout->addWidget(m_agentBar);
     layout->addWidget(m_toolbar);
@@ -2233,10 +2249,12 @@ void PartitionEditorDialog::onFinished(const QJsonObject &data)
         rebuild();
         return;
     }
-    if (action == QLatin1String("agent_enter") || action == QLatin1String("agent_leave")) {
+    if (action.startsWith(QLatin1String("agent_"))) {
         const bool enter = action == QLatin1String("agent_enter");
+        const bool poweroff = action == QLatin1String("agent_poweroff");
         m_status->setText(ok ? (enter ? QStringLiteral("Хост в режиме обслуживания: диски не подключены")
-                                      : QStringLiteral("Хост вернулся в систему"))
+                                : poweroff ? QStringLiteral("Хост выключается")
+                                           : QStringLiteral("Хост вернулся в систему"))
                              : QStringLiteral("Ошибка: %1").arg(error));
         appendLog(m_status->text());
         rebuild();
@@ -2317,8 +2335,9 @@ void PartitionEditorDialog::applyAgent(const QJsonObject &data)
             if (!text.isEmpty() && !(ownEntry && state == QLatin1String("failed")))
                 appendLog(text);
             // Хост вернулся в систему после задания DNO Recovery: разметка читается заново.
-            // В окне Recovery хост, вернувшийся в систему, снова читается по SSH.
-            if ((afterJob || m_recoveryOnly) && state == QLatin1String("off") && m_ops.isEmpty() && !isRunning()
+            // В окне Recovery хост, вернувшийся в систему, снова читается по SSH (выключенный - нет).
+            if ((afterJob || m_recoveryOnly) && state == QLatin1String("off")
+                && str(data, "leaving") != QLatin1String("poweroff") && m_ops.isEmpty() && !isRunning()
                 && m_hosts->singleCheckedIid() == iid)
                 startInspect();
         }
@@ -2366,6 +2385,7 @@ void PartitionEditorDialog::updateAgentBar()
                           || (recoverystate::jobProblem(jobState) && !job.value(QStringLiteral("acknowledged")).toBool());
     m_agentBar->setVisible(!agent.isEmpty() || jobShown);
     m_agentLeave->setVisible(!agent.isEmpty());
+    m_agentPoweroff->setVisible(str(agent, "method") == QLatin1String("recovery"));
     if (agent.isEmpty()) {
         m_agentText->setText(jobShown ? recoverystate::stateText({}, job) : QString());
         return;
@@ -2389,6 +2409,8 @@ void PartitionEditorDialog::updateAgentBar()
                               "восстановления связи.");
         if (recoverystate::jobActive(str(agent.value(QStringLiteral("job")).toObject(), "state")))
             text += QStringLiteral(" Задание выполняется на хосте и без связи.");
+    } else if (state == QLatin1String("leaving") && str(agent, "leaving") == QLatin1String("poweroff")) {
+        text = QStringLiteral("Хост выключается…");
     } else if (state == QLatin1String("leaving") && recoveryMethod) {
         text = QStringLiteral("Хост возвращается в систему… Если он остался в DNO Recovery или загружен в него снова, "
                               "подключитесь заново: «Подключиться по IP».");
@@ -2403,9 +2425,21 @@ void PartitionEditorDialog::updateAgentBar()
     // Пока Recovery выполняет задание, вернуть хост нельзя: задание вернёт его само.
     const bool jobRunning = str(agent, "boot") == QLatin1String("job")
                             && recoverystate::jobActive(str(agent.value(QStringLiteral("job")).toObject(), "state"));
-    m_agentLeave->setEnabled(state == QLatin1String("ready") && !isRunning() && !jobRunning);
-    m_agentLeave->setToolTip(jobRunning ? QStringLiteral("Recovery выполняет задание и вернёт хост в систему сам")
-                                        : QString());
+    const bool ready = state == QLatin1String("ready") && !isRunning() && !jobRunning;
+    const bool canPoweroff = agent.value(QStringLiteral("poweroff")).toBool();
+    const QString reason = jobRunning ? QStringLiteral("Recovery выполняет задание и вернёт хост в систему сам")
+                           : state == recovery::waiting
+                               ? QStringLiteral("Нет связи с Recovery. Прежняя сборка Recovery не отвечает, пока на консоли "
+                                                "хоста открыт инструмент: закройте его или обновите Recovery")
+                               : QString();
+    m_agentLeave->setEnabled(ready);
+    m_agentLeave->setToolTip(!reason.isEmpty() ? reason : QStringLiteral("Перезагрузить хост в установленную систему"));
+    m_agentPoweroff->setEnabled(ready && canPoweroff);
+    m_agentPoweroff->setToolTip(!reason.isEmpty() ? reason
+                                : canPoweroff || state != QLatin1String("ready")
+                                    ? QStringLiteral("Выключить компьютер, на котором работает DNO Recovery")
+                                    : QStringLiteral("DNO Recovery на хосте старой сборки и не умеет выключение по команде: "
+                                                     "обновите его «Массовой установкой»"));
 }
 
 // --- Задания DNO Recovery ----------------------------------------------------------------------
@@ -2616,20 +2650,37 @@ void PartitionEditorDialog::leaveAgent()
         QMessageBox::information(this, windowTitleText, QStringLiteral("Сначала примените или очистите очередь."));
         return;
     }
+    const QString warning = consoleWarning(m_agents.value(m_iid));
     if (QMessageBox::question(this, windowTitleText,
-                              QStringLiteral("Перезагрузить хост %1 в систему?").arg(m_names.value(m_iid, m_iid)),
-                              QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes)
+                              QStringLiteral("Перезагрузить хост %1 в систему?").arg(m_names.value(m_iid, m_iid)) + warning,
+                              QMessageBox::Yes | QMessageBox::No, warning.isEmpty() ? QMessageBox::Yes : QMessageBox::No)
         == QMessageBox::Yes)
         startAgent(true);
+}
+
+void PartitionEditorDialog::poweroffAgent()
+{
+    if (m_iid.isEmpty() || isRunning() || m_agents.value(m_iid).isEmpty())
+        return;
+    if (!m_ops.isEmpty()) {
+        QMessageBox::information(this, windowTitleText, QStringLiteral("Сначала примените или очистите очередь."));
+        return;
+    }
+    if (QMessageBox::question(this, windowTitleText,
+                              QStringLiteral("Выключить хост %1? Включить его снова можно кнопкой на компьютере или по сети (WoL).")
+                                      .arg(m_names.value(m_iid, m_iid)) + consoleWarning(m_agents.value(m_iid)),
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        != QMessageBox::Yes)
+        return;
+    postAgent({{QStringLiteral("action"), QStringLiteral("agent_poweroff")}, {QStringLiteral("confirm"), true}},
+              QStringLiteral("Выключение хоста…"));
 }
 
 bool PartitionEditorDialog::startAgent(bool leave, const QString &method, bool installKexec)
 {
     if (m_iid.isEmpty() || isRunning())
         return false;
-    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
-    const QString action = leave ? QStringLiteral("agent_leave") : QStringLiteral("agent_enter");
-    QJsonObject body{{QStringLiteral("run_id"), runId}, {QStringLiteral("action"), action}, {QStringLiteral("iid"), m_iid}};
+    QJsonObject body{{QStringLiteral("action"), leave ? QStringLiteral("agent_leave") : QStringLiteral("agent_enter")}};
     if (!leave) {
         body.insert(QStringLiteral("confirm"), true);
         if (!method.isEmpty())
@@ -2637,11 +2688,20 @@ bool PartitionEditorDialog::startAgent(bool leave, const QString &method, bool i
         if (installKexec)
             body.insert(QStringLiteral("install_kexec"), true);
     }
+    postAgent(body, leave ? QStringLiteral("Возврат в систему…")
+                    : method == QLatin1String("recovery") ? QStringLiteral("Подключение по SSH для перезагрузки в Recovery…")
+                                                          : QStringLiteral("Вход в режим обслуживания…"));
+    return true;
+}
+
+void PartitionEditorDialog::postAgent(QJsonObject body, const QString &status)
+{
+    const QString runId = QUuid::createUuid().toString(QUuid::Id128);
+    body.insert(QStringLiteral("run_id"), runId);
+    body.insert(QStringLiteral("iid"), m_iid);
     m_runBody = body;
-    setRunning(runId, action);
-    m_status->setText(leave ? QStringLiteral("Возврат в систему…")
-                      : method == QLatin1String("recovery") ? QStringLiteral("Подключение по SSH для перезагрузки в Recovery…")
-                                                            : QStringLiteral("Вход в режим обслуживания…"));
+    setRunning(runId, str(body, "action"));
+    m_status->setText(status);
     m_tabs->setCurrentWidget(m_log);
     appendLog(m_status->text());
     m_connection->request("POST", QStringLiteral("/partitions/runs"), body, {}, this, [this, runId](const ApiResult &result) {
@@ -2650,8 +2710,9 @@ bool PartitionEditorDialog::startAgent(bool leave, const QString &method, bool i
         setRunning({}, {});
         m_status->setText(QStringLiteral("Не запущено: %1").arg(result.message));
         appendLog(m_status->text());
+        // Перезагрузка, выключение и вход - действия по кнопке: отказ не должен потеряться в строке состояния.
+        QMessageBox::warning(this, windowTitleText, result.message);
     });
-    return true;
 }
 
 // --- Закрытие ----------------------------------------------------------------------------------

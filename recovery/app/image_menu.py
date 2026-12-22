@@ -270,7 +270,7 @@ class ImageMenu(Console):
         pressed = []
 
         def cancel() -> bool:
-            if self.screen.getch() in BACK_KEYS:
+            if self.read_key() in BACK_KEYS:
                 pressed.append(True)
             return bool(pressed)
 
@@ -378,7 +378,7 @@ class ImageMenu(Console):
                 self.put(row, 2, line, 0, self.w - 4)
             self.put(self.h - 1, 0, "  Esc  В меню (установка продолжится)".ljust(self.w), self.bar)
             self.screen.refresh()
-            if self.screen.getch() in BACK_KEYS:
+            if self.read_key() in BACK_KEYS:
                 return
             if identifier:
                 try:
@@ -951,7 +951,7 @@ class ImageMenu(Console):
             self.put(self.h - 1, 0, "  Esc  В меню (операция продолжится, вернуться - «Образы и копирование»)"
                      .ljust(self.w), self.bar)
             self.screen.refresh()
-            if self.screen.getch() in BACK_KEYS:
+            if self.read_key() in BACK_KEYS:
                 return
         self.job = None
         notes = [f"Внимание: {w}" for w in result.get("warnings") or []]

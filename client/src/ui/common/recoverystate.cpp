@@ -53,6 +53,8 @@ QString activityText(const QString &activity, const QString &leaving)
         return QStringLiteral("работа с дисками");
     if (activity == QLatin1String("efi"))
         return QStringLiteral("загрузка EFI");
+    if (activity == QLatin1String("grub"))
+        return QStringLiteral("меню GRUB");
     if (activity == QLatin1String("smart"))
         return QStringLiteral("проверка дисков (SMART)");
     if (activity == QLatin1String("network"))
@@ -186,7 +188,8 @@ QString stateText(const QJsonObject &agent, const QJsonObject &job)
         if (state == QLatin1String("waiting"))
             parts << QStringLiteral("нет связи, Recovery подключится сам");
         else if (state == QLatin1String("leaving"))
-            parts << QStringLiteral("возврат в систему");
+            parts << (str(agent, "leaving") == QLatin1String("poweroff") ? QStringLiteral("выключается")
+                                                                          : QStringLiteral("возврат в систему"));
         else if (state != QLatin1String("ready"))
             parts << (str(agent, "phase").isEmpty() ? QStringLiteral("переход в Recovery") : str(agent, "phase"));
         else {
