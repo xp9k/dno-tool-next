@@ -1239,6 +1239,29 @@ void DeviceTreeView::rememberSections(bool withLocal)
             m_expandedSections.insert(node);
         else
             m_expandedSections.remove(node);
+        if (!isRemoteItem(child))
+            continue;
+        // Папки, которых сейчас нет в дереве ноды, остаются запомненными: при переподключении
+        // дерево ноды ненадолго бывает пустым.
+        walkNodeFolders(child, [this](QStandardItem *folder, const QString &key) {
+            if (isExpanded(folder->index()))
+                m_expandedNodeFolders.insert(key);
+            else
+                m_expandedNodeFolders.remove(key);
+        });
+    }
+}
+
+void DeviceTreeView::walkNodeFolders(QStandardItem *parent,
+                                     const std::function<void(QStandardItem *, const QString &)> &visit) const
+{
+    for (int row = 0; row < parent->rowCount(); ++row) {
+        QStandardItem *folder = parent->child(row);
+        if (!isFolder(folder))
+            continue;
+        const QStringList key = QStringList{folder->data(NodeRole).toString()} + pathOf(folder);
+        visit(folder, key.join(QLatin1Char('/')));
+        walkNodeFolders(folder, visit);
     }
 }
 
@@ -1326,11 +1349,40 @@ void DeviceTreeView::rebuildSections(const QSet<QString> &checkedIids)
         appendRemote(item, section.iid, section.tree, checkedIids);
         if (m_expandedSections.contains(section.iid))
             setExpanded(item->index(), true);
+        walkNodeFolders(item, [this](QStandardItem *folder, const QString &key) {
+            if (m_expandedNodeFolders.contains(key))
+                setExpanded(folder->index(), true);
+        });
     }
 }
 
-void DeviceTreeView::setNodeSections(const QList<NodeSection> &sections)
+bool DeviceTreeView::setNodeSections(const QList<NodeSection> &sections)
 {
+    // События нод приходят и без смены деревьев (связь, настройки): строки тогда не создаются
+    // заново, меняется только значок доступности.
+    const bool sameRows = std::equal(sections.cbegin(), sections.cend(), m_sections.cbegin(), m_sections.cend(),
+                                     [](const NodeSection &a, const NodeSection &b) {
+                                         return a.iid == b.iid && a.name == b.name && a.tree == b.tree;
+                                     });
+    if (sameRows) {
+        QHash<QString, bool> changed;
+        for (qsizetype i = 0; i < sections.size(); ++i) {
+            if (sections.at(i).online != m_sections.at(i).online)
+                changed.insert(sections.at(i).iid, sections.at(i).online);
+        }
+        m_sections = sections;
+        const bool wasCascading = m_cascading;
+        m_cascading = true;
+        QStandardItem *root = m_model->invisibleRootItem();
+        for (int row = 0; row < root->rowCount(); ++row) {
+            QStandardItem *child = root->child(row);
+            const auto online = changed.constFind(child->data(NodeRole).toString());
+            if (isSection(child) && online != changed.constEnd())
+                child->setIcon(icons::icon(*online ? QStringLiteral("node_online") : QStringLiteral("node_offline")));
+        }
+        m_cascading = wasCascading;
+        return false;
+    }
     QSet<QString> checked;
     for (const CheckedHost &host : checkedHosts())
         checked.insert(host.iid);
@@ -1345,6 +1397,7 @@ void DeviceTreeView::setNodeSections(const QList<NodeSection> &sections)
         after.insert(host.iid);
     if (after != before)
         emit checkedChanged();
+    return true;
 }
 
 void DeviceTreeView::setShowNodes(bool show)

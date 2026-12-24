@@ -134,7 +134,8 @@ public:
     // следом секции удалённых нод. Всё, что пишет hosts.json, работает от localRoot().
     void setShowNodes(bool show);
     bool showNodes() const { return m_showNodes; }
-    void setNodeSections(const QList<NodeSection> &sections);
+    // true - строки секций созданы заново (отбор applyFilter нужно применить ещё раз).
+    bool setNodeSections(const QList<NodeSection> &sections);
     // Корень локальных хостов: секция «Эта машина» или корень модели.
     QStandardItem *localRoot() const;
     // Элемент принадлежит удалённой ноде (секция, её папка или хост).
@@ -186,6 +187,9 @@ private:
     void nodeContextMenu(QStandardItem *item, const QPoint &globalPos);
     void setSubtreeChecked(QStandardItem *parent, bool checked);
     void rememberSections(bool withLocal);
+    // Папки ноды внутри элемента на всех уровнях и их ключи для m_expandedNodeFolders.
+    void walkNodeFolders(QStandardItem *parent,
+                         const std::function<void(QStandardItem *, const QString &)> &visit) const;
 
     QStandardItemModel *m_model;
     QHash<QString, bool> m_statuses;
@@ -207,6 +211,8 @@ private:
     QList<NodeSection> m_sections;
     // Секции, раскрытые пользователем (iid ноды, «local» - «Эта машина»); новые - свёрнуты.
     QSet<QString> m_expandedSections;
+    // Раскрытые папки нод: «iid ноды/путь папки».
+    QSet<QString> m_expandedNodeFolders;
 };
 
 } // namespace dno

@@ -2838,7 +2838,9 @@ void MainWindow::reloadNodeHosts()
             sections.append(section);
         }
         m_list->setReachableNodes(reachable);
-        m_tree->setNodeSections(sections);
+        // Новые строки секций показаны все: отбор применяется заново.
+        if (m_tree->setNodeSections(sections) && !m_filter->text().isEmpty())
+            m_tree->applyFilter(m_filter->text());
     });
 }
 
