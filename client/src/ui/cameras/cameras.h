@@ -87,6 +87,8 @@ public:
     void startRecordings(const QStringList &ids);
     void stopRecording(const QString &iid);
     void openSettings();
+    // Открыть поток выбранной камеры во внешнем плеере из настроек.
+    void viewCamera();
 
 signals:
     void loaded();
@@ -109,7 +111,6 @@ private:
     void showWallPopup(int index, const QPoint &pos);
     void showPopup(const QPoint &pos);
     void selectionPopup(const QPoint &pos);
-    void viewCamera();
     void openFolder();
     void startWallRecording();
     void stopSelected();
@@ -130,7 +131,7 @@ private:
     QJsonObject m_settings;
     QStringList m_order;                      // порядок камер из ядра
     QHash<QString, QJsonObject> m_records;    // iid -> запись состояния
-    QHash<QString, QString> m_urls;           // iid -> адрес RTSP для просмотра
+    QHash<QString, QString> m_urls;           // iid -> адрес потока для просмотра
     QHash<QString, QTreeWidgetItem *> m_itemMap;
     int m_urlGeneration = 0;
 

@@ -11,6 +11,8 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 RTSP_PORT = 554
+# Схемы адреса потока камеры и их порты по умолчанию; адрес без схемы - RTSP.
+STREAM_PORTS = {"rtsp": RTSP_PORT, "rtsps": RTSP_PORT, "http": 80, "https": 443, "rtmp": 1935}
 
 # Учётные данные камеры (или по умолчанию) не найдены среди учётных данных камер.
 CAMERA_CREDENTIALS_REQUIRED = (
@@ -32,12 +34,15 @@ def camera_credentials_notice(count: int) -> str:
 
 
 def parse_camera_endpoint(value: str) -> tuple[str, str, int, str]:
-    """Разобрать IP/имя, необязательные порт и путь либо RTSP URL без пароля."""
+    """Разобрать IP/имя, необязательные порт и путь (RTSP) либо URL потока без пароля.
+
+    Схемы - `STREAM_PORTS`: RTSP, HTTP (MJPEG, HLS) и RTMP.
+    """
     if not isinstance(value, str):
-        raise ValueError("Адрес RTSP должен быть строкой")  # noqa: TRY004 - единый тип ошибок валидации адреса
+        raise ValueError("Адрес потока должен быть строкой")  # noqa: TRY004 - единый тип ошибок валидации адреса
     value = value.strip()
     if not value or any(c.isspace() or ord(c) < 32 for c in value):
-        raise ValueError("Укажите адрес RTSP без пробелов и управляющих символов")
+        raise ValueError("Укажите адрес потока без пробелов и управляющих символов")
     try:
         address = ipaddress.ip_address(value)
     except ValueError:
@@ -49,14 +54,15 @@ def parse_camera_endpoint(value: str) -> tuple[str, str, int, str]:
         explicit_scheme = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value)
         parts = urlsplit(value if explicit_scheme else "rtsp://" + value)
         host = parts.hostname
-        port = RTSP_PORT if parts.port is None else parts.port
+        port = STREAM_PORTS.get(parts.scheme, 0) if parts.port is None else parts.port
     except ValueError:
-        raise ValueError("Некорректный адрес или порт RTSP") from None
+        raise ValueError("Некорректный адрес или порт потока") from None
     if (
-        parts.scheme not in ("rtsp", "rtsps") or not host
+        parts.scheme not in STREAM_PORTS or not host
         or not 1 <= port <= 65535 or parts.fragment
     ):
-        raise ValueError("Ожидается адрес RTSP, например 192.0.2.1:554/onvif1")
+        raise ValueError("Ожидается адрес потока: 192.0.2.1:554/onvif1 (RTSP) или URL rtsp://, http://, "
+                         "https://, rtmp://")
     if parts.username is not None or parts.password is not None:
         raise ValueError("Логин и пароль задаются в данных для входа камеры, отдельно от адреса")
     try:
@@ -118,7 +124,7 @@ def sanitize_token(value: str) -> str:
 
 def redact_camera_text(text: str, secrets: tuple[str, ...] = ()) -> str:
     """Удалить учётные данные из URL и диагностических сообщений."""
-    result = re.sub(r"(?i)(rtsps?://)[^\s]*@", r"\1***@", str(text))
+    result = re.sub(r"(?i)((?:rtsps?|https?|rtmp)://)[^\s]*@", r"\1***@", str(text))
     for secret in sorted((s for s in secrets if s), key=len, reverse=True):
         result = result.replace(secret, "***").replace(quote(secret, safe=""), "***")
     return result
@@ -280,7 +286,7 @@ class CameraModel:
 
     @property
     def rtsp_port(self) -> int:
-        """Фактический порт RTSP, включая нестандартный порт камеры."""
+        """Фактический порт потока, включая нестандартный порт камеры."""
         return parse_camera_endpoint(self.ip_address)[2]
 
     def _apply_mask(self, mask: str, dt: datetime.datetime) -> str:

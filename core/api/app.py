@@ -1050,7 +1050,7 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
 
     @app.get(f"{API_PREFIX}/cameras/{{iid}}/stream", dependencies=auth)
     def cameras_stream(iid: str) -> dict:
-        """Адрес RTSP с учётными данными для просмотра и внешнего плеера (только клиенту ядра)."""
+        """Адрес потока с учётными данными для просмотра и внешнего плеера (только клиенту ядра)."""
         camera = runtime.cameras.camera(iid)
         try:
             url = camera.rtsp_url
@@ -1230,7 +1230,13 @@ def create_app(runtime: "CoreRuntime", principal: Principal | None = None) -> Fa
             raise Invalid(f"Нужен заголовок {CLIENT_ID_HEADER}")
         if not runtime.has_stream(client_id):
             raise Conflict("Сначала откройте поток событий", store.revision)
-        return runtime.scanner.start(client_id, body.model_dump())
+        stream_login = None
+        if body.streams:
+            login, password, error = runtime.camera_store.resolver("")(body.stream_credential_iid)
+            if error:
+                raise Invalid(error)
+            stream_login = (login, password)
+        return runtime.scanner.start(client_id, body.model_dump(), stream_login)
 
     @app.post(f"{API_PREFIX}/scanner/scans/{{scan_id}}/cancel", dependencies=auth)
     def scanner_cancel(scan_id: str) -> dict:

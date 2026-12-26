@@ -5,6 +5,7 @@
 #include "ui/cameras/camerapreview.h"
 #include "ui/cameras/camerasettings.h"
 #include "ui/common/icons.h"
+#include "ui/common/mediaplayers.h"
 #include "ui/common/pending.h"
 
 #include <QButtonGroup>
@@ -21,10 +22,8 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
-#include <QProcess>
 #include <QPushButton>
 #include <QStackedWidget>
-#include <QStandardPaths>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
@@ -115,28 +114,6 @@ bool isRecordActive(const QJsonObject &record)
     return record.value(QStringLiteral("active")).toBool();
 }
 
-bool launchPlayer(const QString &player, const QString &url, const QString &caption)
-{
-    // Внешний плеер: системная ассоциация или программа из настроек (vlc, mpv, ffplay...).
-    const QString name = player.trimmed();
-    const QString lower = name.toLower();
-    if (lower.isEmpty() || lower == QStringLiteral("системный") || lower == QLatin1String("system")
-        || lower == QLatin1String("default"))
-        return sessionuser::openUrl(QUrl(url));
-    const QString exe = QFileInfo(name).isAbsolute() ? name : QStandardPaths::findExecutable(name);
-    if (exe.isEmpty() || !QFileInfo(exe).isExecutable())
-        return false;
-    const QString base = QFileInfo(exe).fileName().toLower();
-    QStringList args;
-    if (base.contains(QLatin1String("vlc")))
-        args = {url, QStringLiteral("--meta-title=%1").arg(caption)};
-    else if (base.contains(QLatin1String("mpv")))
-        args = {QStringLiteral("--title=%1").arg(caption), url};
-    else
-        args = {url};
-    return sessionuser::startDetached(exe, args);
-}
-
 } // namespace
 
 // --- Выбор камеры ------------------------------------------------------------------------
@@ -155,7 +132,7 @@ CameraSelectionDialog::CameraSelectionDialog(const QList<CameraInfo> &cameras, c
     m_filter->setAccessibleName(QStringLiteral("Фильтр камер"));
     layout->addWidget(m_filter);
     m_tree = new QTreeWidget(this);
-    m_tree->setHeaderLabels({QStringLiteral("Камера"), QStringLiteral("Адрес RTSP")});
+    m_tree->setHeaderLabels({QStringLiteral("Камера"), QStringLiteral("Адрес потока")});
     m_tree->setUniformRowHeights(true);
     m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
@@ -712,7 +689,7 @@ void CamerasDialog::syncPreview()
     }
     m_preview->setCameras(targets, m_settings.value(QStringLiteral("preview_transport")).toString(QStringLiteral("tcp")),
                           m_settings.value(QStringLiteral("preview_fps")).toInt(25));
-    // Адрес RTSP с учётными данными приходит от ядра по запросу и хранится только в памяти окна.
+    // Адрес потока с учётными данными приходит от ядра по запросу и хранится только в памяти окна.
     const int generation = m_urlGeneration;
     for (const QString &iid : std::as_const(missing)) {
         m_connection->get(QStringLiteral("/cameras/%1/stream").arg(iid), this, [this, iid, generation](const ApiResult &result) {
@@ -827,13 +804,25 @@ void CamerasDialog::viewCamera()
         QMessageBox::warning(this, QStringLiteral("Плеер"), credentialError);
         return;
     }
-    m_connection->get(QStringLiteral("/cameras/%1/stream").arg(ids.first()), this, [this](const ApiResult &result) {
-        const QJsonObject data = result.object();
-        if (!result.ok || !launchPlayer(cameraViewSettings().value(QStringLiteral("player")).toString(),
-                                        data.value(QStringLiteral("url")).toString(),
-                                        data.value(QStringLiteral("caption")).toString()))
+    // Плеер и параметры запуска - из настроек камер, вкладка «Просмотр».
+    const QJsonObject view = cameraViewSettings();
+    const MediaPlayer player = mediaplayers::resolve(view.value(QStringLiteral("player")).toString());
+    const QString pattern = view.value(QStringLiteral("player_args")).toString();
+    PlayerStream stream;
+    stream.address = r.value(QStringLiteral("address")).toString();
+    stream.cabinet = r.value(QStringLiteral("cabinet")).toString();
+    stream.camera = r.value(QStringLiteral("camera")).toString();
+    stream.transport = view.value(QStringLiteral("preview_transport")).toString();
+    m_connection->get(QStringLiteral("/cameras/%1/stream").arg(ids.first()), this,
+                      [this, player, pattern, stream](const ApiResult &result) {
+        PlayerStream target = stream;
+        target.url = result.object().value(QStringLiteral("url")).toString();
+        if (!result.ok)
+            QMessageBox::warning(this, QStringLiteral("Плеер"), result.message);
+        else if (!mediaplayers::open(player, pattern, target))
             QMessageBox::warning(this, QStringLiteral("Плеер"),
-                                 result.ok ? QStringLiteral("Не удалось открыть плеер. Проверьте путь в настройках") : result.message);
+                                 QStringLiteral("Не удалось открыть «%1». Проверьте плеер в настройках камер, вкладка «Просмотр».")
+                                     .arg(player.title));
     });
 }
 
@@ -937,7 +926,7 @@ void CamerasDialog::selectionPopup(const QPoint &pos)
     QMenu menu(this);
     menu.setToolTipsVisible(true);
     if (!item->data(0, GroupRole).toBool())
-        menu.addAction(icons::icon(QStringLiteral("menu_camera_view")), QStringLiteral("Посмотреть"), this,
+        menu.addAction(icons::icon(QStringLiteral("menu_camera_view")), QStringLiteral("Открыть во внешнем плеере"), this,
                        &CamerasDialog::viewCamera);
     menu.addAction(icons::icon(QStringLiteral("menu_camera_record")), QStringLiteral("Записать"), this,
                    [this] { startRecordings(selectedIds()); });

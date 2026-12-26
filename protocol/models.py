@@ -391,6 +391,9 @@ class ScanStart(StrictModel):
     ping_backend: str | None = None
     # Список пар [порт, включён] в порядке показа.
     ports: list[Any] | None = None
+    # Искать у найденных хостов видеопотоки; вход - учётные данные камер, пусто - без входа.
+    streams: bool = False
+    stream_credential_iid: str = Field(default="", max_length=64)
 
 
 class ScannerSettingsUpdate(StrictModel):

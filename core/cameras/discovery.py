@@ -6,6 +6,8 @@
 
 Отказ во входе останавливает перебор камеры сразу: камеры многих производителей
 блокируют учётную запись после нескольких неудачных входов подряд.
+
+Потоки HTTP и RTMP и поиск всех видов потоков хоста (сканер) - core/cameras/streams.py.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from base64 import b64encode
 from dataclasses import dataclass
 from typing import Callable
 
-from core.cameras.model import RTSP_PORT, parse_camera_endpoint
+from core.cameras.model import RTSP_PORT, STREAM_PORTS, parse_camera_endpoint
 
 # Запасной порт: часть камер и программных серверов RTSP слушает его вместо 554.
 ALT_RTSP_PORT = 8554
@@ -82,6 +84,14 @@ class DiscoveryResult:
     vendor: str = ""
     message: str = ""
     tried: int = 0
+    # Вид потока: RTSP, MJPEG, HLS, HTTP, RTMP.
+    kind: str = "RTSP"
+
+
+# Поиск по подсети не отдаёт пароль открытым текстом неизвестному хосту.
+PLAIN_LOGIN_REFUSED = (
+    "Камера принимает пароль только открытым текстом (Basic), при поиске по сети он не отправляется. "
+    "Добавьте камеру и нажмите «Найти потоки».")
 
 
 class RtspError(Exception):
@@ -118,10 +128,10 @@ def _explicit_port(address: str) -> bool:
 
 
 def display_address(scheme: str, host: str, port: int, path: str) -> str:
-    """Адрес для колонки «Адрес RTSP»: без схемы rtsp:// и без порта 554."""
+    """Адрес для колонки «Адрес потока»: без схемы rtsp:// и без порта схемы по умолчанию."""
     authority = f"[{host}]" if ":" in host else host
-    prefix = "rtsps://" if scheme == "rtsps" else ""
-    return f"{prefix}{authority}{'' if port == RTSP_PORT else f':{port}'}{path}"
+    prefix = "" if scheme == "rtsp" else f"{scheme}://"
+    return f"{prefix}{authority}{'' if port == STREAM_PORTS[scheme] else f':{port}'}{path}"
 
 
 def _challenge(value: str) -> tuple[str, dict[str, str]]:
@@ -286,12 +296,20 @@ class _Closed(Exception):
 
 
 def discover_stream(address: str, login: str, password: str, timeout: float,
-                    cancelled: Callable[[], bool] = lambda: False) -> DiscoveryResult:
-    """Найти путь потока камеры: сначала текущий адрес, затем известные пути."""
+                    cancelled: Callable[[], bool] = lambda: False, *, plain_login: bool = True) -> DiscoveryResult:
+    """Найти путь потока камеры: сначала текущий адрес, затем известные пути.
+
+    `plain_login` - можно ли отвечать на вход Basic (пароль открытым текстом): при поиске по
+    подсети хост ещё неизвестен, и пароль ему так не отправляется.
+    """
     try:
         scheme, host, port, path = parse_camera_endpoint(address)
     except ValueError as error:
         return DiscoveryResult(ERROR, message=str(error))
+    if scheme not in ("rtsp", "rtsps"):
+        from core.cameras.streams import discover_other
+
+        return discover_other(scheme, host, port, path, address, login, password, timeout, cancelled)
     secure = scheme == "rtsps"
     authority = f"[{host}]" if ":" in host else host
     candidates: list[StreamPath] = [StreamPath(vendor_of(path), path)]
@@ -304,14 +322,14 @@ def discover_stream(address: str, login: str, password: str, timeout: float,
     connection = RtspConnection(host, port, secure, timeout)
     try:
         return _search(connection, scheme, authority, host, port, path, ports, address, login, password,
-                       candidates, cancelled)
+                       candidates, cancelled, plain_login)
     finally:
         connection.close()
 
 
 def _search(connection: RtspConnection, scheme: str, authority: str, host: str, port: int, path: str,
             ports: list[int], address: str, login: str, password: str, candidates: list[StreamPath],
-            cancelled: Callable[[], bool]) -> DiscoveryResult:
+            cancelled: Callable[[], bool], plain_login: bool) -> DiscoveryResult:
     challenge: tuple[str, dict[str, str]] | None = None
     reordered = False
     failures = tried = last = index = 0
@@ -333,6 +351,8 @@ def _search(connection: RtspConnection, scheme: str, authority: str, host: str, 
                 if offered is None:
                     return DiscoveryResult(ERROR, tried=tried + 1,
                                            message="Камера предлагает неизвестный способ входа.")
+                if offered[0] == "basic" and not plain_login:
+                    return DiscoveryResult(AUTH, tried=tried + 1, message=PLAIN_LOGIN_REFUSED)
                 # Отказ после входа на том же соединении - неверный пароль; после переподключения число входа
                 # могло устареть, но больше трёх попыток на путь не делается.
                 if retried and (not connection.reconnected or attempts >= 3):

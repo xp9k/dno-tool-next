@@ -3,6 +3,7 @@
 
 #include "core/coreconnection.h"
 #include "ui/common/checkablecombo.h"
+#include "ui/common/credentialselector.h"
 #include "ui/settings/configwidgets.h"
 #include "ui/common/flowlayout.h"
 #include "ui/common/icons.h"
@@ -304,8 +305,8 @@ bool ScannerSortProxyModel::filterAcceptsRow(int row, const QModelIndex &parent)
         return false;
     }
     QStringList values;
-    for (const int column : {0, 1, 3})
-        values.append(model->index(row, column, parent).data().toString());
+    for (const int column : {0, 1, 3, 6})
+        values.append(model->index(row, column, parent).data().toString()); // колонки «Поток» (6) может не быть
     const QString kind = model->index(row, 4, parent).data().toString();
     return (searchText.isEmpty() || values.join(QLatin1Char(' ')).toCaseFolded().contains(searchText)) &&
            (deviceType.isEmpty() || kind == deviceType);
@@ -525,7 +526,10 @@ void IPScannerTree::addDevice(QStandardItem *folder, const ScanHostResult &resul
 
     deviceItem->setData(result.online ? QStringLiteral("online") : QStringLiteral("offline"), ScanStateRole);
     m_hosts.insert(result.host, deviceItem);
-    folder->appendRow({deviceItem, ipItem, portsItem, macItem, typeItem, stateItem});
+    QList<QStandardItem *> cells{deviceItem, ipItem, portsItem, macItem, typeItem, stateItem};
+    if (m_model->columnCount() > ColStream)
+        cells.append(makeCell(QString()));
+    folder->appendRow(cells);
     expand(m_proxy->mapFromSource(folder->index()));
     deviceItem->setIcon(icons::icon(result.icon));
 }
@@ -590,6 +594,66 @@ void IPScannerTree::updateDevice(QStandardItem *folder, const ScanHostResult &re
     existing->setData(device, DeviceRole);
 }
 
+void IPScannerTree::addStreamColumn()
+{
+    if (m_model->columnCount() > ColStream)
+        return;
+    m_model->setColumnCount(ColStream + 1);
+    m_model->setHorizontalHeaderItem(ColStream, new QStandardItem(QStringLiteral("Поток")));
+    setColumnWidth(ColState, 130);
+    setColumnWidth(ColStream, 260);
+}
+
+void IPScannerTree::setStream(const QString &host, const QJsonObject &stream, bool check)
+{
+    QStandardItem *item = m_hosts.value(host);
+    QStandardItem *cell = item ? item->parent()->child(item->row(), ColStream) : nullptr;
+    if (!cell)
+        return;
+    const QString status = stream.value(QStringLiteral("status")).toString();
+    const QString kind = stream.value(QStringLiteral("kind")).toString();
+    const QString address = stream.value(QStringLiteral("address")).toString();
+    // Порядок сортировки: найденные, затем те, кому нужны данные для входа или путь, в конце - без потоков.
+    int order = 4;
+    QString text;
+    if (status == QLatin1String("found")) {
+        order = 0;
+        text = QStringLiteral("%1 · %2").arg(kind, address);
+        if (stream.value(QStringLiteral("known")).toBool())
+            text += QStringLiteral(" (уже в списке)");
+    } else if (status == QLatin1String("auth")) {
+        order = 1;
+        text = QStringLiteral("%1 · нужен вход").arg(kind);
+    } else if (status == QLatin1String("not_found")) {
+        order = 2;
+        text = QStringLiteral("%1 · путь не найден").arg(kind);
+    } else if (status == QLatin1String("none")) {
+        text = QStringLiteral("Нет");
+    } else {
+        order = 3;
+        text = QStringLiteral("Ошибка");
+    }
+    cell->setText(text);
+    cell->setToolTip(stream.value(QStringLiteral("message")).toString());
+    cell->setData(stream, StreamRole);
+    cell->setData(QString::number(order) + sortKey(text), SortRole);
+    if (check && order == 0)
+        item->setCheckState(Qt::Checked);
+}
+
+void IPScannerTree::clearStreams()
+{
+    for (const QStandardItem *item : std::as_const(m_hosts)) {
+        QStandardItem *cell = item->parent()->child(item->row(), ColStream);
+        if (!cell || cell->text().isEmpty())
+            continue;
+        cell->setText(QString());
+        cell->setToolTip(QString());
+        cell->setData(QVariant(), StreamRole);
+        cell->setData(QString(), SortRole);
+    }
+}
+
 QList<QJsonObject> IPScannerTree::checkedDevices() const
 {
     QList<QJsonObject> devices;
@@ -598,8 +662,19 @@ QList<QJsonObject> IPScannerTree::checkedDevices() const
             for (int row = 0; row < item->rowCount(); ++row)
                 collect(item->child(row));
         } else if (isHostItem(item) && item->checkState() == Qt::Checked) {
-            if (item->data(ScanStateRole).toString() == QLatin1String("online"))
-                devices.append(item->data(DeviceRole).toJsonObject());
+            if (item->data(ScanStateRole).toString() != QLatin1String("online"))
+                return;
+            QJsonObject device = item->data(DeviceRole).toJsonObject();
+            if (const QStandardItem *cell = item->parent()->child(item->row(), ColStream)) {
+                const QJsonObject stream = cell->data(StreamRole).toJsonObject();
+                const QString address = stream.value(QStringLiteral("address")).toString();
+                const QString credential = stream.value(QStringLiteral("credential_iid")).toString();
+                if (!address.isEmpty())
+                    device.insert(QStringLiteral("stream_address"), address);
+                if (!credential.isEmpty())
+                    device.insert(QStringLiteral("stream_credential_iid"), credential);
+            }
+            devices.append(device);
         }
     };
     for (int row = 0; row < m_model->rowCount(); ++row)
@@ -824,6 +899,7 @@ void IPScannerDialog::initUi()
     layout->setContentsMargins(12, 12, 12, 12);
     layout->setSpacing(10);
     auto *controlsLayout = new QVBoxLayout;
+    m_controlsLayout = controlsLayout;
     controlsLayout->setSpacing(6);
     controlsLayout->setAlignment(Qt::AlignTop);
 
@@ -1105,6 +1181,79 @@ void IPScannerDialog::initUi()
     refreshResultSummary();
 }
 
+// --- Видеопотоки (сканер настроек камер) -----------------------------------------------------
+
+void IPScannerDialog::setCameraMode(CredentialSource *source, const QString &credentialIid, const QStringList &knownHosts)
+{
+    addKnownHosts(knownHosts);
+    if (m_checkStreams)
+        return;
+    setWindowTitle(QStringLiteral("Сканер хостов - поиск камер"));
+    m_resultsTree->addStreamColumn();
+    m_searchInput->setPlaceholderText(QStringLiteral("Поиск по имени, IP, MAC или потоку"));
+    m_checkStreams = new QCheckBox(QStringLiteral("Искать видеопотоки (RTSP, HTTP, RTMP)"));
+    m_checkStreams->setChecked(ClientSettings().boolean(QStringLiteral("scanner_find_streams"), true));
+    m_checkStreams->setToolTip(QStringLiteral(
+        "После поиска хостов ядро проверяет у каждого порты видео (554, 8554, 10554, 80, 8080, 81, 8081, 8888, 1935) и "
+        "подбирает путь потока по известным камерам. Хосты с найденным потоком отмечаются сами и добавляются с готовым "
+        "адресом."));
+    m_streamCredential = new CredentialSelector(source, true, QStringLiteral("Без входа"));
+    m_streamCredential->setCurrentIid(credentialIid);
+    m_streamCredential->setToolTip(QStringLiteral(
+        "С какими данными входить на камеры. На каждую камеру - одна попытка входа, пароль открытым текстом "
+        "найденным хостам не отправляется."));
+    auto *label = new QLabel(QStringLiteral("Данные для входа:"));
+    auto *row = new QHBoxLayout;
+    row->setSpacing(8);
+    row->addWidget(m_checkStreams);
+    row->addSpacing(12);
+    row->addWidget(label);
+    row->addWidget(m_streamCredential, 1);
+    m_controlsLayout->addLayout(row);
+    const auto sync = [this, label](bool checked) {
+        label->setEnabled(checked);
+        m_streamCredential->setEnabled(checked);
+        m_resultsTree->setColumnHidden(IPScannerTree::ColStream, !checked);
+    };
+    connect(m_checkStreams, &QCheckBox::toggled, this, sync);
+    sync(m_checkStreams->isChecked());
+    resize(1120, height());
+}
+
+void IPScannerDialog::addKnownHosts(const QStringList &hosts)
+{
+    for (const QString &host : hosts)
+        m_knownHosts.insert(host);
+}
+
+bool IPScannerDialog::streamsEnabled() const
+{
+    return m_checkStreams && m_checkStreams->isChecked();
+}
+
+void IPScannerDialog::onStreams(const QJsonArray &items)
+{
+    if (!acceptScanEvent())
+        return;
+    for (const QJsonValue &value : items) {
+        QJsonObject stream = value.toObject();
+        const QString host = stream.value(QStringLiteral("host")).toString();
+        const bool known = m_knownHosts.contains(host);
+        if (known)
+            stream.insert(QStringLiteral("known"), true);
+        if (stream.value(QStringLiteral("status")).toString() == QLatin1String("found") && !m_streamCredentialIid.isEmpty())
+            stream.insert(QStringLiteral("credential_iid"), m_streamCredentialIid);
+        m_resultsTree->setStream(host, stream, !known);
+    }
+}
+
+// Счётчики строки состояния: у сканера камер ещё и найденные видеопотоки.
+QString IPScannerDialog::foundText() const
+{
+    const QString found = QStringLiteral("Найдено: %1").arg(m_found);
+    return m_streamsRequested ? found + QStringLiteral(" · Видеопотоков: %1").arg(m_streams) : found;
+}
+
 // --- Настройки ядра --------------------------------------------------------------------------
 
 void IPScannerDialog::loadSettings(bool availabilityOnly)
@@ -1142,7 +1291,10 @@ void IPScannerDialog::applySettings(const QJsonObject &settings, bool availabili
     rebuildPortCombo();
     // Сортировка таблицы - вид окна: хранится у пользователя, не в ядре.
     const ClientSettings client;
-    const int column = std::clamp(client.integer(QStringLiteral("scanner_sort_column"), 1), 0, 5);
+    // Сохранённой колонки «Поток» у обычного сканера нет: там остаётся сортировка по IP-адресу.
+    int column = client.integer(QStringLiteral("scanner_sort_column"), 1);
+    if (column < 0 || column >= m_resultsTree->sourceModel()->columnCount())
+        column = IPScannerTree::ColIp;
     const int order = client.integer(QStringLiteral("scanner_sort_order"), 0);
     m_resultsTree->applySavedSort(column, order == 0 ? Qt::AscendingOrder : Qt::DescendingOrder);
     m_loaded = true;
@@ -1331,6 +1483,10 @@ void IPScannerDialog::setInputsEnabled(bool enabled)
         m_checkUsePortSignatures->setEnabled(m_checkResolveType->isChecked());
         radioGroupClicked();
     }
+    if (m_checkStreams) {
+        m_checkStreams->setEnabled(enabled);
+        m_streamCredential->setEnabled(enabled && m_checkStreams->isChecked());
+    }
     m_clearButton->setEnabled(enabled && !m_resultsTree->hosts().isEmpty());
 }
 
@@ -1401,6 +1557,8 @@ void IPScannerDialog::saveAndStart(int total)
     };
     ClientSettings().setValues({{QStringLiteral("scanner_sort_column"), header->sortIndicatorSection()},
                                 {QStringLiteral("scanner_sort_order"), header->sortIndicatorOrder() == Qt::AscendingOrder ? 0 : 1}});
+    if (m_checkStreams)
+        ClientSettings().setValue(QStringLiteral("scanner_find_streams"), m_checkStreams->isChecked());
     m_connection->request(QByteArrayLiteral("PUT"), QStringLiteral("/scanner/settings"), settings, {}, this,
                           [this, total](const ApiResult &saved) {
         if (!saved.ok) {
@@ -1408,22 +1566,9 @@ void IPScannerDialog::saveAndStart(int total)
             QMessageBox::critical(this, QStringLiteral("Настройки сканера"), saved.message);
             return;
         }
-        const QString mode = m_radio1->isChecked() ? QStringLiteral("icmp")
-                             : m_radio2->isChecked() ? QStringLiteral("tcp")
-                                                     : QStringLiteral("combined");
-        const QJsonObject body{
-            {QStringLiteral("range"), m_ipInput->text()},
-            {QStringLiteral("mode"), mode},
-            {QStringLiteral("resolve_names"), m_checkResolveNames->isChecked()},
-            {QStringLiteral("resolve_mac"), m_checkResolveMac->isChecked()},
-            {QStringLiteral("classify"), m_checkResolveType->isChecked()},
-            {QStringLiteral("port_signatures"), m_checkUsePortSignatures->isChecked()},
-            {QStringLiteral("udp_probes"), m_checkUdpProbes->isChecked()},
-            {QStringLiteral("threads"), m_threadsSlider->value()},
-            {QStringLiteral("ping_timeout_ms"), m_pingTimeoutMs},
-            {QStringLiteral("ping_backend"), m_pingBackendCombo->currentData().toString()},
-            {QStringLiteral("ports"), portsJson()},
-        };
+        const QJsonObject body = scanRequest();
+        m_streamsRequested = body.value(QStringLiteral("streams")).toBool();
+        m_streamCredentialIid = body.value(QStringLiteral("stream_credential_iid")).toString();
         m_connection->request(QByteArrayLiteral("POST"), QStringLiteral("/scanner/scans"), body, {}, this,
                               [this, total](const ApiResult &started) {
                                   if (!started.ok) {
@@ -1438,6 +1583,31 @@ void IPScannerDialog::saveAndStart(int total)
     });
 }
 
+QJsonObject IPScannerDialog::scanRequest() const
+{
+    const QString mode = m_radio1->isChecked() ? QStringLiteral("icmp")
+                         : m_radio2->isChecked() ? QStringLiteral("tcp")
+                                                 : QStringLiteral("combined");
+    QJsonObject body{
+        {QStringLiteral("range"), m_ipInput->text()},
+        {QStringLiteral("mode"), mode},
+        {QStringLiteral("resolve_names"), m_checkResolveNames->isChecked()},
+        {QStringLiteral("resolve_mac"), m_checkResolveMac->isChecked()},
+        {QStringLiteral("classify"), m_checkResolveType->isChecked()},
+        {QStringLiteral("port_signatures"), m_checkUsePortSignatures->isChecked()},
+        {QStringLiteral("udp_probes"), m_checkUdpProbes->isChecked()},
+        {QStringLiteral("threads"), m_threadsSlider->value()},
+        {QStringLiteral("ping_timeout_ms"), m_pingTimeoutMs},
+        {QStringLiteral("ping_backend"), m_pingBackendCombo->currentData().toString()},
+        {QStringLiteral("ports"), portsJson()},
+    };
+    if (streamsEnabled()) {
+        body.insert(QStringLiteral("streams"), true);
+        body.insert(QStringLiteral("stream_credential_iid"), m_streamCredential->currentIid());
+    }
+    return body;
+}
+
 void IPScannerDialog::onScanStarted(const QString &scanId, int total)
 {
     m_starting = false;
@@ -1450,8 +1620,11 @@ void IPScannerDialog::onScanStarted(const QString &scanId, int total)
     m_totalHosts = total;
     m_hostsScanned = 0;
     m_found = 0;
+    m_streams = 0;
     m_scanId = scanId;
     m_scanInProgress = true;
+    if (m_streamsRequested)
+        m_resultsTree->clearStreams();
 
     // Прежние результаты остаются, но не добавляются, пока не проверены заново.
     for (QStandardItem *item : m_resultsTree->hosts()) {
@@ -1477,6 +1650,8 @@ void IPScannerDialog::onScanStarted(const QString &scanId, int total)
     if (m_checkResolveType->isChecked() && m_checkUsePortSignatures->isChecked())
         m_phaseOrder.append(QStringLiteral("ports"));
     m_phaseOrder.append(QStringLiteral("finish"));
+    if (m_streamsRequested)
+        m_phaseOrder.append(QStringLiteral("streams"));
     m_statusLabel->setText(QStringLiteral("%1: 0/%2 · Найдено: 0")
                                .arg(m_radio1->isChecked() ? QStringLiteral("Пинг") : QStringLiteral("Порты"))
                                .arg(m_totalHosts));
@@ -1509,6 +1684,8 @@ void IPScannerDialog::dispatch(const QString &type, const QJsonObject &data)
 {
     if (type == QLatin1String("scan.results"))
         onResults(data.value(QStringLiteral("items")).toArray());
+    else if (type == QLatin1String("scan.streams"))
+        onStreams(data.value(QStringLiteral("items")).toArray());
     else if (type == QLatin1String("scan.phase"))
         onPhase(data.value(QStringLiteral("name")).toString(), data.value(QStringLiteral("done")).toInt(),
                 data.value(QStringLiteral("total")).toInt(), data.value(QStringLiteral("found")).toInt());
@@ -1562,8 +1739,12 @@ void IPScannerDialog::onPhase(const QString &name, int done, int total, int foun
     // У каждого этапа своя шкала с нуля; после отмены этапы не показываются.
     if (!acceptScanEvent() || m_cancelRequested)
         return;
-    m_found = found;
-    m_motionTracker->setCount(found);
+    // У этапа видеопотоков счётчик свой: найденных хостов он не меняет.
+    if (name == QLatin1String("streams"))
+        m_streams = found;
+    else
+        m_found = found;
+    m_motionTracker->setCount(m_found);
     m_progressBar->setMaximum(std::max(1, total));
     m_progressBar->setValue(std::clamp(done, 0, std::max(0, total)));
     QString text;
@@ -1582,6 +1763,8 @@ void IPScannerDialog::onPhase(const QString &name, int done, int total, int foun
         text = QStringLiteral("Пробы: %1/%2 · Найдено: %3").arg(done).arg(total).arg(found);
     } else if (name == QLatin1String("finish")) {
         text = QStringLiteral("Анализ: %1/%2 · Найдено: %3").arg(done).arg(total).arg(found);
+    } else if (name == QLatin1String("streams")) {
+        text = QStringLiteral("Видеопотоки: %1/%2 · Найдено потоков: %3").arg(done).arg(total).arg(found);
     }
     if (!text.isEmpty())
         m_statusLabel->setText(text);
@@ -1607,13 +1790,15 @@ void IPScannerDialog::onFinished(const QJsonObject &data)
             m_hostsScanned = data.value(QStringLiteral("scanned")).toInt();
         if (data.contains(QStringLiteral("found")))
             m_found = data.value(QStringLiteral("found")).toInt();
+        if (data.contains(QStringLiteral("streams")))
+            m_streams = data.value(QStringLiteral("streams")).toInt();
     }
     finishScanUi();
 }
 
 void IPScannerDialog::updateStatusLabel()
 {
-    m_statusLabel->setText(QStringLiteral("Сканировано: %1/%2 · Найдено: %3").arg(m_hostsScanned).arg(m_totalHosts).arg(m_found));
+    m_statusLabel->setText(QStringLiteral("Сканировано: %1/%2 · %3").arg(m_hostsScanned).arg(m_totalHosts).arg(foundText()));
 }
 
 void IPScannerDialog::finishScanUi()
@@ -1631,10 +1816,10 @@ void IPScannerDialog::finishScanUi()
     updateStatusLabel();
     if (m_outcome == QLatin1String("success"))
         m_statusLabel->setText(
-            QStringLiteral("Готово · Сканировано: %1/%2 · Найдено: %3").arg(m_hostsScanned).arg(m_totalHosts).arg(m_found));
+            QStringLiteral("Готово · Сканировано: %1/%2 · %3").arg(m_hostsScanned).arg(m_totalHosts).arg(foundText()));
     else if (m_outcome == QLatin1String("cancelled"))
         m_statusLabel->setText(
-            QStringLiteral("Отменено · Сканировано: %1/%2 · Найдено: %3").arg(m_hostsScanned).arg(m_totalHosts).arg(m_found));
+            QStringLiteral("Отменено · Сканировано: %1/%2 · %3").arg(m_hostsScanned).arg(m_totalHosts).arg(foundText()));
     else if (m_outcome == QLatin1String("error"))
         m_statusLabel->setText(QStringLiteral("Ошибка сканирования: %1").arg(m_scanError));
     if (m_resultLimitReached)
@@ -1695,14 +1880,20 @@ void IPScannerDialog::clearResults()
     refreshResultSummary();
     m_hostsScanned = 0;
     m_found = 0;
+    m_streams = 0;
     updateStatusLabel();
     m_statusLabel->setText(QStringLiteral("Результаты очищены"));
 }
 
-void IPScannerDialog::simulateScan(const QJsonArray &items, int total, int scanned, int found)
+void IPScannerDialog::simulateScan(const QJsonArray &items, int total, int scanned, int found, const QJsonArray &streams)
 {
+    m_streamsRequested = streamsEnabled();
+    m_streamCredentialIid = m_streamsRequested ? m_streamCredential->currentIid() : QString();
     onScanStarted(QStringLiteral("local"), total);
     onResults(items);
+    onStreams(streams);
+    for (const QJsonValue &value : streams)
+        m_streams += value.toObject().value(QStringLiteral("status")).toString() == QLatin1String("found");
     m_hostsScanned = scanned;
     m_found = found;
     m_outcome = QStringLiteral("success");

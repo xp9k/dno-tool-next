@@ -1,4 +1,4 @@
-"""RTSP TCP (и потоки TCP/HTTP трансляции хоста) через avformat с тайм-аутами и владением контейнером в потоке."""
+"""Потоки камер (RTSP по TCP, HTTP, RTMP) и трансляций хоста через avformat с тайм-аутами и владением контейнером в потоке."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Generator
 from fractions import Fraction
 from typing import Any, BinaryIO
+from urllib.parse import urlsplit
 
 from core.media.runtime import load_pyav
 from core.media.types import MediaProgress, OperationContext, RecordOptions
@@ -28,20 +29,38 @@ def camera_frame_size(
     return max(1, int(width * scale)), max(1, int(height * scale))
 
 
+# Контейнеры со своими отметками времени: остальные потоки HTTP камер - MJPEG.
+_TIMED_SUFFIXES = (".m3u8", ".ts", ".flv", ".mp4", ".mkv", ".webm")
+
+
 def open_camera(url: str, timeout: float, *, hwaccel: Any = None) -> Any:
+    """Поток камеры: RTSP, HTTP (MJPEG, HLS) или RTMP.
+
+    Набор протоколов ограничен схемой адреса: плейлист HLS или перенаправление камеры не
+    откроет файл этого компьютера.
+    """
     av = load_pyav()
-    if not url.lower().startswith(("rtsp://", "rtsps://")):
-        raise ValueError("Для камеры требуется адрес RTSP.")
-    return av.open(
-        url,
-        hwaccel=hwaccel,
-        timeout=(timeout, timeout),
-        options={
-            "rtsp_transport": "tcp",
-            "timeout": str(round(timeout * 1000000)),
-            "threads": "1",
-        },
-    )
+    scheme = url.partition("://")[0].lower()
+
+    def opened(**options: str) -> Any:
+        return av.open(url, hwaccel=hwaccel, timeout=(timeout, timeout), options={"threads": "1", **options})
+
+    if scheme in ("rtsp", "rtsps"):
+        return opened(rtsp_transport="tcp", timeout=str(round(timeout * 1000000)))
+    if scheme == "rtmp":
+        return opened(protocol_whitelist="rtmp,tcp")
+    if scheme not in ("http", "https"):
+        raise ValueError("Для камеры требуется адрес RTSP, HTTP или RTMP.")
+    allowed = {"protocol_whitelist": "http,https,tcp,tls,crypto"}
+    if urlsplit(url).path.lower().endswith(_TIMED_SUFFIXES):
+        return opened(**allowed)
+    # У MJPEG нет отметок времени: avformat считает его потоком 25 кадров/с, и запись камеры с другой
+    # частотой шла бы ускоренно или замедленно. Время кадра - время его прихода.
+    container = opened(use_wallclock_as_timestamps="1", **allowed)
+    if container.format.name in ("mpjpeg", "mjpeg"):
+        return container
+    container.close()
+    return opened(**allowed)
 
 
 

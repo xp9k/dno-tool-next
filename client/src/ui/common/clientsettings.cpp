@@ -98,6 +98,7 @@ QJsonObject cameraViewSettings()
     const ClientSettings client;
     return QJsonObject{
         {QStringLiteral("player"), client.string(QStringLiteral("camera_player"), QStringLiteral("vlc"))},
+        {QStringLiteral("player_args"), client.string(QStringLiteral("camera_player_args"))},
         {QStringLiteral("preview_transport"), client.string(QStringLiteral("camera_preview_transport"), QStringLiteral("tcp"))},
         {QStringLiteral("preview_decoding"), client.string(QStringLiteral("camera_preview_decoding"), QStringLiteral("gpu"))},
         {QStringLiteral("preview_output"), client.string(QStringLiteral("camera_preview_output"), QStringLiteral("gpu"))},

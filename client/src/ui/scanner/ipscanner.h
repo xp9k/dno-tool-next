@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QPair>
+#include <QSet>
 #include "ui/common/filterproxy.h"
 #include <QSortFilterProxyModel>
 #include <QStringList>
@@ -26,11 +27,14 @@ class QStandardItem;
 class QStandardItemModel;
 class QTableWidget;
 class QToolButton;
+class QVBoxLayout;
 
 namespace dno {
 
 class CheckableComboBox;
 class CoreConnection;
+class CredentialSelector;
+class CredentialSource;
 class MotionTracker;
 class ThreadCountSlider;
 
@@ -86,13 +90,15 @@ class IPScannerTree : public QTreeView
     Q_OBJECT
 
 public:
-    enum Column { ColName, ColIp, ColPorts, ColMac, ColType, ColState };
+    // ColStream есть только у сканера, открытого из настроек камер (addStreamColumn).
+    enum Column { ColName, ColIp, ColPorts, ColMac, ColType, ColState, ColStream };
     enum Role {
         SortRole = Qt::UserRole + 101,
         KindRole,      // folder или host
         ScanStateRole, // online, offline, unverified
         LastCheckRole, // последнее обработанное состояние отметки
         DeviceRole,    // хост для импорта (формат hosts.json)
+        StreamRole,    // итог поиска видеопотока (ячейка ColStream)
     };
 
     explicit IPScannerTree(QWidget *parent = nullptr);
@@ -108,7 +114,13 @@ public:
     void clearTree();
     QStandardItem *addFolder(const QString &name);
     void updateDevice(QStandardItem *folder, const ScanHostResult &result);
-    // Отмеченные доступные хосты в формате hosts.json (name, host, mac_address).
+    // Колонка «Поток»: добавляется один раз, до первых результатов.
+    void addStreamColumn();
+    // Итог поиска видеопотока хоста (событие scan.streams); check - отметить хост с найденным потоком.
+    void setStream(const QString &host, const QJsonObject &stream, bool check);
+    void clearStreams();
+    // Отмеченные доступные хосты в формате hosts.json (name, host, mac_address); у сканера камер ещё
+    // stream_address (адрес потока или его сервера) и stream_credential_iid (данные, с которыми он найден).
     QList<QJsonObject> checkedDevices() const;
     // Хосты по тексту колонки «Тип» в порядке обхода (без пустых типов).
     QList<QPair<QString, QList<QStandardItem *>>> devicesByType() const;
@@ -162,6 +174,14 @@ class IPScannerDialog : public QDialog
 public:
     explicit IPScannerDialog(CoreConnection *connection, QWidget *parent = nullptr);
 
+    // Сканер настроек камер: поиск видеопотоков у найденных хостов. У сканера главного окна и мастера настройки
+    // ни флажка, ни колонки, ни запроса к камерам нет. knownHosts - адреса уже добавленных камер: их потоки
+    // показываются, но сами не отмечаются.
+    void setCameraMode(CredentialSource *source, const QString &credentialIid, const QStringList &knownHosts);
+    void addKnownHosts(const QStringList &hosts);
+    // Тело запроса скана (POST /scanner/scans).
+    QJsonObject scanRequest() const;
+
     // Событие ядра (главное окно передаёт события сканера).
     void handleEvent(const QString &type, const QJsonObject &data);
     void connectionLost();
@@ -177,7 +197,7 @@ public:
     // Снять отметки хостов, добавленных в дерево.
     void uncheckHosts(const QStringList &ips);
     // Снимок и тесты: показать итоги без ядра, как завершённый скан.
-    void simulateScan(const QJsonArray &items, int total, int scanned, int found);
+    void simulateScan(const QJsonArray &items, int total, int scanned, int found, const QJsonArray &streams = {});
 
     QLineEdit *ipInput() const { return m_ipInput; }
     QToolButton *scanButton() const { return m_scanButton; }
@@ -209,6 +229,9 @@ public:
     QPushButton *exportButton() const { return m_exportButton; }
     QPushButton *importButton() const { return m_importButton; }
     IPScannerTree *resultsTree() const { return m_resultsTree; }
+    // Только у сканера настроек камер, иначе nullptr.
+    QCheckBox *findStreams() const { return m_checkStreams; }
+    CredentialSelector *streamCredential() const { return m_streamCredential; }
 
 signals:
     void devicesExported(const QList<QJsonObject> &devices);
@@ -242,6 +265,9 @@ private:
     void onScanStarted(const QString &scanId, int total);
     void dispatch(const QString &type, const QJsonObject &data);
     void onResults(const QJsonArray &items);
+    void onStreams(const QJsonArray &items);
+    bool streamsEnabled() const;
+    QString foundText() const;
     void onPhase(const QString &name, int done, int total, int found);
     void onFinished(const QJsonObject &data);
     void finishScanUi();
@@ -279,6 +305,11 @@ private:
     QString m_scanId;
     QList<QPair<QString, QJsonObject>> m_pendingEvents;
     int m_rangeSeq = 0;
+    // Поиск видеопотоков идущего или последнего скана.
+    bool m_streamsRequested = false;
+    QString m_streamCredentialIid;
+    int m_streams = 0;
+    QSet<QString> m_knownHosts;
 
     QLineEdit *m_ipInput = nullptr;
     QToolButton *m_scanButton = nullptr;
@@ -295,6 +326,9 @@ private:
     QCheckBox *m_checkResolveType = nullptr;
     QCheckBox *m_checkUsePortSignatures = nullptr;
     QCheckBox *m_checkUdpProbes = nullptr;
+    QCheckBox *m_checkStreams = nullptr;
+    CredentialSelector *m_streamCredential = nullptr;
+    QVBoxLayout *m_controlsLayout = nullptr;
     QToolButton *m_advancedToggle = nullptr;
     QWidget *m_advancedPanel = nullptr;
     QSlider *m_pingTimeoutSlider = nullptr;

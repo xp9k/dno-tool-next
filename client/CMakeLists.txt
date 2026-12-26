@@ -67,6 +67,7 @@ add_library(dnoclient STATIC
     src/ui/common/assets.h src/ui/common/assets.cpp
     src/ui/common/localization.h src/ui/common/localization.cpp
     src/ui/common/clientsettings.h src/ui/common/clientsettings.cpp
+    src/ui/common/mediaplayers.h src/ui/common/mediaplayers.cpp
     src/ui/settings/coresettings.h src/ui/settings/coresettings.cpp
     src/ui/common/hintlabel.h src/ui/common/hintlabel.cpp
     src/ui/common/recoverystate.h src/ui/common/recoverystate.cpp

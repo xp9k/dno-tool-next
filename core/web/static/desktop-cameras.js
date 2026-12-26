@@ -211,7 +211,7 @@
                 const camera = items[0];
                 if (address !== camera.address) { address = camera.address; addressNode = el('details', 'camera-address'); addressNode.open = true; const title = el('summary', '', address); title.prepend(D.icon('folder')); addressNode.append(title); list.append(addressNode); }
                 const cabinet = el('details', 'camera-cabinet'); cabinet.open = true; const caption = el('summary', '', `${camera.cabinet} · ${items.length}`); caption.prepend(D.icon('folder')); cabinet.append(caption);
-                const result = table(['Камера', 'Адрес RTSP', 'Просмотр']);
+                const result = table(['Камера', 'Адрес потока', 'Просмотр']);
                 for (const item of items) {
                     const tr = row(result.body, [item.name, item.endpoint || item.host, '']); tr.firstChild.prepend(D.icon('camera'));
                     tr.lastChild.append(action('Смотреть', () => openCamera(item)), action('Добавить в плитку', () => addToBoard(item))); tr.addEventListener('dblclick', () => openCamera(item));

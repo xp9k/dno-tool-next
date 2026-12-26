@@ -2,6 +2,7 @@
 #include "core/sessionuser.h"
 #include "core/coreconnection.h"
 #include "ui/common/icons.h"
+#include "ui/common/mediaplayers.h"
 #include "ui/common/viewstate.h"
 #include <QApplication>
 #include <QCheckBox>
@@ -104,66 +105,6 @@ QString counted(int n, const QString &one, const QString &few, const QString &ma
                           : mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20) ? few
                                                                                       : many;
     return QStringLiteral("%1 %2").arg(n).arg(word);
-}
-
-bool hasExtension(const QString &path);
-
-QString findInPath(const QString &name)
-{
-    if (name.isEmpty())
-        return {};
-    const QFileInfo info(name);
-    if (info.isAbsolute())
-        return info.isFile() && info.isExecutable() ? QDir::toNativeSeparators(info.absoluteFilePath()) : QString();
-    QString found = QDir::toNativeSeparators(QStandardPaths::findExecutable(name));
-#ifdef Q_OS_WIN
-    // Расширение пишется как в PATHEXT («vlc.EXE»), как его показывает поиск в PATH системы.
-    if (!found.isEmpty() && !hasExtension(name)) {
-        const QString suffix = found.mid(found.lastIndexOf(QLatin1Char('.')));
-        for (const QString &ext : qEnvironmentVariable("PATHEXT").split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
-            if (ext.compare(suffix, Qt::CaseInsensitive) == 0) {
-                found = found.left(found.size() - suffix.size()) + ext;
-                break;
-            }
-        }
-    }
-#endif
-    return found;
-}
-
-// Плеер по имени: сначала PATH, затем обычные места установки (VLC на Windows в PATH не попадает).
-QString findPlayer(const QString &name)
-{
-    QString found = findInPath(name);
-    if (!found.isEmpty())
-        return found;
-    QStringList candidates;
-#ifdef Q_OS_WIN
-    QStringList roots;
-    for (const char *variable : {"ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"})
-        roots << qEnvironmentVariable(variable);
-    roots << qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("/Programs");
-    for (const QString &root : std::as_const(roots)) {
-        if (root.isEmpty() || root == QStringLiteral("/Programs"))
-            continue;
-        if (name == QLatin1String("vlc"))
-            candidates << root + QStringLiteral("/VideoLAN/VLC/vlc.exe");
-        else if (name == QLatin1String("ffplay"))
-            candidates << root + QStringLiteral("/ffmpeg/bin/ffplay.exe");
-    }
-#else
-    for (const QString &dir : {QStringLiteral("/usr/bin"), QStringLiteral("/usr/local/bin"), QStringLiteral("/snap/bin"),
-                               QStringLiteral("/opt/bin")})
-        candidates << dir + QLatin1Char('/') + name;
-    if (name == QLatin1String("vlc"))
-        candidates << QStringLiteral("/var/lib/flatpak/exports/bin/org.videolan.VLC");
-#endif
-    for (const QString &candidate : std::as_const(candidates)) {
-        found = findInPath(candidate);
-        if (!found.isEmpty())
-            return found;
-    }
-    return {};
 }
 
 int area(const QString &resolution)
@@ -784,8 +725,8 @@ void RemoteRecordingDialog::loadSettings()
     for (const auto &[fallback, edit] : paths) {
         QString value = players.value(fallback + QStringLiteral("_path")).toString();
         // Прежнее «vlc» без пути, сохранённое, когда плеер не нашёлся, ищется заново.
-        if (value.isEmpty() || (QFileInfo(value).isRelative() && findInPath(value).isEmpty()))
-            value = findPlayer(fallback);
+        if (value.isEmpty() || (QFileInfo(value).isRelative() && mediaplayers::findProgram(value).isEmpty()))
+            value = mediaplayers::findPlayer(fallback);
         edit->setText(value.isEmpty() ? fallback : value);
     }
     const QString localDir = players.value(QStringLiteral("local_dir")).toString();
@@ -876,7 +817,7 @@ void RemoteRecordingDialog::updateTmpWarning()
 bool RemoteRecordingDialog::validateBinaryField(QLineEdit *edit, const QString &name)
 {
     const QString text = edit->text().isEmpty() ? name : edit->text();
-    const bool ok = !findInPath(text.trimmed()).isEmpty();
+    const bool ok = !mediaplayers::findProgram(text.trimmed()).isEmpty();
     edit->setToolTip(ok ? QString() : QStringLiteral("Не найден в PATH: %1").arg(text));
     return ok;
 }
@@ -1427,9 +1368,9 @@ void RemoteRecordingDialog::openInPlayer(const QString &player)
     }
     // Путь из поля, иначе поиск по PATH и обычным местам установки.
     const QString typed = pathEdit->text().trimmed();
-    QString path = findInPath(typed.isEmpty() ? player : typed);
+    QString path = mediaplayers::findProgram(typed.isEmpty() ? player : typed);
     if (path.isEmpty() && (typed.isEmpty() || QFileInfo(typed).isRelative()))
-        path = findPlayer(player);
+        path = mediaplayers::findPlayer(player);
     if (path.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("Ошибка"),
                              QStringLiteral("%1 не найден. Установите плеер или укажите путь к нему в разделе "

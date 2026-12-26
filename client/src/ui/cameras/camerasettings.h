@@ -7,6 +7,7 @@
 
 #include "ui/cameras/camerapreview.h"
 #include "ui/common/credentialselector.h"
+#include "ui/common/mediaplayers.h"
 
 #include <QDialog>
 #include <QHash>
@@ -26,6 +27,7 @@ class QPushButton;
 class QSlider;
 class QSpinBox;
 class QTabWidget;
+class QToolButton;
 
 namespace dno {
 
@@ -115,6 +117,13 @@ public:
     QLineEdit *outputEdit() const { return m_outputEdit; }
     QComboBox *previewDecodingCombo() const { return m_previewDecodingCombo; }
     QComboBox *previewOutputCombo() const { return m_previewOutputCombo; }
+    QComboBox *playerCombo() const { return m_playerCombo; }
+    QLineEdit *playerArgsEdit() const { return m_playerArgsEdit; }
+    QToolButton *playerInsertButton() const { return m_playerInsertButton; }
+    QPushButton *playerResetButton() const { return m_playerResetButton; }
+    QLabel *playerHint() const { return m_playerHint; }
+    // Выбрать плеер по значению настройки: имя или путь к программе (в списке её может ещё не быть).
+    void selectPlayer(const QString &value);
     QComboBox *recordEncoderCombo() const { return m_recordEncoderCombo; }
     QComboBox *recordVideoCombo() const { return m_recordVideoCombo; }
     QWidget *extraField(const QString &key) const { return m_extraFields.value(key); }
@@ -122,10 +131,13 @@ public:
     void addCabinet();
     void addCamera();
     void removeSelected();
-    void importDevices(const QStringList &hosts);
+    // Отмеченные устройства сканера: адрес потока (stream_address), иначе адрес хоста.
+    void importDevices(const QList<QJsonObject> &devices);
+    // Узлы камер списка (без схемы, порта и пути): сканер не предлагает добавить их ещё раз.
+    QStringList cameraHosts() const;
     void testConnection();
     // Поиск путей RTSP по известным камерам (ядро, `POST /cameras/discover`): найденный адрес встаёт в колонку
-    // «Адрес RTSP» до «Сохранить»; всё нашлось - окно молчит, при ошибках в конце открывается журнал.
+    // «Адрес потока» до «Сохранить»; всё нашлось - окно молчит, при ошибках в конце открывается журнал.
     void discoverStreams(const QList<QTreeWidgetItem *> &items);
     void discoverAll();
     void stopDiscovery();
@@ -158,6 +170,10 @@ private:
     QWidget *buildCamerasTab();
     QWidget *buildConnectionTab();
     QWidget *buildViewTab();
+    QWidget *buildPlayerGroup();
+    MediaPlayer currentPlayer() const;
+    void playerChanged();
+    void updatePlayerHint();
     QWidget *buildRecordTab();
     QWidget *buildEncodingTab();
     QWidget *scroll(QWidget *widget);
@@ -225,6 +241,12 @@ private:
     QComboBox *m_previewResolutionCombo;
     QComboBox *m_previewTransportCombo;
     QComboBox *m_playerCombo;
+    QLineEdit *m_playerArgsEdit;
+    QToolButton *m_playerInsertButton;
+    QPushButton *m_playerResetButton;
+    QLabel *m_playerHint;
+    QList<MediaPlayer> m_players;          // пункты списка плееров по порядку
+    QHash<QString, QString> m_playerArgs;  // параметры, введённые в этом окне: id плеера -> шаблон
     QComboBox *m_recordVideoCombo;
     QComboBox *m_recordEncoderCombo;
     QComboBox *m_recordPresetCombo;

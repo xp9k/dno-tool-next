@@ -18,7 +18,9 @@
 #include <QDoubleSpinBox>
 #include <QDropEvent>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -604,22 +606,143 @@ QWidget *CameraSettingsDialog::buildViewTab()
         "Транспорт RTSP встроенного просмотра. TCP восстанавливает потерянные пакеты, UDP быстрее, но кадры могут "
         "рассыпаться при потерях. Запись всегда использует TCP."));
     form->addRow(QStringLiteral("Передача RTSP:"), m_previewTransportCombo);
+    form->addRow(buildPlayerGroup());
+    return scroll(widget);
+}
+
+QWidget *CameraSettingsDialog::buildPlayerGroup()
+{
+    auto *group = new QGroupBox(QStringLiteral("Внешний плеер"));
+    auto *form = new QFormLayout(group);
+    form->setSpacing(8);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignTop);
     m_playerCombo = new QComboBox;
-    m_playerCombo->setEditable(true);
-    m_playerCombo->addItems({QStringLiteral("vlc"), QStringLiteral("mpv"), QStringLiteral("ffplay"), QStringLiteral("системный")});
-    m_playerCombo->setToolTip(
-        QStringLiteral("Внешний плеер для открытия RTSP-потока. «Системный» - открыть через ассоциацию ОС."));
+    m_playerCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_playerCombo->setMinimumContentsLength(20);
+    m_playerCombo->setToolTip(QStringLiteral(
+        "Плеер для пункта «Открыть во внешнем плеере» контекстного меню списка камер и видеостены. В списке - плееры, "
+        "найденные на этом компьютере."));
+    m_players = mediaplayers::installed();
+    m_players.append(mediaplayers::systemPlayer());
+    for (const MediaPlayer &player : std::as_const(m_players)) {
+        m_playerCombo->addItem(mediaplayers::icon(player), player.title, player.id);
+        m_playerCombo->setItemData(m_playerCombo->count() - 1,
+                                   player.isSystem() ? QStringLiteral("Программа, назначенная в системе для адресов потоков")
+                                                     : player.program,
+                                   Qt::ToolTipRole);
+    }
     auto *playerRow = new QHBoxLayout;
     playerRow->addWidget(m_playerCombo, 1);
-    auto *browsePlayer = new QPushButton(QStringLiteral("Обзор…"));
-    connect(browsePlayer, &QPushButton::clicked, this, [this] {
-        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Исполняемый файл плеера"));
+    auto *browse = new QPushButton(QStringLiteral("Обзор…"));
+    browse->setToolTip(QStringLiteral("Указать программу, которой нет в списке"));
+    connect(browse, &QPushButton::clicked, this, [this] {
+#ifdef Q_OS_WIN
+        const QString filter = QStringLiteral("Программы (*.exe);;Все файлы (*)");
+#else
+        const QString filter;
+#endif
+        const QString program = currentPlayer().program;
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Исполняемый файл плеера"),
+                                                          program.isEmpty() ? QString() : QFileInfo(program).absolutePath(), filter);
         if (!path.isEmpty())
-            m_playerCombo->setCurrentText(path);
+            selectPlayer(QDir::toNativeSeparators(path));
     });
-    playerRow->addWidget(browsePlayer);
+    playerRow->addWidget(browse);
     form->addRow(QStringLiteral("Плеер:"), playerRow);
-    return scroll(widget);
+
+    m_playerArgsEdit = new QLineEdit;
+    QString tip = QStringLiteral("Параметры командной строки плеера. Подстановки заменяются данными камеры:");
+    for (const mediaplayers::Placeholder &item : mediaplayers::placeholders())
+        tip += QStringLiteral("\n%1 - %2").arg(item.token, item.description);
+    m_playerArgsEdit->setToolTip(tip);
+    m_playerInsertButton = new QToolButton;
+    m_playerInsertButton->setText(QStringLiteral("Подставить"));
+    m_playerInsertButton->setToolTip(QStringLiteral("Вставить данные камеры в параметры запуска"));
+    m_playerInsertButton->setPopupMode(QToolButton::InstantPopup);
+    m_playerInsertButton->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    auto *insertMenu = new QMenu(m_playerInsertButton);
+    for (const mediaplayers::Placeholder &item : mediaplayers::placeholders())
+        insertMenu->addAction(QStringLiteral("%1 - %2").arg(item.token, item.description), this, [this, token = item.token] {
+            m_playerArgsEdit->insert(token);
+            m_playerArgsEdit->setFocus();
+        });
+    m_playerInsertButton->setMenu(insertMenu);
+    m_playerResetButton = new QPushButton(QStringLiteral("По умолчанию"));
+    m_playerResetButton->setToolTip(QStringLiteral("Вернуть обычные параметры запуска этого плеера"));
+    connect(m_playerResetButton, &QPushButton::clicked, this, [this] { m_playerArgsEdit->setText(currentPlayer().arguments); });
+    auto *argsRow = new QHBoxLayout;
+    argsRow->addWidget(m_playerArgsEdit, 1);
+    argsRow->addWidget(m_playerInsertButton);
+    argsRow->addWidget(m_playerResetButton);
+    form->addRow(QStringLiteral("Параметры запуска:"), argsRow);
+    m_playerHint = new HintLabel;
+    m_playerHint->setWordWrap(true);
+    m_playerHint->setTextFormat(Qt::PlainText);
+    form->addRow(QString(), m_playerHint);
+    connect(m_playerCombo, &QComboBox::currentIndexChanged, this, &CameraSettingsDialog::playerChanged);
+    connect(m_playerArgsEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
+        if (!currentPlayer().isSystem())
+            m_playerArgs.insert(currentPlayer().id, text);
+        updatePlayerHint();
+    });
+    connect(m_previewTransportCombo, &QComboBox::currentIndexChanged, this, &CameraSettingsDialog::updatePlayerHint);
+    playerChanged();
+    return group;
+}
+
+MediaPlayer CameraSettingsDialog::currentPlayer() const
+{
+    return m_players.value(m_playerCombo->currentIndex(), mediaplayers::systemPlayer());
+}
+
+void CameraSettingsDialog::selectPlayer(const QString &value)
+{
+    const MediaPlayer player = mediaplayers::resolve(value);
+    for (int index = 0; index < m_players.size(); ++index) {
+        // Своя программа может оказаться уже найденным плеером: пути Windows регистр не различают.
+        if (m_players[index].id == player.id
+            || (!player.program.isEmpty() && m_players[index].program.compare(player.program, Qt::CaseInsensitive) == 0)) {
+            m_playerCombo->setCurrentIndex(index);
+            return;
+        }
+    }
+    m_players.append(player);
+    m_playerCombo->addItem(mediaplayers::icon(player),
+                           player.isAvailable() ? player.title : QStringLiteral("%1 (не найден)").arg(player.title), player.id);
+    m_playerCombo->setItemData(m_playerCombo->count() - 1, player.isAvailable() ? player.program : player.id, Qt::ToolTipRole);
+    m_playerCombo->setCurrentIndex(m_playerCombo->count() - 1);
+}
+
+void CameraSettingsDialog::playerChanged()
+{
+    const MediaPlayer player = currentPlayer();
+    m_playerArgsEdit->setText(player.isSystem() ? QString() : m_playerArgs.value(player.id, player.arguments));
+    for (QWidget *widget : std::initializer_list<QWidget *>{m_playerArgsEdit, m_playerInsertButton, m_playerResetButton})
+        widget->setEnabled(!player.isSystem());
+    updatePlayerHint();
+}
+
+void CameraSettingsDialog::updatePlayerHint()
+{
+    const MediaPlayer player = currentPlayer();
+    if (player.isSystem()) {
+        m_playerHint->setText(QStringLiteral("Адрес потока откроет программа, назначенная в системе. Параметры запуска ей не "
+                                             "передаются."));
+        return;
+    }
+    if (!player.isAvailable()) {
+        m_playerHint->setText(QStringLiteral("Программа не найдена на этом компьютере. Выберите другой плеер или укажите файл "
+                                             "кнопкой «Обзор…»."));
+        return;
+    }
+    // Образец: пароль камеры на экран не выводится.
+    PlayerStream sample{QStringLiteral("rtsp://admin:***@192.0.2.1:554/onvif1"), QStringLiteral("Адрес"), QStringLiteral("Кабинет 1"),
+                        QStringLiteral("Камера 1"), m_previewTransportCombo->currentData().toString()};
+    const QString pattern = m_playerArgsEdit->text().trimmed().isEmpty() ? player.arguments : m_playerArgsEdit->text();
+    const QString problem = mediaplayers::patternProblem(pattern);
+    m_playerHint->setText((problem.isEmpty() ? QString() : problem + QLatin1Char('\n'))
+                          + QStringLiteral("Пример: %1").arg(mediaplayers::commandLine(player.program,
+                                                                                      mediaplayers::arguments(pattern, sample))));
 }
 
 QWidget *CameraSettingsDialog::buildEncodingTab()
@@ -805,7 +928,7 @@ QWidget *CameraSettingsDialog::buildCamerasTab()
     layout->setSpacing(6);
     m_camTree = new CamerasTree;
     m_camTree->setColumnCount(4);
-    m_camTree->setHeaderLabels({QStringLiteral("Адрес"), QStringLiteral("Камера"), QStringLiteral("Адрес RTSP"),
+    m_camTree->setHeaderLabels({QStringLiteral("Адрес"), QStringLiteral("Камера"), QStringLiteral("Адрес потока"),
                                 QStringLiteral("Авторизация")});
     // «Авторизация» камеры: данные для входа (iid в CredentialRole), выбор сразу записывается.
     auto *credentials = new ComboBoxDelegate(CredentialRole, [this](const QModelIndex &index) {
@@ -834,7 +957,8 @@ QWidget *CameraSettingsDialog::buildCamerasTab()
                                               "записи."));
     header->setToolTip(ColIp, QStringLiteral(
         "IP или имя камеры, необязательные порт и путь. Например: 192.0.2.1/onvif1 или "
-        "camera.example:8554/onvif/profile1?channel=1. Можно указать rtsp:// или rtsps://. Без порта используется 554. "
+        "camera.example:8554/onvif/profile1?channel=1. Без схемы это RTSP, порт по умолчанию 554. Можно указать полный "
+        "адрес: rtsp://, rtsps://, http:// или https:// (MJPEG, HLS), rtmp://. "
         "Логин и пароль задаются в колонке «Авторизация». Путь зависит от модели камеры: «Найти потоки» подбирает "
         "его по известным камерам (Dahua, Hikvision, Uniview и др.)."));
     header->setToolTip(ColCredential, QStringLiteral("Данные для входа камеры. «(по умолчанию)» - данные, выбранные на вкладке "
@@ -882,8 +1006,8 @@ QWidget *CameraSettingsDialog::buildCamerasTab()
     buttons->addWidget(removeButton);
     layout->addLayout(buttons);
     auto *hint = new QLabel(QStringLiteral("Двойной клик по ячейке - редактировать, правый - поиск потока.<br>Перетаскивайте узлы мышью для "
-                                           "перемещения камер и кабинетов.<br>Адрес RTSP: IP[:порт][/путь], например "
-                                           "192.0.2.1/onvif1."));
+                                           "перемещения камер и кабинетов.<br>Адрес потока: IP[:порт][/путь] камеры RTSP, например "
+                                           "192.0.2.1/onvif1, или полный адрес http://, https://, rtmp://."));
     hint->setWordWrap(true);
     layout->addWidget(hint);
     return widget;
@@ -931,9 +1055,11 @@ void CameraSettingsDialog::loadData()
     m_timeoutSpin->setValue(m_cfg.value(QStringLiteral("timeout")).toInt(2));
     m_pingIntervalSpin->setValue(m_cfg.value(QStringLiteral("ping_interval")).toInt(DefaultPingInterval));
     m_outputEdit->setText(m_cfg.value(QStringLiteral("output")).toString());
-    const QString player = m_cfg.value(QStringLiteral("player")).toString();
-    m_playerCombo->setCurrentText(player.isEmpty() ? QStringLiteral("vlc") : player);
     selectData(m_previewTransportCombo, m_cfg.value(QStringLiteral("preview_transport")));
+    const QString player = m_cfg.value(QStringLiteral("player")).toString();
+    selectPlayer(player.isEmpty() ? QStringLiteral("vlc") : player);
+    if (const QString args = m_cfg.value(QStringLiteral("player_args")).toString(); !args.isEmpty())
+        m_playerArgsEdit->setText(args);
     const QList<QPair<QComboBox *, QString>> combos = {
         {m_previewDecodingCombo, QStringLiteral("preview_decoding")},
         {m_previewOutputCombo, QStringLiteral("preview_output")},
@@ -1239,7 +1365,7 @@ void CameraSettingsDialog::updateDiscoverButton()
 {
     m_discoverButton->setText(discovering() ? QStringLiteral("Поиск потоков: %1 из %2").arg(m_discoverDone).arg(m_discoverTotal)
                                             : QStringLiteral("Найти потоки"));
-    m_discoverButton->setToolTip(QStringLiteral("Подобрать адрес RTSP по известным камерам (Dahua, Hikvision, Uniview, "
+    m_discoverButton->setToolTip(QStringLiteral("Подобрать адрес потока по известным камерам (Dahua, Hikvision, Uniview, "
                                                 "Axis, Reolink и др.): текущей строки или всех камер. Камеры проверяются с "
                                                 "данными для входа из колонки «Авторизация»."));
 }
@@ -1358,7 +1484,7 @@ void CameraSettingsDialog::finishDiscovery(const QJsonObject &data)
     if (data.value(QStringLiteral("cancelled")).toBool())
         summary += QStringLiteral(" Поиск остановлен.");
     if (m_discoverFound > 0)
-        summary += QStringLiteral(" Найденные адреса (%1) подставлены в колонку «Адрес RTSP» и выделены, нажмите "
+        summary += QStringLiteral(" Найденные адреса (%1) подставлены в колонку «Адрес потока» и выделены, нажмите "
                                   "«Сохранить», чтобы применить их.")
                        .arg(m_discoverFound);
     QStringList lines = m_discoverProblems;
@@ -1502,20 +1628,39 @@ void CameraSettingsDialog::removeSelected()
 void CameraSettingsDialog::openScanner()
 {
     IPScannerDialog dialog(m_connection, this);
-    connect(&dialog, &IPScannerDialog::devicesExported, this, [this](const QList<QJsonObject> &devices) {
+    dialog.setCameraMode(m_credentialSource, defaultCredentialIid(), cameraHosts());
+    connect(&dialog, &IPScannerDialog::devicesExported, this, [this, &dialog](const QList<QJsonObject> &devices) {
+        importDevices(devices);
+        // Добавленное второй раз не предлагается: отметки сняты, при новом скане эти хосты уже известны.
         QStringList hosts;
         for (const QJsonObject &device : devices)
             hosts.append(device.value(QStringLiteral("host")).toString());
-        importDevices(hosts);
+        dialog.addKnownHosts(hosts);
+        dialog.uncheckHosts(hosts);
+        dialog.statusLabel()->setText(QStringLiteral("Добавлено в список камер: %1").arg(hosts.size()));
     });
     dialog.exec();
 }
 
-void CameraSettingsDialog::importDevices(const QStringList &hosts)
+QStringList CameraSettingsDialog::cameraHosts() const
+{
+    QStringList hosts;
+    for (const QTreeWidgetItem *item : cameraItems()) {
+        QString address = item->text(ColIp).trimmed();
+        if (const qsizetype scheme = address.indexOf(QLatin1String("://")); scheme >= 0)
+            address.remove(0, scheme + 3);
+        address = address.section(QLatin1Char('/'), 0, 0).section(QLatin1Char(':'), 0, 0);
+        if (!address.isEmpty())
+            hosts.append(address);
+    }
+    return hosts;
+}
+
+void CameraSettingsDialog::importDevices(const QList<QJsonObject> &devices)
 {
     // Найденные устройства - камеры выбранного кабинета; без кабинета создаётся новый,
     // без адреса - «Адрес N» с кабинетом.
-    if (hosts.isEmpty())
+    if (devices.isEmpty())
         return;
     QTreeWidgetItem *address = selectedAddressItem();
     QTreeWidgetItem *cabinet = address ? selectedCabinetItem() : nullptr;
@@ -1525,8 +1670,15 @@ void CameraSettingsDialog::importDevices(const QStringList &hosts)
         cabinet = newCabinet(address, QStringLiteral("Кабинет %1").arg(nextCabinetIndex(address)));
     const QSignalBlocker blocker(m_camTree);
     int index = nextCameraIndex(cabinet);
-    for (const QString &host : hosts)
-        newCamera(cabinet, QStringLiteral("Камера %1").arg(index++), host);
+    for (const QJsonObject &device : devices) {
+        const QString stream = device.value(QStringLiteral("stream_address")).toString();
+        QTreeWidgetItem *camera = newCamera(cabinet, QStringLiteral("Камера %1").arg(index++),
+                                            stream.isEmpty() ? device.value(QStringLiteral("host")).toString() : stream);
+        // Поток найден с другими данными для входа, чем выбраны по умолчанию: камера получает их сразу.
+        const QString credential = device.value(QStringLiteral("stream_credential_iid")).toString();
+        if (!credential.isEmpty() && credential != defaultCredentialIid())
+            camera->setData(ColCredential, CredentialRole, credential);
+    }
     m_camTree->expandItem(address);
     m_camTree->expandItem(cabinet);
     refreshCredentialLabels();
@@ -1567,7 +1719,7 @@ QJsonObject CameraSettingsDialog::collectSettings(QString *error)
                 const QString name = item->text(ColCam).trimmed();
                 const QString ip = item->text(ColIp).trimmed();
                 if (name.isEmpty() || ip.isEmpty())
-                    return fail(QStringLiteral("У каждой камеры должны быть имя и адрес RTSP"));
+                    return fail(QStringLiteral("У каждой камеры должны быть имя и адрес потока"));
                 if (cameraNames.contains(name))
                     return fail(QStringLiteral("Камера «%1 / %2 / %3» повторяется").arg(address, cabinet, name));
                 cameraNames.insert(name);
@@ -1669,9 +1821,13 @@ void CameraSettingsDialog::updatePreviewHint()
 
 QJsonObject CameraSettingsDialog::viewValues() const
 {
-    // Плеер и просмотр нужны только приложению: сохраняются у пользователя, ядру не уходят.
+    // Плеер и просмотр нужны только приложению: сохраняются у пользователя, ядру не уходят. Обычные параметры
+    // плеера не записываются: пусто - по умолчанию.
+    const MediaPlayer player = currentPlayer();
+    const QString args = m_playerArgsEdit->text().trimmed();
     return QJsonObject{
-        {QStringLiteral("player"), m_playerCombo->currentText().trimmed()},
+        {QStringLiteral("player"), player.id},
+        {QStringLiteral("player_args"), args == player.arguments ? QString() : args},
         {QStringLiteral("preview_transport"), m_previewTransportCombo->currentData().toString()},
         {QStringLiteral("preview_decoding"), m_previewDecodingCombo->currentData().toString()},
         {QStringLiteral("preview_output"), m_previewOutputCombo->currentData().toString()},

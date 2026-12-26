@@ -4,6 +4,9 @@
 движок складывает в ограниченную очередь; поток доставки забирает их порциями и
 отправляет событием `scan.results` клиенту, запустившему скан, ход этапов - событием
 `scan.phase`, завершение - `scan.finished` (успех, отмена или ошибка, счётчики проб).
+
+С параметром `streams` (сканер настроек камер) после движка идёт ещё один этап: у хостов в
+сети ищутся видеопотоки (core/cameras/streams.py), итоги - события `scan.streams`.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import logging
 import threading
 from core.context import CtxThread
 import time
+from concurrent.futures import FIRST_COMPLETED, wait
 from typing import Any, Callable
 
 from core.errors import Busy, Invalid
@@ -26,6 +30,12 @@ log = logging.getLogger(__name__)
 RESULTS_EVENT = "scan.results"
 PHASE_EVENT = "scan.phase"
 FINISHED_EVENT = "scan.finished"
+STREAMS_EVENT = "scan.streams"
+# Порты RTSP, которые скан по TCP проверяет при поиске видеопотоков всегда: у камеры без веб-интерфейса
+# другие порты могут быть закрыты, и она не попала бы в список хостов.
+STREAM_DISCOVERY_PORTS = (554, 8554)
+# Ожидание ответа сервера потоков на один запрос, секунды.
+STREAM_TIMEOUT = 3.0
 BATCH_LIMIT = 64
 BATCH_INTERVAL = 0.05
 
@@ -46,9 +56,15 @@ def result_to_dict(result: HostScanResult) -> dict[str, Any]:
 
 
 class _Scan:
-    def __init__(self, client_id: str, engine: ScannerEngine) -> None:
+    def __init__(self, client_id: str, engine: ScannerEngine, stream_login: tuple[str, str] | None = None,
+                 connect_timeout: float = 1.0) -> None:
         self.client_id = client_id
         self.engine = engine
+        # Логин и пароль камер для поиска видеопотоков; None - потоки не ищутся.
+        self.stream_login = stream_login
+        self.connect_timeout = connect_timeout
+        self.online: dict[str, None] = {}
+        self.streams = 0
         self.done = threading.Event()
         # Доставка итогов закончена и пул освобождён: только тогда можно начать новый скан.
         self.delivered = threading.Event()
@@ -79,7 +95,9 @@ class ScanService:
             return None
         return {"scan_id": scan.engine.scan_id, "client_id": scan.client_id}
 
-    def start(self, client_id: str, options: dict[str, Any]) -> dict[str, Any]:
+    def start(self, client_id: str, options: dict[str, Any],
+              stream_login: tuple[str, str] | None = None) -> dict[str, Any]:
+        """Начать скан. stream_login - искать у найденных хостов видеопотоки с этим входом (пустой - без входа)."""
         try:
             addresses = ScannerAddressRange(str(options.get("range") or ""))
         except ValueError as error:
@@ -90,6 +108,8 @@ class ScanService:
         settings = self._settings()
         raw_ports = options.get("ports")
         ports = parse_port_pairs(raw_ports if raw_ports is not None else settings["ports"])
+        if stream_login is not None and mode != "icmp":
+            ports.update(dict.fromkeys(STREAM_DISCOVERY_PORTS, True))
         if mode != "icmp" and not any(ports.values()):
             raise Invalid("Выберите хотя бы один порт.")
         backend = options.get("ping_backend") or settings["ping_backend"]
@@ -116,7 +136,7 @@ class ScanService:
                 port_timeout=float(settings["port_scan_timeout"]),
                 ping_timeout_ms=int(options.get("ping_timeout_ms") or settings["ping_timeout_ms"]),
             )
-            scan = _Scan(client_id, engine)
+            scan = _Scan(client_id, engine, stream_login, float(settings["port_scan_timeout"]))
             self._scan = scan
         engine.enable_buffered_delivery()
         def on_phase(scan_id: str, name: str, done: int, total: int, found: int) -> None:
@@ -146,6 +166,11 @@ class ScanService:
             finished = scan.done.is_set()
             batch = engine.take_results(BATCH_LIMIT)
             if batch:
+                for result in batch:
+                    if result.online:
+                        scan.online[result.host] = None
+                    else:
+                        scan.online.pop(result.host, None)
                 self._hub.publish(RESULTS_EVENT, {"client_id": scan.client_id, "scan_id": engine.scan_id,
                                                   "items": [result_to_dict(r) for r in batch]})
                 continue
@@ -154,6 +179,8 @@ class ScanService:
             time.sleep(BATCH_INTERVAL)
         outcome = scan.outcome or ScanOutcome(engine.scan_id, "success" if engine.outcome == "running" else engine.outcome,
                                               engine.failure)
+        if scan.stream_login is not None and outcome.status == "success":
+            outcome = self._find_streams(scan, outcome)
         # Потоки пула между сканами не нужны; следующий скан создаст пул заново. Пул
         # гасится до события: на время этого вызова занят замок запуска движка, и скан,
         # начатый клиентом по событию, получил бы отказ «Другой скан ещё выполняется».
@@ -162,12 +189,60 @@ class ScanService:
         self._hub.publish(FINISHED_EVENT, {
             "client_id": scan.client_id, "scan_id": engine.scan_id, "status": outcome.status, "error": outcome.error,
             "diagnostics": [list(item) for item in outcome.diagnostics], "scanned": scan.scanned,
-            "found": scan.found})
+            "found": scan.found, "streams": scan.streams})
+
+    def _find_streams(self, scan: _Scan, outcome: ScanOutcome) -> ScanOutcome:
+        """Этап «streams»: видеопотоки хостов в сети, столько хостов сразу, сколько потоков у скана."""
+        from core.cameras.model import redact_camera_text
+        from core.cameras.streams import CANCELLED, ERROR, FOUND, DiscoveryResult, scan_host
+        from core.services.pools import TrackedThreadPoolExecutor
+
+        engine = scan.engine
+        login, password = scan.stream_login or ("", "")
+        hosts = list(scan.online)
+        done = 0
+
+        def one(host: str) -> DiscoveryResult:
+            try:
+                return scan_host(host, login, password, STREAM_TIMEOUT, scan.connect_timeout, lambda: engine.is_aborting)
+            except Exception as error:  # noqa: BLE001 - причина показывается в строке хоста
+                log.warning("Сканер: поиск видеопотока %s не удался", host, exc_info=True)
+                return DiscoveryResult(ERROR, message=redact_camera_text(str(error), (password,)), kind="")
+
+        def phase() -> None:
+            self._hub.publish_volatile(PHASE_EVENT, {"client_id": scan.client_id, "scan_id": engine.scan_id,
+                                                     "name": "streams", "done": done, "total": len(hosts),
+                                                     "found": scan.streams})
+
+        phase()
+        if hosts:
+            with TrackedThreadPoolExecutor(max_workers=min(engine.max_workers, len(hosts)),
+                                           thread_name_prefix="scanner-streams", label="Сканер: поиск видеопотоков",
+                                           ephemeral=True) as pool:
+                pending = {pool.submit(one, host, metadata={"type": "scanner-streams", "host": host}): host
+                           for host in hosts}
+                while pending:
+                    ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    items = []
+                    for future in ready:
+                        host, result = pending.pop(future), future.result()
+                        done += 1
+                        if result.status == CANCELLED:
+                            continue
+                        scan.streams += result.status == FOUND
+                        items.append({"host": host, "status": result.status, "kind": result.kind,
+                                      "address": result.address, "vendor": result.vendor, "message": result.message})
+                    if items:
+                        self._hub.publish(STREAMS_EVENT, {"client_id": scan.client_id, "scan_id": engine.scan_id,
+                                                          "items": items})
+                    phase()
+        log.info("Сканер: видеопотоков %s у %s хостов", scan.streams, len(hosts))
+        return ScanOutcome(outcome.scan_id, "cancelled", "", outcome.diagnostics) if engine.is_aborting else outcome
 
     def cancel(self, scan_id: str) -> bool:
         with self._lock:
             scan = self._scan
-        if scan is None or scan.engine.scan_id != scan_id or scan.done.is_set():
+        if scan is None or scan.engine.scan_id != scan_id or scan.delivered.is_set():
             return False
         scan.engine.abort()
         return True
@@ -176,7 +251,7 @@ class ScanService:
         """Клиент отключился: его скан отменяется."""
         with self._lock:
             scan = self._scan
-        if scan is not None and scan.client_id == client_id and not scan.done.is_set():
+        if scan is not None and scan.client_id == client_id and not scan.delivered.is_set():
             scan.engine.abort()
 
     def stop(self) -> None:
@@ -186,4 +261,6 @@ class ScanService:
         if scan is not None:
             scan.engine.abort()
             scan.done.wait(10)
+            if scan.stream_login is not None:
+                scan.delivered.wait(10)
         shutdown_scanner_pools()
