@@ -85,6 +85,34 @@ try:
     # Разметка изменилась после планирования: задание не выполняется.
     assert not job_runner.run({"job": job, "esp": {}})
     assert "изменилась" in json.loads((esp / "job.result.json").read_text())["error"]
+    # Шаги, которые опираются на предыдущие: один раздел несколько раз подряд, место соседа, новый раздел.
+    sh("mount", loop + "p2", str(point))
+    (point / "second.txt").write_text("сосед")
+    sh("umount", str(point))
+    system = host.inspect()
+    first, second = next(d for d in system["disks"] if d["path"] == loop)["partitions"]
+    end = second["start"] + second["size"]
+    ops = [{"op": "resize", "part": second["key"], "start": second["start"], "size": 800 * MIB},
+           {"op": "resize", "part": second["key"], "start": end - 700 * MIB, "size": 700 * MIB},
+           {"op": "resize", "part": first["key"], "start": first["start"], "size": end - 700 * MIB - first["start"]},
+           {"op": "create", "id": "a", "disk": loop, "start": end, "size": 400 * MIB, "fstype": "ext4"},
+           {"op": "format", "part": "new:a", "fstype": "ext3", "label": "third"},
+           {"op": "resize", "part": "new:a", "start": end, "size": 300 * MIB}]
+    planned = model.simulate(system, ops, offline=True)
+    assert planned["ok"], planned["operations"]
+    chain = {"id": "loop2", "ops": ops, "texts": [s["text"] for s in planned["steps"]], "esp": "",
+             "fingerprint": model.offline_fingerprint(system, {loop}), "disks": model.job_disks(system, {loop}),
+             "host": "loop"}
+    ok = job_runner.run({"job": chain, "esp": {}})
+    print((esp / "job.log").read_text())
+    assert ok, json.loads((esp / "job.result.json").read_text())
+    parts = next(d for d in host.inspect()["disks"] if d["path"] == loop)["partitions"]
+    assert [p["size"] for p in parts] == [end - 700 * MIB - first["start"], 700 * MIB, 300 * MIB], parts
+    assert parts[2]["fstype"] == "ext3" and parts[2]["label"] == "third", parts
+    for number, name, text in ((1, "keep.txt", "данные"), (2, "second.txt", "сосед")):
+        sh("mount", loop + "p%d" % number, str(point))
+        assert (point / name).read_text() == text
+        sh("umount", str(point))
     print("DNO Recovery job on loop OK")
 finally:
     subprocess.run(["umount", str(point)], stderr=subprocess.DEVNULL)

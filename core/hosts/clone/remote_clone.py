@@ -4453,9 +4453,25 @@ def edit_disk_bounds(disk, table, sector):
     return first, last
 
 
-def edit_check_region(disk, start, size):
+def edit_table(ctx, disk):
+    """Сектор и таблица разделов диска. Пробный прогон диск не меняет, поэтому шаги сверяются с копией
+    таблицы, в которой уже учтены предыдущие шаги очереди (ctx["trial"])."""
+    trial = ctx.get("trial")
+    if trial is None:
+        return sector_of(disk)
+    if disk not in trial["tables"]:
+        trial["tables"][disk] = sector_of(disk)
+    return trial["tables"][disk]
+
+
+def edit_trial_part(ctx, disk, number):
+    """Запись раздела в копии таблицы пробного прогона."""
+    return next(p for p in edit_table(ctx, disk)[1]["partitions"] if p["number"] == number)
+
+
+def edit_check_region(ctx, disk, start, size):
     """Место для нового раздела свободно (у dos - вне расширенного раздела); ответ (сектор, таблица)."""
-    sector, table = sector_of(disk)
+    sector, table = edit_table(ctx, disk)
     if table is None:
         raise OpError("На %s нет таблицы разделов" % disk)
     if start % sector or size % sector or size <= 0:
@@ -4483,7 +4499,7 @@ def edit_locate(step, ctx):
         number = ctx["created"][ref]
     else:
         number = as_int(step.get("number"))
-    sector, table = sector_of(disk)
+    sector, table = edit_table(ctx, disk)
     item = next((p for p in (table or {}).get("partitions") or [] if p["number"] == number), None)
     if item is None:
         raise OpError("Раздела %d на %s нет: разметка изменилась, обновите её" % (number, disk))
@@ -4491,17 +4507,19 @@ def edit_locate(step, ctx):
     if "start" in step and (item["start"] * sector != as_int(step["start"])
                             or item["size"] * sector != as_int(step["size"])):
         raise OpError("Раздел %s изменился после анализа: обновите разметку" % device)
-    if not wait_node(device, 10):
+    # Раздел, созданный в пробном прогоне, на диске ещё не существует.
+    if not (ctx.get("trial") and device in ctx["trial"]["created"]) and not wait_node(device, 10):
         raise OpError("Нет устройства %s" % device)
     return disk, number, device, sector, table
 
 
-def edit_fs_matches(step, device):
+def edit_fs_matches(step, device, ctx):
     """ФС раздела та же, что видело окно (иначе шаг опирается на устаревший анализ)."""
     expected = step.get("fstype")
+    trial = ctx.get("trial") or {"fstypes": {}}
+    actual = trial["fstypes"][device] if device in trial["fstypes"] else blkid(device).get("fstype") or ""
     if expected is None:
-        return blkid(device).get("fstype") or ""
-    actual = blkid(device).get("fstype") or ""
+        return actual
     if actual != expected:
         raise OpError("Файловая система %s изменилась (%s вместо %s): обновите разметку"
                       % (device, actual or "нет", expected or "нет"))
@@ -4650,7 +4668,7 @@ def edit_resize_fs_grow(fstype, device, ctx):
 
 def edit_resize(step, ctx, dry):
     disk, number, device, sector, _table = edit_locate(step, ctx)
-    fstype = edit_fs_matches(step, device)
+    fstype = edit_fs_matches(step, device, ctx)
     start, size = as_int(step["start"]), as_int(step["size"])
     new_start, new_size = as_int(step["new_start"]), as_int(step["new_size"])
     no_tell = ctx["no_tell"]
@@ -4661,7 +4679,10 @@ def edit_resize(step, ctx, dry):
     if new_size < size:
         phase("Уменьшение %s" % device)
         fake = {"device": device, "disk": disk, "number": number, "size": new_size, "unmount": []}
-        if fstype in EXT:
+        if dry and device in ctx["trial"]["created"]:
+            # Раздела ещё нет на диске: занятость устройства проверять не на чем.
+            commands.append("sfdisk -N %d %s <<< ', %d'" % (number, disk, new_size // sector))
+        elif fstype in EXT:
             commands.extend(shrink_ext(fake, no_tell, dry, {"notes": ctx["notes"], "op": ctx["op"]}))
         elif fstype == "btrfs":
             commands.extend(shrink_btrfs(fake, no_tell, dry, {"op": ctx["op"]}))
@@ -4712,7 +4733,9 @@ def edit_resize(step, ctx, dry):
                 edit_free(device)
             resize_partition(disk, number, device, new_size, no_tell)
             edit_resize_fs_grow(fstype, device, ctx)
-    if not dry:
+    if dry:
+        edit_trial_part(ctx, disk, number).update(start=new_start // sector, size=new_size // sector)
+    else:
         settle()
 
 
@@ -4730,10 +4753,18 @@ def edit_create(step, ctx, dry):
     if fstype:
         ctx["commands"].append(" ".join(edit_mkfs("<новый раздел>", fstype, step.get("label") or "", size)))
     if dry:
+        sector, table = edit_check_region(ctx, disk, start, size)
+        used = set(p["number"] for p in table["partitions"])
+        number = next(n for n in range(1, len(used) + 2) if n not in used)
+        device = partition_path(disk, number)
+        table["partitions"].append({"node": device, "number": number, "start": start // sector, "size": size // sector})
+        ctx["created"]["new:" + str(step.get("id") or "")] = number
+        ctx["trial"]["created"].add(device)
+        ctx["trial"]["fstypes"][device] = fstype
         return
     phase("Новый раздел на %s" % disk)
     with DiskLock(disk):
-        sector, table = edit_check_region(disk, start, size)
+        sector, table = edit_check_region(ctx, disk, start, size)
         line = "start=%d, size=%d, type=%s" % (start // sector, size // sector, kind)
         if table["label"] == "gpt" and name:
             line += ', name="%s"' % name
@@ -4857,9 +4888,12 @@ def edit_boot_resume(ctx, info, device, new=""):
 
 
 def edit_delete(step, ctx, dry):
-    disk, number, device, _sector, _table = edit_locate(step, ctx)
+    disk, number, device, _sector, table = edit_locate(step, ctx)
     ctx["commands"].append("sfdisk --delete %s %d" % (disk, number))
     if dry:
+        table["partitions"].remove(edit_trial_part(ctx, disk, number))
+        ctx["trial"]["created"].discard(device)
+        ctx["trial"]["fstypes"].pop(device, None)
         return
     edit_free(device)
     info = blkid(device)
@@ -4883,6 +4917,7 @@ def edit_format(step, ctx, dry):
     if fstype:
         ctx["commands"].append(" ".join(edit_mkfs(device, fstype, step.get("label") or "", as_int(step["size"]), keep)))
     if dry:
+        ctx["trial"]["fstypes"][device] = fstype
         return
     edit_free(device)
     info = blkid(device)
@@ -4905,7 +4940,7 @@ def edit_format(step, ctx, dry):
 
 def edit_label(step, ctx, dry):
     disk, number, device, _sector, _table = edit_locate(step, ctx)
-    fstype = edit_fs_matches(step, device)
+    fstype = edit_fs_matches(step, device, ctx)
     label = str(step.get("label") or "")
     mount = mount_of_device(device)
     if fstype in EXT:
@@ -4939,7 +4974,7 @@ def edit_label(step, ctx, dry):
 
 def edit_uuid(step, ctx, dry):
     disk, number, device, _sector, _table = edit_locate(step, ctx)
-    fstype = edit_fs_matches(step, device)
+    fstype = edit_fs_matches(step, device, ctx)
     if fstype in EXT:
         command = ["tune2fs", "-U", "random", device]
     elif fstype == "xfs":
@@ -4973,7 +5008,7 @@ def edit_uuid(step, ctx, dry):
 
 def edit_check(step, ctx, dry):
     disk, number, device, _sector, _table = edit_locate(step, ctx)
-    fstype = edit_fs_matches(step, device)
+    fstype = edit_fs_matches(step, device, ctx)
     commands = {
         "ext2": [["e2fsck", "-f", "-y", "-v", device], ["resize2fs", device]],
         "ext3": [["e2fsck", "-f", "-y", "-v", device], ["resize2fs", device]],
@@ -5037,6 +5072,8 @@ def edit_new_table(step, ctx, dry):
     label = "gpt" if step.get("label") == "gpt" else "dos"
     ctx["commands"].append("sfdisk --wipe always %s <<< 'label: %s'" % (disk, label))
     if dry:
+        sector, _table = edit_table(ctx, disk)
+        ctx["trial"]["tables"][disk] = (sector, {"label": label, "partitions": []})
         return
     for node in lsblk_nodes():
         if node["parent"] == disk and node["type"] == "part":
@@ -5169,7 +5206,7 @@ def edit_move(step, ctx, dry):
         return
     if agent_config() is None:
         raise OpError("Перенос папки выполняется только в режиме обслуживания")
-    fstype = edit_fs_matches(step, device)
+    fstype = edit_fs_matches(step, device, ctx)
     if fstype not in MOVE_FSTYPES:
         raise OpError("На %s ФС %s: нужна %s" % (device, fstype or "нет", ", ".join(MOVE_FSTYPES)))
     edit_free(device)
@@ -5333,11 +5370,15 @@ def edit_released(step, ctx, dry, handler):
 
 
 def part_apply(params):
-    """Очередь операций редактора разделов; ответ - выполненные шаги, команды и заметки."""
+    """Очередь операций редактора разделов; ответ - выполненные шаги, команды и заметки.
+
+    Пробный прогон (dry_run) проверяет очередь целиком, ничего не меняя: trial - разметка после уже
+    проверенных шагов (таблицы дисков, ФС разделов, разделы, которых на диске ещё нет)."""
     op = check_op(params.get("op"))
     dry = is_true(params.get("dry_run"))
     steps = params.get("steps") or []
-    ctx = {"op": op, "created": {}, "notes": [], "commands": [], "no_tell": sfdisk_no_tell() if which("sfdisk") else False}
+    ctx = {"op": op, "created": {}, "notes": [], "commands": [], "no_tell": sfdisk_no_tell() if which("sfdisk") else False,
+           "trial": {"tables": {}, "fstypes": {}, "created": set()} if dry else None}
     done = []
     try:
         if not dry:
